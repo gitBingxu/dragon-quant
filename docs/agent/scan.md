@@ -96,6 +96,7 @@ python -m dragon_quant data cookie-fetch    # 不启浏览器、不访问网络�
 - **回退链**：TDX（`tmdx`，无 Cookie）承载个股 K 线/分时与交易日历 → 同花顺（板块）→ 腾讯（批量行情/收盘盘口）。个股链路无第二个来源可回退；TDX 个股数据失败只降级评分，单维度失败标 `degraded`、不中断扫描。
 - **同花顺排行字段必须用 `zdf`（涨跌幅）**：旧 `tradezdf` 是资金流字段，会无视 order/page 返回固定 50 行资金流入板块（曾导致领跌榜全为正值的 bug）；网关有 403 频控，需退避重试 + 页间延迟，单页 DOM 非严格有序，须抓多页后本地按 pct 排序。
 - **非 scan 链路同样无 Cookie**：`review-account` / `prep` / `vpa` / 因子评测 / Web benchmark 的 K 线均走 TDX；盘后封单改用腾讯收盘盘口（`Quote.bid1_volume`，买一量，单位手）。
+- **TDX 个股 K 线换手率口径**：`KBar.turnover% = vol(股) / |float_shares(万股)| / 100`（逐 bar 用该行自身 `float_shares`；指数/板块恒 `0`）。scan 评分只消费 `Quote.turnover_rate`（行情快照）与 K 线价量，`kline:day/1min` 扫描缓存里的 K 线换手率不参与评分，故**不因口径修正做全局缓存失效**。
 - **不要在文档重建实现细节**：反爬 URL、DOM 选择器、字段下标、Chrome UA 只留在 provider 实现与 Git 历史；大面积失效时更新 UA 版本号即可。
 
 ## 扫描运行态与日志（dashboard 只读投影，2026-11-01）

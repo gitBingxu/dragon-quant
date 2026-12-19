@@ -702,3 +702,162 @@ class TestTdxProviderIdentityAndNoLegacyTransport(unittest.TestCase):
         finally:
             clock.set_clock(previous)
         self.assertEqual(calendar, {"2026-09-10", "2026-09-11"})
+
+
+# ─── 个股 K 线换手率（3496f20 迁移回归：TDX KBar turnover 恒 0） ─────────────
+
+
+class TestTdxStockTurnover(unittest.TestCase):
+    """个股 K 线换手率 % = vol(股) / |float_shares(万股)| / 100。
+
+    实测基线（tmdx 3.0.1 MAC，2026-12-19，与 quote.turnover 交叉核对）：
+      002728 日线 vol=39485268 float=50130.890625 → 7.87643%（quote 7.87642%）
+      002728 5min vol=2006700  → 0.40029%
+      000776 日线 vol=25826240 float=590404.9375 → 0.43743%
+      600519 日线 vol=3347004  float=-125008.15625 → 0.26774%（负号为字段标记）
+    """
+
+    DAY = "2026-12-18"
+
+    @staticmethod
+    def _row(vol, float_shares, *, close=8.75, amount=343673024.0,
+             ts="2026-12-18 15:00"):
+        rec = {"datetime": _dt(ts), "open": close, "high": close, "low": close,
+               "close": close, "vol": vol, "amount": amount}
+        if float_shares is not None:
+            rec["float_shares"] = float_shares
+        return rec
+
+    def _provider(self, records):
+        p = TdxProvider()
+        p._client = _FakeMacClient(_FakeDataFrame(records))
+        return p
+
+    def _daily(self, records, code="002728"):
+        # get_kline 返回 kbars[-days:]：显式请求全部记录，避免只留末根
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            p = self._provider(records)
+            return p.get_kline(code, days=len(records), fq_type="normal")
+
+    def test_daily_turnover_matches_measured_mac_samples(self):
+        bars = self._daily([self._row(39485268.0, 50130.890625)])
+        self.assertEqual(len(bars), 1)
+        self.assertAlmostEqual(bars[0].turnover, 7.87643457, places=5)
+        # OHLCV / amount 原样保留，单位不变
+        self.assertEqual(bars[0].volume, 39485268.0)
+        self.assertEqual(bars[0].close, 8.75)
+        self.assertEqual(bars[0].amount, 343673024.0)
+
+        bars = self._daily([self._row(25826240.0, 590404.9375)], code="000776")
+        self.assertAlmostEqual(bars[0].turnover, 0.43743266, places=5)
+
+    def test_five_minute_turnover_matches_measured_sample(self):
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            p = self._provider([self._row(2006700.0, 50130.890625, close=8.75)])
+            bars = p.get_5min_kline("002728", bars=1)
+        self.assertAlmostEqual(bars[0].turnover, 0.40029211, places=5)
+
+    def test_signed_float_shares_uses_magnitude_only(self):
+        # 600519：float_shares 偶发负号，幅度与相邻正记录一致
+        neg = self._daily([self._row(3347004.0, -125008.15625)], code="600519")
+        pos = self._daily([self._row(3347004.0, 125008.15625)], code="600519")
+        self.assertAlmostEqual(neg[0].turnover, 0.26774285, places=5)
+        self.assertEqual(neg[0].turnover, pos[0].turnover)
+
+    def test_each_row_uses_its_own_float_shares_no_latest_leakage(self):
+        records = [
+            self._row(3000000.0, 40000.0, ts="2026-12-17 15:00"),
+            self._row(3000000.0, 50000.0, ts="2026-12-18 15:00"),
+        ]
+        bars = self._daily(records)
+        self.assertAlmostEqual(bars[0].turnover, 3000000.0 / 40000.0 / 100.0)
+        self.assertAlmostEqual(bars[1].turnover, 3000000.0 / 50000.0 / 100.0)
+        self.assertNotAlmostEqual(bars[0].turnover, bars[1].turnover)
+        # 缺 float_shares 的行保持未知 0.0（不用相邻行/最新股本补）
+        records = [
+            {"datetime": _dt("2026-12-17 15:00"), "open": 8.75, "high": 8.75,
+             "low": 8.75, "close": 8.75, "vol": 3000000.0, "amount": 2.6e7},
+            self._row(3000000.0, 50000.0, ts="2026-12-18 15:00"),
+        ]
+        bars = self._daily(records)
+        self.assertEqual(bars[0].turnover, 0.0)
+        self.assertGreater(bars[1].turnover, 0.0)
+
+    def test_invalid_denominator_or_volume_keeps_unknown_zero(self):
+        # 每行一个不同交易日（get_kline 会按 timestamp 去重）
+        bad_records = [
+            self._row(39485268.0, None, ts="2026-12-01 15:00"),          # 缺分母
+            self._row(39485268.0, 0.0, ts="2026-12-02 15:00"),           # 零分母
+            self._row(39485268.0, float("nan"), ts="2026-12-03 15:00"),  # NaN 分母
+            self._row(39485268.0, float("inf"), ts="2026-12-04 15:00"),  # inf 分母
+            self._row(39485268.0, -0.0, ts="2026-12-07 15:00"),          # 负零
+            self._row(0.0, 50130.890625, ts="2026-12-08 15:00"),         # 零成交量
+            self._row(float("nan"), 50130.890625, ts="2026-12-09 15:00"),  # NaN 成交量
+            self._row(float("inf"), 50130.890625, ts="2026-12-10 15:00"),  # inf 成交量
+            self._row(-100.0, 50130.890625, ts="2026-12-11 15:00"),      # 负成交量
+        ]
+        bars = self._daily(bad_records)
+        self.assertEqual([b.turnover for b in bars], [0.0] * len(bad_records))
+        # 非法成交量同样落到既有 KBar 未知约定 0.0（不产生 NaN/inf）
+        self.assertTrue(all(b.turnover == 0.0 for b in bars))
+        self.assertEqual(bars[0].volume, 39485268.0)   # 成交量字段自身仍按既有规则保留
+
+    def test_index_and_board_keep_zero_turnover_with_raw_float_shares(self):
+        # 指数/板块原始记录也带 float_shares，但是无意义的极小值 → 不得套用股本公式
+        garbage = {"datetime": _dt("2026-12-18 15:00"), "open": 3619.0,
+                   "high": 3620.0, "low": 3610.0, "close": 3619.74,
+                   "vol": 423009344.0, "amount": 6.2e11,
+                   "float_shares": 2.3228810131157943e-35}
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            idx = self._provider([dict(garbage)]).get_kline(
+                "SH000001", days=1, fq_type="normal")
+            idx_daily = self._provider([dict(garbage)]).get_index_daily(
+                "SH000001", days=1)
+            board = self._provider([dict(garbage)]).get_sector_5min_kline(
+                "881167", bars=1)
+        for bars in (idx, idx_daily, board):
+            self.assertEqual(len(bars), 1)
+            self.assertEqual(bars[0].turnover, 0.0)
+
+    def test_all_public_stock_paths_share_the_same_formula(self):
+        row = self._row(39485268.0, 50130.890625)
+        expected = 39485268.0 / 50130.890625 / 100.0
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            p = self._provider([row])
+            daily = p.get_kline("002728", days=1, fq_type="normal")
+            with patch.object(p, "_client", _FakeMacClient(_FakeDataFrame([row]))):
+                five = p.get_5min_kline("002728", bars=1)
+            with patch.object(p, "_client", _FakeMacClient(_FakeDataFrame([row]))):
+                five_for = p.get_5min_kline_for(
+                    "002728", int(datetime(2026, 12, 18, 9, 30,
+                                           tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000),
+                    fq_type="normal")
+            with patch.object(p, "_client", _FakeMacClient(_FakeDataFrame([row]))):
+                minute = p.get_minute_kline("002728")
+            with patch.object(p, "_client", _FakeMacClient(_FakeDataFrame([row]))):
+                batch = p.batch_get_daily_klines(["002728"], days=1)
+            # get_5min_kline_for_date 复用 get_5min_kline
+            with patch.object(p, "get_5min_kline", return_value=five):
+                five_date = p.get_5min_kline_for_date("002728", self.DAY)
+        for label, bars in (("daily", daily), ("5min", five), ("5min_for", five_for),
+                            ("minute", minute), ("batch", batch["002728"]),
+                            ("5min_for_date", five_date)):
+            with self.subTest(path=label):
+                self.assertEqual(len(bars), 1)
+                self.assertAlmostEqual(bars[0].turnover, expected, places=9)
+        self.assertAlmostEqual(expected, 7.87643457, places=5)
+
+    def test_batch_daily_previously_100x_inflated_is_now_correct(self):
+        # 旧 _to_daily_kbars 按「手/万股」口径返回 vol/float_shares（= 100×百分数）
+        row = self._row(39485268.0, 50130.890625)
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            p = self._provider([row])
+            out = p.batch_get_daily_klines(["002728"], days=1)
+        bars = out["002728"]
+        self.assertAlmostEqual(bars[0].turnover, 7.87643457, places=5)
+        self.assertLess(bars[0].turnover, 100.0)     # 不是 787.6%

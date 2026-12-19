@@ -15,6 +15,13 @@ from dragon_quant.review_account.models import (
 
 
 class MarketData:
+    #: TDX 账户缓存契约版本。3496f20 迁移期的 TDX K 线 ``turnover`` 恒为 0（且批量日 K
+    #: 旧口径把百分数放大 100 倍），而换手率是买入前置条件（上日 ≥5%、弱转强 8–35%、
+    #: 首根 5 分钟 ≥0.5%）的直接输入 —— 旧缓存不能再命中修正后的口径（离线也不行）。
+    #: 只给 TDX 加版本段；fake/自定义 provider 的 key 契约保持不变。
+    #: 旧缓存文件不迁移、不删除，只是不再命中。
+    TDX_CACHE_VERSION = "turnover-v2"
+
     def __init__(self, provider=None, cache=None, offline=False):
         self.provider = provider or TdxProvider()
         self.cache = cache or DataCache()
@@ -28,9 +35,15 @@ class MarketData:
         迁移后数据源变了（雪球 → TDX），旧雪球缓存的 **价格口径与时间戳语义**
         都不同，不能因为 key 相同就当成 tdx 数据复用（不应“伪装成 tdx”）。
         旧文件不删除、不迁移（无破坏性清理），只是不再命中。
+
+        TDX 额外带契约版本段（见 :attr:`TDX_CACHE_VERSION`）：同一 provider 下
+        换手率口径修正后，旧 key 的零换手行不能再被命中。
         """
         name = getattr(self.provider, "name", None) or type(self.provider).__name__
-        return f"kline:{period}:{name}:{fq_type}"
+        base = f"kline:{period}:{name}:{fq_type}"
+        if name == "tdx":
+            return f"{base}:{self.TDX_CACHE_VERSION}"
+        return base
 
     def daily(self, code: str, start: str, refresh=False) -> list:
         days = max(260, (clock.now(SHANGHAI).date() - datetime.fromisoformat(start).date()).days + 90)

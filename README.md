@@ -156,7 +156,7 @@ dragon-quant review-account --from 20260101 --to 20260201 --strategy user:exampl
 
 行情链路 **TDX（`tmdx`，首选，个股 K 线/分时）+ 同花顺（板块）+ 腾讯（批量行情/收盘盘口）**，`scan`
 与 `data` 命令无需 Cookie；`data kline/minute` 与 `vpa` 默认 TDX，也可显式 `--source tencent`；
-雪球链路已整体退役（账户/复盘/VPA/Web 均已走 TDX）。本地 SQLite 持久化
+雪球链路已整体退役（账户/复盘/VPA/Web 均已走 TDX）。TDX 个股 K 线换手率按 `vol / |float_shares| / 100` 逐根计算（指数/板块为 0），账户缓存键带口径版本（旧零换手缓存不复用、也不删除）；历史已落盘的 `stock_daily` 派生值不回溯重算。本地 SQLite 持久化
 （惰性初始化、WAL、线程安全），数据资产支持云端双向同步。
 架构见 [architecture](docs/agent/architecture.md)，同步见 [assets](docs/agent/assets.md)。
 

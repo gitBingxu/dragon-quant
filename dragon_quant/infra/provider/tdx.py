@@ -241,10 +241,12 @@ def _dedupe_ascending(bars: list[KBar]) -> list[KBar]:
 
 
 def _to_kbars(records: list[dict]) -> list[KBar]:
-    """MAC kline DataFrame(records) → list[KBar]。
+    """MAC kline DataFrame(records) → list[KBar]（**通用**转换，不填换手率）。
 
-    records 键：datetime/open/high/low/close/vol/amount（+float_shares 忽略）。
+    records 键：datetime/open/high/low/close/vol/amount（``float_shares`` 在此忽略）。
     pct/chg 用前一根 close 推算（复权下等比缩放，涨幅百分比不变量，见 §7.9）。
+    ``turnover`` 保持既有“未知 = 0.0”约定：个股换手率由 :func:`_to_stock_kbars`
+    按每行自己的 ``float_shares`` 补上；指数/板块无公司股本，恒为 0。
     """
     bars: list[KBar] = []
     prev = 0.0
@@ -277,20 +279,50 @@ def _bar_date(bar: KBar) -> str:
         return ""
 
 
-def _to_daily_kbars(records: list[dict]) -> list[KBar]:
-    """日 K records → KBar（额外把浮筹换手率还原为百分数）。
+def _turnover_pct(volume: float, float_shares: float) -> float:
+    """单根个股 K 线换手率百分数；未知/非法 → ``0.0``（既有 KBar 未知约定）。
 
-    ``vol`` 单位=手、``float_shares`` 单位=万股：
-    ``turnover% = vol*100 / (float_shares*1e4) * 100 = vol / float_shares``。
-    缺失浮筹时保持 ``0.0``（未知，不猜）。
+    实测 tmdx 3.0.1 MAC 口径（2026-12-19 与 ``quote.turnover`` 交叉核对）：
+
+    * ``vol`` 单位 = **股**（``amount / vol ≈ price``）；
+    * ``float_shares`` 单位 = **万股**（quote ``float_market_cap / price``
+      = ``|float_shares| × 1e4``）；
+    * 因此 ``turnover% = vol / (|float_shares| × 1e4) × 100
+      = vol / |float_shares| / 100``。样本：002728 日线 39485268 / 50130.890625
+      → 7.87643%（quote 7.87642%）；5 分钟 2006700 → 0.40029%。
+
+    采样数据中 ``float_shares`` 偶发负值（600519 日线 -125008.15625），其幅值与
+    相邻同标的记录一致、且与 quote 换手率对得上 → 按 MAC 字段的**符号标记**处理：
+    只取幅值作为每行股本。不做最新股本替代、不做前向/后向填充。
+    分母缺失/零/非有限或成交量非法时返回 0.0（不伪造正值）；比值做有限性护栏。
     """
+    if not (math.isfinite(volume) and volume > 0):
+        return 0.0
+    denom = abs(float_shares) if math.isfinite(float_shares) else 0.0
+    if denom <= 0:
+        return 0.0
+    ratio = volume / denom / 100.0
+    return ratio if math.isfinite(ratio) else 0.0
 
+
+def _to_stock_kbars(records: list[dict]) -> list[KBar]:
+    """个股 K 线 records → KBar（通用转换 + **每行**换手率）。
+
+    日 K / 5 分 / 5 分历史 / 1 分 / 批量日 K 共用本实现（单一公式）：每根 bar 用
+    **该行自己的** ``float_shares`` 计算，避免最新股本泄露或跨行填充。
+
+    指数与板块没有公司股本（实测 MAC 对 999999 / 881167 返回无意义的极小
+    ``float_shares``），必须走通用 :func:`_to_kbars` 保持换手率 0，不得套用个股公式。
+    """
     bars = _to_kbars(records)
     for bar, record in zip(bars, records):
-        float_shares = _f(record.get("float_shares"))
-        if float_shares > 0 and bar.volume > 0:
-            bar.turnover = bar.volume / float_shares
+        bar.turnover = _turnover_pct(bar.volume, _f(record.get("float_shares")))
     return bars
+
+
+def _convert_kbars(code: str, records: list[dict]) -> list[KBar]:
+    """按标的类型选转换：个股算换手率；指数/板块恒 0。"""
+    return _to_kbars(records) if _is_index(code) else _to_stock_kbars(records)
 
 
 def _to_quote(r: dict) -> Optional[Quote]:
@@ -934,7 +966,8 @@ class TdxProvider(StockProvider):
                     market=market, code=c, period=et.Period.DAILY,
                     count=max(days, 1), adjust=getattr(et.Adjust, adjust_name),
                 )
-            kbars = _dedupe_ascending(_to_kbars(df.to_dict("records"))) \
+            kbars = _dedupe_ascending(
+                _convert_kbars(code, df.to_dict("records"))) \
                 if not df.empty else []
             elapsed = (time.time() - t0) * 1000
             if self._logger:
@@ -963,7 +996,8 @@ class TdxProvider(StockProvider):
                     market=market, code=c, period=et.Period.MIN_5,
                     count=bars, adjust=et.Adjust.QFQ,
                 )
-            kbars = _to_kbars(df.to_dict("records")) if not df.empty else []
+            kbars = (_convert_kbars(code, df.to_dict("records"))
+                     if not df.empty else [])
             elapsed = (time.time() - t0) * 1000
             if self._logger:
                 self._logger.api("tdx", "5min_kline", ok=bool(kbars),
@@ -1029,7 +1063,8 @@ class TdxProvider(StockProvider):
                 )
             records = (df.to_dict("records")
                        if df is not None and not df.empty else [])
-            bars = _dedupe_ascending(_to_kbars(records)) if records else []
+            bars = (_dedupe_ascending(_convert_kbars(code, records))
+                    if records else [])
             target_date = target_day.strftime("%Y-%m-%d")
             if not any(_bar_date(bar) == target_date for bar in bars):
                 # 历史深度不足 / 目标日无 bar：诚实报缺失，不拿近期 bar 冒名。
@@ -1071,7 +1106,8 @@ class TdxProvider(StockProvider):
                     market=market, code=c, period=et.Period.MIN_1,
                     count=240, adjust=et.Adjust.NONE,
                 )
-            kbars = _to_kbars(df.to_dict("records")) if not df.empty else []
+            kbars = (_convert_kbars(code, df.to_dict("records"))
+                     if not df.empty else [])
             elapsed = (time.time() - t0) * 1000
             if self._logger:
                 self._logger.api("tdx", "minute_kline", ok=bool(kbars),
@@ -1216,7 +1252,7 @@ class TdxProvider(StockProvider):
                     )
                 records = (df.to_dict("records")
                            if df is not None and not df.empty else [])
-                bars = _to_daily_kbars(records) if records else []
+                bars = _convert_kbars(code, records) if records else []
                 if end_date:
                     bars = [bar for bar in bars if _bar_date(bar) <= end_date]
                 if bars:

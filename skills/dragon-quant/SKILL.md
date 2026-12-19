@@ -53,8 +53,8 @@ metadata:
 2. **扫描与真龙**：当日扫描（默认 `--top 5`）→ 用**本次扫描记录**核验（`scan --date D --top 5`
    读回同一 `scan_id` 与原始候选）；`dragons --date D --true-only` 只用来另报「新增回测池数量」——
    它是 5 日去重后的回测池，不是当次扫描的原始名单。
-3. **盘后复盘**：`prep`；默认一屏简报，完整九段模板按用户请求加载。
-4. **集合竞价**：`auction`；默认一屏简报，完整七段模板按用户请求加载。
+3. **盘后复盘**：`prep`；默认按 `references/reports.md` 固定四段日常报告（今日市场主线 / 下一交易日建议总仓位 / 下一交易日关注股票 / 次日验证及主要风险），完整报告 = 同一骨架 + 诊断明细。
+4. **集合竞价**：`auction`；默认按 `references/reports.md` 固定四段（今日条件建仓建议 / 昨日关注股预期兑现对照 / 近五个交易日龙头竞价强度榜 / 开盘确认与风险）；默认 `auction --json` 后对同 T 执行 T0 `premarket --date T --json` 做冻结计划 join，不另跑 `prep`。
 5. **盘前预案**：`premarket`（T0 只读）+ 外部证据 + 盘前作战卡八段模板；09:25 后缺失竞价时**主动建议**运行 `auction`（T1，需用户授权该动作），完成后重跑 `premarket`。
 6. **龙头回测**：先回测，再用 `dashboard` 打开面板。
 7. **账户回测**：先引导区间/资金，再回测，再用 `dashboard` 打开账户页（URL `/account`）。
@@ -107,24 +107,16 @@ prep 不推荐不是看跌；auction 中性不是看涨；数据缺失不是空�
 ## 报告交付
 
 - 报告**默认在对话中交付 Markdown**；只有用户明确要求保存时才写用户指定路径，写前确认。
-- **默认一屏简报**：结果、风险、缺失、下一验证时点；用户说「完整报告 / 展开模板」时再按对应
-  reference 输出完整段数，不把 6 段/7 段/8 段/9 段同时强塞给简单问答。
+- **唯一默认骨架**：prep / auction 日常报告都固定四段（`references/reports.md`），骨架固定、字段按条件映射；用户说「完整报告 / 展开」时 = 同一四段骨架 + 诊断明细。
 - 固定三栏语义：**事实**（CLI 字段/数值/来源）、**解读**（允许的推断，必须标注）、**待验证条件**（下一时点如何证伪/观察）。
 - 缺失字段写“缺失/不可用/不在本次数据范围”，不补 0、不写“弱/看空/中性”。
-- prep 与 auction 的报告骨架见 `references/reports.md`；字段语义见 `references/outputs.md`。
+- prep 与 auction 的报告骨架与条件化字段映射见 `references/reports.md`；字段语义见 `references/outputs.md`。
 
-## 明日操盘策略（优先 premarket，T0）
+## 明日操盘策略（单一四段骨架；优先 T0 读回）
 
-用户问「明天买什么 / 明日操盘策略 / 复盘策略」时，先运行只读 `dragon-quant premarket --json`（T0，不写库、不触网）作为盘前上下文；**不得**为了拿上下文而运行会写库的 `prep`。只有已获得当日 `prep --json` 输出时才复用其 `strategy_context`；默认一屏简报，完整六段模板按需输出：
+用户问「明天买什么 / 明日操盘策略 / 复盘策略」时：已有对应复盘日的 `prep --json` 就复用完整快照（含 `strategy_context`，`context_version=sc_v1`）；没有时优先按复盘日 D 用 T0 `research query` 读回已存快照，目标日 T 已到且需上一复盘日上下文时也可使用只读 `dragon-quant premarket --date T --json`（不写库、不触网）取 `prep.result`。premarket 不接受未来日期，不能为了明日预案猜测日期。具体读回命令与日期校验见 `references/outputs.md`。**不得**为了拿上下文而运行会写库的 `prep`，也不得把尚未发生的 T+1 `feedback` / `plan_review` 当已发生证据。
 
-1. **复盘日与数据质量**：`trade_date`、`frozen_at`、`context_version`、`data_quality`。
-2. **市场情绪锚与风险锚**：`market.state/score/coeff/evidence` 与 `market.anchors`。
-3. **主线板块、主线龙头与角色**：`mainlines[]` 与 `role_map`。
-4. **全部详细标的**：逐只 `positions[]`，含 `position_pct` 三态与 `reason_code`。
-5. **正/负反馈与动作**：逐只 `feedback_plans[]` 的冻结预期与四态条件；`allowed_actions` 是**唯一动作依据**，`unknown` 只能 `observe_only`。
-6. **组合提示与声明**：`portfolio` 不可相加，原文引用 `disclaimer`。
-
-只引用已有数值与枚举，不新增阈值、不补行情、不按分数排优先顺序。字段细节与四态映射见 `references/outputs.md`；盘前完整流程见下节。
+默认骨架只有 `references/reports.md` 的 prep 固定四段（今日市场主线 / 下一交易日建议总仓位 / 下一交易日关注股票 / 次日验证及主要风险）；完整报告 = 同一骨架 + 诊断明细。字段语义与四态动作映射见 `references/outputs.md`：`feedback_plans[].expected` 与 `allowed_actions` 是**唯一动作依据**，`unknown` 只能 `observe_only`；`portfolio` 不可相加，原文引用 `disclaimer`。只引用已有数值与枚举，不新增阈值、不补行情、不按分数排优先顺序；用户只要 `auction` 时按 `references/reports.md` 四段，不走盘前八段与外部证据；盘前完整流程见下节。
 
 ## 盘前预案（作战卡八段模板 + 外部证据）
 
@@ -160,8 +152,8 @@ prep 不推荐不是看跌；auction 中性不是看涨；数据缺失不是空�
 | 文件 | 何时读 |
 |---|---|
 | `references/commands.md` | 需要确定白名单命令、关键参数、写类或输出模式时 |
-| `references/outputs.md` | 需要解读字段语义、降级字段或 `strategy_context` 六段时 |
-| `references/reports.md` | 生成 prep / auction 报告时 |
+| `references/outputs.md` | 需要解读字段语义、降级字段或 `strategy_context` 四态/动作/仓位语义时 |
+| `references/reports.md` | 生成 prep / auction 默认四段报告、条件化字段映射与完整诊断时 |
 | `references/premarket.md` | 生成盘前预案（作战卡八段、一页结论、逐时点检查表）时 |
 | `references/evidence.md` | 盘前采集外部政策/公告/外围行情与信源分级时 |
 | `references/playbooks.md` | 遇到行情失败、门禁、空数据、因子缺失、UI 启动失败时 |

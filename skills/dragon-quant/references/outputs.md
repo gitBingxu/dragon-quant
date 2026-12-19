@@ -19,6 +19,7 @@
 
 **怎么解释**：
 
+- 日常报告按 `references/reports.md` 的**固定四段**骨架（今日市场主线 / 下一交易日建议总仓位 / 下一交易日关注股票 / 次日验证及主要风险）；完整报告 = 同一骨架 + 诊断明细。
 - 仓位与等级来自盘后复盘快照，**仅供人工参考，不参与下单**；真正下单动作不属本 Skill 开放范围。
 - 清单里 `strong` 是强烈建议、`light` 是轻仓博弈、`ignore` 是忽略（后面通常跟一句原因）、`unrated` 是未评级；`verdict` 只用于展示，不自动过滤回测候选池。
 - **语义防混**：旧 `sentiment.position_pct` 是「市场参考仓位」（0–1 小数）；`review_candidates[].position_pct` 是「单票建议仓位」（占总资产百分比）。二者同名不同义，解释时必须写全称。
@@ -41,59 +42,31 @@
 
 ### 明日操盘策略（`strategy_context`）
 
-**何时用**：用户问「明天买什么 / 明日操盘策略 / 复盘策略 / 这些票明天怎么做」。输入只用 `prep --json` 的 `strategy_context`（`context_version="sc_v1"`），不混入其它命令的推测。固定按下面六段、顺序不变。
+**何时用**：用户问「明天买什么 / 明日操盘策略 / 复盘策略 / 这些票明天怎么做」。
 
-**1. 复盘日与数据质量**
+**来源路由**（避免重复运行与误用未发生数据）：
 
-- 写 `trade_date`、`frozen_at`、`context_version`；报告须写明「基于 <trade_date> 盘后复盘，用于其下一交易日」，复盘日不是目标交易日时不得说成当日结论。
-- `data_quality.degraded[]` / `missing[]` / `confidence{min,max,avg}` 逐项如实转述；`missing` 是分数缺失的代码，不是「没风险」。
-- `confidence` 汇总为 null 时写「置信度不可用」，不要补默认值。
+- 已有本次 `prep --json`：复用其 `strategy_context`（`context_version="sc_v1"`）与顶层 `review` / `sentiment` / `review_candidates` / `candidates` / `dragon_source`。
+- 没有对应复盘日 D 的 `prep` 结果：先探测既有 T0 `research schema` / `research query` 能力，用 `dragon-quant research query --dataset prep_snapshots --from D --to D --fields trade_date,result --json` 读回已存完整快照，核对行与 `result.trade_date` 均为 D；空集、错误、已存版本不支持均如实降级。D 由用户指定或实际复盘日期确定。若只问最新已存复盘，可在请求日期上限内通过同一查询的日期降序与 `--limit 1` 获取并明确标实际复盘日；确认是否符合用户请求，不冒充今日。目标日 T 已到时也可用 T0 `premarket --date T --json` 读取 `prep.result`，并核验上一复盘日。premarket 不接受未来日期。**不要**为了拿上下文重跑会写库的 `prep`。
+- 只读 `premarket` 时以 `prep.trade_date` / `prep.result.trade_date` 为复盘日、以 `trade_date` 为目标交易日；区分 `prep` 已发生的 T 日字段与 T+1 尚未发生的 `feedback` / `plan_review`，后者不得当已发生证据。
+- 默认输出骨架只有 `references/reports.md` 的 prep 固定四段；完整报告 = 同一骨架 + 诊断明细，不另设第二套段数模板。用户只要 `auction` 时按 `references/reports.md` 的 auction 四段，不走盘前八段或外部证据。
 
-**2. 市场情绪锚与风险锚**
+**字段语义**（按 `references/reports.md` 四段映射引用）：
 
-- `market.state` 按 `enums.state` 原值引用并给中文：strong 强 / neutral 中性 / weak 弱 / ice 冰点 / unknown 未知；`unknown` 不得写成「一般」或「无风险」。
-- 写 `market.score`、`market.coeff`；`market.evidence[]` 原文逐条引用（情绪锚）。
-- 风险锚只取 `market.anchors` 的 `broken_rate`、`height_d3_change`、`limit_down_cnt`；`height_d3_change=null` 写「三日高度变化未知」，不要当 0。
-- `market.unknown_reason` 非空时说明未知原因。
+- **情绪与市场参考仓位**：`sentiment.position_pct` 是「市场参考仓位」（0–1 小数，显示乘 100）；`null` 写未知，`0` 写不建议新建仓；引用 `sentiment.position_advice`、`temperature_score`、`limit_up_cnt`、`limit_down_cnt`、`broken_rate`、`degraded`。它**不是**单票仓位，不做组合加总。
+- **主线与角色**：`review.mainlines[]` 只取 `is_mainline=true` 并保持 `rank` 原顺序；`state` / `mainline_score` / `evidence` / `role_map` 作简明依据；`watchlist=true` 不是真主线；`mainline_unavailable` 与 `unknown_reason` 翻译为中文原因；`role_map` 为空写「该主线未识别出角色」。`role_map` 里的龙头是**观察身份**，与推荐列表分开。
+- **单票建议仓位三态**：`strategy_context.positions[].position_pct` 是「单票建议仓位」（占总资产百分比，已是百分数）；`>0` 且 `eligibility=eligible` 才是真实推荐；`0` 写「不建议新建仓」（**不是清仓**）；`null` 写「无法给出（数据或置信不足）」；`not_qualified` / `unknown` 不入推荐表。默认只逐只列真实推荐，`0` / `null` / 不合格按 `reason_code` 汇总计数与主要原因（`data_insufficient` 数据不足 / `hard_risk` 硬风险 / `suspended` 停牌 / `illiquid` 流动性不足 / `not_mainline` 非主线 / `score_below_floor` 分数不足 / `grade_no_position` 档位无仓位 / `confidence_insufficient` 置信不足 / `position_below_min_unit` 低于最小单位 / `compute_error` 计算错误），需要时按需展开全量 `positions[]`（含 `gate_trace` / `warnings`）；`position_basis[]` 可选引用，不自行重算。
+- **冻结预期与四态动作**：`feedback_plans[]` 是**唯一动作依据**；冻结预期位于 `feedback_plans[].expected`（T+1 投影）或 `review_candidates[].expectations`（T 日冻结原值），字段 `gap_low` / `gap_high` / `ratio_low` / `seal_by`；缺失即 `expected=null` + `unknown_reason="expectations_unavailable"` → 只观察（`observe_only`）、不新建仓，仍保留该推荐股并标「只观察」。动作只能取该条 `allowed_actions`，不得自增「加仓 / 追高 / 抄底」等。09:25 仅对照开盘缺口与五日匹配量比参考值，正式盘后四态使用竞价额比，依照 reports.md 的口径区别给出初判。
+  - **正反馈 `confirmed`**：开盘缺口与竞价量比达到 `expected` 的 `gap_low` / `ratio_low`，且在 `seal_by` 前封板或收盘强势 → `execute_plan` / `execute_partial`。
+  - **转弱 `weakened`**：缺口或量比未达标但尚未触发取消条件 → `downgrade_half` / `wait_pullback`（降档半仓，或只等回踩）。
+  - **负反馈 `invalidated`**：深度低开、收盘跌破前收、炸板次数达到条件、或主线跌出前列 → `cancel_entry` / `exit_via_sell_rules`（取消建仓；已有持仓交给策略规则）。
+  - **未知 `unknown`**：竞价或 T+1 行情缺失、`expected` 缺失 → 只有 `observe_only`，**不新建仓**；必须说明是「数据不足」，不是看空。
+  - 未到判定时点（竞价前 / 收盘前）写「尚未判定（wait），不新建仓」，不得预判为 `confirmed`；判定只能引用命令输出里的实际数值，缺数据就落到 `unknown`，不得用估算或记忆中的行情。
+- **组合与声明**：`portfolio.sum_pct` 是各单票建议仓位的机械和，**不可相加**当成一次买入；单票仓位彼此独立，不做归一、不做风险平价或相关性处理；`portfolio.warning="sum_exceeds_100"` 时在结论处提示「合计超过 100%，不能同时按此建仓」，仍不给优先级（不按 `review_score` 排「优先买哪只」，不给「先买 A 再买 B」）。原文引用 `disclaimer`；明确「阈值为待验证基线、不构成投资建议、不承诺收益」。
 
-**3. 主线板块、主线龙头与角色**
+**禁止**：把 `sentiment.position_pct`（市场参考仓位）当单票仓位；把 `0` 说成清仓；把 `unknown` 说成中性；做组合加总归一或推荐优先买入顺序；把未到判定时点的四态写成已确认；抄评分权重/阈值。
 
-- 按 `mainlines[]` 顺序写板块名、`state`（原样引用，不要套用 `enums.state`）、`mainline_score`、`evidence[]`；`unknown_reason` 非空时说明。
-- `role_map` 角色键对应中文：`leader` 龙头 / `vanguard` 先锋 / `mainstay` 中军 / `capacity` 容量核心 / `follower` 跟风；值为代码，用 `positions[]` 查名称。
-- `role_map` 为空就写「该主线未识别出角色」；不得凭涨幅或分数自行指派角色，也不得把 `role=null` 的标的说成跟风。
-- 可用 `positions[].mainline`（板块、排名、状态）补充该股所属主线。
-
-**4. 全部详细标的（`positions[]`）**
-
-- **必须逐只覆盖全部 `positions[]`**，包括单票建议仓位 `0` / `null` 的标的；不得只列可买清单。
-- 每只写：代码/名称、`role`（`null` → 「未识别角色/诊断标的」）、`review_score`（`null` → 「分数缺失」并给 `missing_dims`）、`review_grade`、`confidence`、`eligibility`（`eligible` / `not_qualified` / `unknown`）。
-- 单票建议仓位三态：`>0`「单票建议仓位 X%」；`0`「单票建议仓位 0，不建议新建仓」；`null`「单票建议仓位无法给出（数据或置信不足）」。**`position_pct=0` 不是清仓**。
-- `reason_code` 按 `enums.reason_code` 原值引用：`data_insufficient` 数据不足 / `hard_risk` 硬风险 / `suspended` 停牌 / `illiquid` 流动性不足 / `not_mainline` 非主线 / `score_below_floor` 分数不足 / `grade_no_position` 档位无仓位 / `confidence_insufficient` 置信不足 / `position_below_min_unit` 低于最小单位 / `compute_error` 计算错误。
-- `position_basis[]` 可选引用（`factor` / `value` 原值），不自行重算；`warnings[]` 有则转述。
-- 不按 `review_score` 排「优先买哪只」，不给出「先买 A 再买 B」的顺序。
-
-**5. 正反馈 / 负反馈与动作（`feedback_plans[]`）**
-
-- `feedback_plans[]` 是**唯一动作依据**；动作只能取该条的 `allowed_actions`，不得自增「加仓 / 追高 / 抄底」等。
-- `expected` 有值时逐项原文引用冻结预期：`gap_low`、`gap_high`、`ratio_low`、`seal_by`；不得改写成自己的阈值，也不得补数字。
-- 按 `conditions[]` 说明四态：
-  - **正反馈 `confirmed`**：开盘缺口与竞价量比达到 `expected` 给出的 `gap_low` / `ratio_low`，且在 `seal_by` 前封板或收盘强势 → 动作 `execute_plan` / `execute_partial`。
-  - **转弱 `weakened`**：缺口或量比未达标但尚未触发取消条件 → 动作 `downgrade_half` / `wait_pullback`（降档半仓，或只等回踩）。
-  - **负反馈 `invalidated`**：深度低开、收盘跌破前收、炸板次数达到条件、或主线跌出前列 → 动作 `cancel_entry` / `exit_via_sell_rules`（取消建仓；已有持仓交给策略规则）。
-  - **未知 `unknown`**：竞价或 T+1 行情缺失、`expected` 缺失 → 动作只有 `observe_only`，**不新建仓**；必须说明是「数据不足」，不是看空。
-- 未到判定时点（竞价前 / 收盘前）写「尚未判定（wait），不新建仓」，不得预判为 `confirmed`。
-- `expected=null` 且 `unknown_reason="expectations_unavailable"` 时，只能「观察，不新建仓」。
-- 判定只能引用命令输出里的实际数值；缺数据就落到 `unknown`，不得用估算或记忆中的行情。
-
-**6. 组合提示与声明**
-
-- `portfolio.sum_pct` 是各单票建议仓位的机械和，**不是可执行组合，也不可相加当成一次买入**；单票仓位彼此独立，不做归一、不做风险平价或相关性处理。
-- `portfolio.warning="sum_exceeds_100"` 时在报告开头提示「合计超过 100%，不能同时按此建仓」，仍不给优先级。
-- 原文引用 `disclaimer`；明确「阈值为待验证基线、不构成投资建议、不承诺收益」。
-
-**回退**：`strategy_context` 缺失或 `context_version` 不认识时，只输出旧摘要（四行 + 逐只清单）并说明「没有结构化策略上下文，无法给出条件化明日策略」；不得拼凑阈值、仓位或动作。修复路径见 `references/playbooks.md`。
-
-**禁止**：把评分权重/阈值抄进叙述；把 `sentiment.position_pct`（市场参考仓位）当单票仓位；把 `0` 说成清仓；把 `unknown` 说成中性；做组合加总归一或推荐优先买入顺序。
+**回退**：`strategy_context` 缺失或 `context_version` 不认识时，保留四段骨架，只用旧摘要中有依据的数据填充并说明「没有结构化策略上下文，无法给出条件化明日策略」；不得拼凑阈值、仓位或动作。修复路径见 `references/playbooks.md`。
 
 ## auction
 
@@ -103,7 +76,7 @@
 
 **快照命中（`mode="snapshot"`）**：当日已有可用快照时直接只读返回，标题为「快照｜来自缓存」。`--json` 在 `source` 后多一个 `from_cache=true`，`pool_source="snapshot"`，`saved_count=0`、`scored_count=candidate_codes=可用快照数`、`snapshot_saved_count=0`、`snapshot_ok=true`、`snapshot_skipped="cache_hit"`；`failed` 只含损坏快照行（`stage="snapshot"`），部分损坏时 `ok=false` 但 exit 0。**重点：不重算强度、不伪造 prep 血缘；普通 auction 永远优先最新快照，想更新必须 `--force`；想按当前算法重算已存资产用 `--recompute DATE`。**
 
-- `pool_source=prep`：候选来自严格 T-1 的复盘推荐；`pool_source=legacy` 表示回退到最近若干交易日的龙头并集。
+- `pool_source=prep`：0.8 候选来自严格 T-1 `prep_snapshots` 的 `review_candidates` **全详细池**（含 `position_pct=0/null`）；`pool_source=legacy` 表示回退到最近若干交易日的龙头并集（`lookback_dates` 给出窗口）。
 - `fallback_reason`：`no_snapshot` / `snapshot_read_error` / `calendar` / `empty_snapshot` / `no_eligible` / `all_ignored` 等。回退时这批候选不是今天的盘前重点，解读要降权。
 - `data_quality.status`：`ok`（五维完整）/ `degraded`（可评价但缺非必要输入，`rank=null`，`rank_reason=partial_data`）/ `unavailable`（必要输入缺失，`strength/level=null`，**不是看空**）。稳定原因码见 `data_quality.reason_codes`。
 - `risk_events[]`：盘口估计事件（含 `veto`），不是订单级成交。只有 `limit_down_queue_sell` / `high_position_green_increasing` / `strong_to_weak` 三个核心窗口或静态价格事实事件会 veto；`cancel_spoof_pre20` 等 09:20 前证据永不 veto。
@@ -117,7 +90,7 @@
 - `status` 区分：`scored`（可评价）/ `vetoed`（真实风险）/ `unavailable`、`empty`、`failed`、`unknown`（数据不足，不是看空）；`data_quality.status="degraded"` 表示可评价但不完整（`rank=null`），不能与 `unavailable` 混为一谈。
 - `actions[]` 只有 `observe` / `await_confirmation` / `flag_risk` / `request_data` 四类；每条必须带 `requires`，09:30 后的检查点必须 `requires="post_open"` 且文本是条件句（「若…则观察…」），不得写成已发生事实。
 - 预案最多 4 条，必须是 `actions[]` 的原文或等价改写。禁止承诺收益或给出交易指令，禁止省略 `validation_status=baseline_unvalidated`。
-- 若用户同时要求对照昨日计划，可**另行只读** T-1 `prep` 的 `strategy_context.positions[].expectations` 并排展示；auction 输出不嵌入也不重算 prep 预期，缺失就写「无 T-1 预期」，不得补造阈值。
+- 默认四段报告（含「昨日关注股预期兑现对照」）按 `references/reports.md`：冻结预期取 `feedback_plans[].expected` 或 `review_candidates[].expectations`（`gap_low`/`gap_high`/`ratio_low`/`seal_by`），实际值取官方开盘缺口 `official_open_gap_pct` 与 `volume_ratio_5d`；auction 输出本身不嵌入也不重算 prep 预期，缺失写「无 T-1 预期」/「只观察」，不得补造阈值或换算口径。
 
 ## 指标解释契约（任何胜率/成效回答必带）
 

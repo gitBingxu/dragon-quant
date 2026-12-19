@@ -62,8 +62,9 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 | 你说 | Agent 做 |
 |------|----------|
 | 「今天有什么真龙？」 | `scan` 五维扫榜 → 汇报榜单、评分与否决原因 |
-| 「帮我复盘今天」 | `prep` → 主线、情绪温度、建仓建议一屏简报 |
-| 「竞价怎么样？」 | `auction` → 近期真龙竞价强度分级与方向判断 |
+| 「帮我复盘今天」 | `prep` → 四段日常报告：今日主线、下一交易日建议总仓位、关注股票、次日验证与风险 |
+| 「竞价怎么样？」 | `auction` → 四段：今日条件建仓建议、昨日关注股预期兑现对照、近五日龙头竞价强度榜、开盘确认与风险（随后 T0 `premarket --date T` 做计划 join） |
+| 「明天买什么 / 明日操盘策略」 | 复用本次 `prep` 或 T0 读回已存复盘快照 → 冻结预期与四态条件 |
 | 「给我盘前预案」 | `premarket`（只读）→ 盘前作战卡 |
 | 「回测一下这批龙头」 | `review` → 双口径回测统计，打开面板 |
 | 「跑 5 月账户回测」 | `review-account` → 权益、回撤、买点统计与逐笔交易 |
@@ -72,7 +73,9 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 | 「买卖点胜率如何？」 | `bs-eval` 假想回放 → `/bs` 页面数据 |
 
 安全边界：Agent 只开放**十一类白名单能力**，遵守时点门禁（如 `scan` 15:00 后才跑），写操作
-必须先经你确认，不提供投资建议。自定义策略/用户因子的完整流程见
+必须先经你确认，不提供投资建议。prep / auction 日常报告默认都是同一套固定四段骨架（完整报告 =
+同骨架 + 诊断明细），字段映射与降级口径见
+[reports 模板](skills/dragon-quant/references/reports.md)。自定义策略/用户因子的完整流程见
 [workspace 指南](skills/dragon-quant/references/workspace.md)。安装矩阵与交互协议详见
 [development 模块文档](docs/agent/development.md)。
 

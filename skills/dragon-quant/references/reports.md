@@ -1,153 +1,117 @@
-# reports — prep / auction 报告模板
+# reports — prep / auction 日常报告模板
 
 **何时读我**：需要为盘后复盘（prep）或集合竞价（auction）生成结构化报告时。
 
-**盘前预案**：盘前作战卡八段模板（一页结论 / 剧本 / 角色 / 作战卡 / 时间表 / 持仓 / 不做什么 / 归因）与三锚/四态、候选作战卡见 `references/premarket.md`；本文不复制正文。
+**盘前预案**：盘前作战卡八段模板（一页结论 / 剧本 / 角色 / 作战卡 / 时间表 / 持仓 / 不做什么 / 归因）与三锚/四态、候选作战卡见 `references/premarket.md`；本文不复制正文。用户只要 `auction` 时按本文四段交付，不用八段模板或外部证据替代。
 
-**通用规则**：报告**默认对话交付** Markdown；只有用户明确要求保存时才写入**指定路径**，写前**确认**。每段固定三栏语义：**事实**（CLI 字段/数值/来源）、**解读**（允许的推断，必须标注）、**待验证**条件（下一时点如何证伪/观察）。没有字段支撑的内容写“不在本次数据范围”，不补造、不补 0。
+**通用规则**：报告**默认对话交付** Markdown；只有用户明确要求保存时才写入**指定路径**，写前**确认**。表格和短句区分**事实**（CLI 字段/数值/来源）、**解读**（允许的推断，必须标注）、**待验证**条件（下一时点如何证伪/观察）。正文使用中文业务名称，翻译英文枚举和原因码，代码字段、版本、哈希及详细诊断留给按需附录。没有字段支撑的内容写“不在本次数据范围”，不补造、不补 0。无数据的维度不单独出空表（只在覆盖行/尾注说明）。开头只用一行交代日期、必要的数据时点、缓存状态与重大降级；不重复同一事实。
 
-## prep 复盘报告
+**唯一默认骨架（Template Method）**：prep 与 auction 都固定四段——骨架固定、字段按条件映射，不维护第二套段数模板。用户要「完整报告 / 展开」时 = 同一四段骨架 + 末尾「诊断明细」附录，不重排、不加段。文中「次日 / 下一交易日」指下一交易日，不推算具体日历日期。
+
+## prep 日常报告（默认四段）
 
 ```markdown
 # 复盘报告｜{trade_date}
 
-- 目标交易日：用于其下一交易日（不自行推算具体日期，以交易时点与 CLI 输出为准）
-- 数据质量：{strategy_context.data_quality.confidence}；降级：{degraded}；缺失代码：{missing}
-- 血缘：context_version={context_version}；dragon_source.window_days={n}；snapshot={frozen_at}
-- 声明：本报告由 dragon-quant CLI 输出整理，阈值为待验证基线，不构成投资建议，不承诺收益。
+基于 {复盘日} 盘后数据，用于下一交易日。{必要的重大数据缺口或组合风险}
 
-## 1. 复盘日与数据质量
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| strategy_context.trade_date / frozen_at / context_version | 复盘日不是目标交易日时，不得说成当日结论 | 目标交易日盘后复核 |
+## 1. 今日市场主线
+| 排名 | 主线题材 | 状态 / 强度 | 核心股票 | 主要依据 |
+|---|---|---|---|---|
+| {名次} | {板块名称} | {中文状态 / 主线分} | {龙头及其他核心角色的名称、代码} | {简明证据} |
 
-## 2. 市场环境与流动性
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| macro.available / session / instruments[].caliber / degraded | 外围与美债/黄金只作环境背景 | 次日盘前/盘后更新 |
+## 2. 下一交易日建议总仓位
+- **市场参考仓位：{仓位百分比或未知}**
+- 依据：{情绪、最关键的市场证据及必要的降级说明}
 
-## 3. 情绪与风格
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| review.market.state / score / coeff / evidence / unknown_reason | 情绪回答“能不能做/容错高低” | 次日竞价与收盘验证 |
+## 3. 下一交易日关注股票
+| 股票 | 所属主线 / 角色 | 单票建议仓位 | 关注理由 | 次日竞价及封板预期 |
+|---|---|---|---|---|
+| {名称与代码} | {题材与中文角色} | {单票仓位百分比} | {角色依据、关键事实或复盘评级} | {预期高低开区间 / 最低竞价额比 / 封板时间} |
+- 其余标的：{不建议新建或数据不足的数量及主要原因}
 
-## 4. 主线题材
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| main_boards；review.mainlines[].state / mainline_score / evidence | 主线回答“做哪里” | 次日板块强度是否延续 |
-
-## 5. 龙头与核心角色
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| positions[] 全量：role / review_score / review_grade / confidence / eligibility / position_pct / reason_code / gate_trace | 龙头是表达与观察锚，不是买入指令 | 次日竞价缺口/量比/封板 |
-
-## 6. 当日计划与实际对照（仅存在 T-1 计划时）
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| feedback.items[].state / unknown_reason / checkpoint；plan_review.planned_* / actual_* / outcome_pct / attribution | 反馈是评估证据，不是买卖指令 | 实际执行数据缺失时保持 null |
-
-## 7. 明日条件计划
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| strategy_context.feedback_plans[].expected（gap_low / gap_high / ratio_low / seal_by）与 conditions[] 四态 | 只引用冻结预期，不新增阈值 | 正/负/未知条件逐条列出 |
-
-## 8. 待验证条件与风险
-- 数据缺口：{degraded / missing / suspended_codes / dragon_source}
-- 需要下一时点确认的条件：{条件清单}
-- 风险：{降级、回退、快照版本、执行数据缺失}
-
-## 9. 声明
-原文引用 disclaimer；不构成投资建议；不承诺收益。
+## 4. 次日验证及主要风险
+- 次日验证：{最关键的触发和失效条件}
+- 主要风险：{影响判断的实际缺口和风险}
+- {声明}
 ```
 
-**字段来源与缺失回退**
+**字段来源与条件映射（prep）**
 
-| 段落 | 字段来源 | 缺失 / 降级处理 | 措辞约束 |
+| 段落 | 字段来源 | 条件 / 缺失回退 | 措辞约束 |
 |---|---|---|---|
-| 1 | `strategy_context.trade_date`、`frozen_at`、`context_version`、`data_quality` | `confidence=null` 写“置信度不可用”；`missing` 是分数缺失代码，不是无风险 | 不补默认值 |
-| 2 | `macro.available/session/instruments/degraded`；`sentiment` 计数 | 品种缺失写“不在本次数据范围” | 不把 `previous_session` 说成当日 |
-| 3 | `review.market.state/score/coeff/evidence/unknown_reason` | `unknown` 原样写“未知”，不写“中性” | 不套用阈值 |
-| 4 | `main_boards`、`review.mainlines[]` | `mainline_unavailable` 写“主线不可用” | 不凭涨幅自行指定主线 |
-| 5 | `review_candidates` / `strategy_context.positions[]` | `position_pct=0` 写“不建议新建仓”，**不是清仓**；`null` 写“无法给出” | 逐只覆盖，不排优先买入顺序 |
-| 6 | `feedback`、`plan_review` | 无 T-1 计划是合法缺席；`actual_* = null` 写“未成交或数据缺失” | 不编造成交价/仓位 |
-| 7 | `strategy_context.feedback_plans[]` | `expectations_unavailable` → 只观察；`unknown` → `observe_only` | `allowed_actions` 是唯一动作依据 |
-| 8 | `dragon_source`、`suspended_codes`、`degraded` | 历史缺口不可再生，如实说明 | 不假装补采成功 |
-| 9 | `disclaimer` | 缺失时写“声明不可用” | 不省略“不构成投资建议” |
+| 1 | `review.mainlines[]`（`is_mainline`/`watchlist`/`rank`/`state`/`mainline_score`/`role_map`/`evidence`/`unknown_reason`） | 只列 `is_mainline=true`，保持 rank 原顺序；`mainline_unavailable` 或全空 → 「主线不可用（原因）」；`watchlist=true` 不是真主线；`role_map` 空 → 「该主线未识别出角色」 | 角色代码按快照关联名称，缺失只列代码；不凭涨幅自行指定主线；`unknown_reason` 翻译为中文原因 |
+| 2 | `sentiment.position_pct`（市场参考仓位，0–1 小数 → ×100 百分数）、`position_advice`、`temperature_score`、计数、`degraded` | `null` → 未知（不补 0）；`0` → 不建议新建仓 | 标「市场参考仓位」，不是单票仓位；不做组合加总 |
+| 3 | `strategy_context.positions[]`（`eligibility`/`position_pct`/`mainline`/`role`/`review_grade`/`review_score`/`confidence`/`reason_code`）+ `feedback_plans[].expected`（按 `code` join） | 推荐集 = `eligibility=eligible` 且 `position_pct>0`，保持原顺序；`position_pct` 已是百分数，不再 ×100；`expected` 缺失（`unknown_reason="expectations_unavailable"`）→ 保留该股标「只观察（observe_only）」；`strategy_context` 缺失/版本不认识 → 「无法给出」；`review` 可用但无推荐 → 「0 只 / 无可准备建仓」 | `position_pct=0` 是「不建议新建仓」**不是清仓**；`null` 是「无法给出」；全量 `positions[]`（含 0/null）默认只按 `reason_code` 汇总计数与主要原因，按需展开 |
+| 4 | `data_quality`、`dragon_source.window_days`、`portfolio.warning`、`disclaimer` | 缺失写「缺失/不可用」，不填 0 | 组合不可相加、不做归一；不按分数排「优先买哪只」 |
 
-**框架顺序**：市场环境/流动性 → 情绪与风格 → 主线题材 → 龙头/核心角色 → 当日计划与实际对照 → 明日条件计划。情绪回答“能不能做/容错”，主线回答“做哪里”，龙头是表达与观察锚，明日计划必须写正/负/未知条件。
+**默认汇总（§3）**：`0` / `null` / 不合格（`not_qualified`）或资格未知不入推荐表，按单票仓位三态及资格给出互斥摘要，避免重复计数；需要时再附全量。主线龙头与推荐列表保持区分，不因 `role=leader` 就列入。关注理由优先用同 code 的 `review_candidates[].role_basis`、已知客观事实与复盘评级，避免只报分数或无信息的空原因。预期区间用百分比、量比用倍数，`seal_by=null` 表示无封板时间要求；正负值保留。若 `portfolio.warning="sum_exceeds_100"`，在结论处提醒「合计超过 100%，不能同时按此建仓」。无推荐或关键数据缺失时直接用一句结论代替空表，仍保留四段标题。
 
-**明确排除**：固定阈值、仓位数字、因果断言、确定性周期、收益背书、主力动机推断。
+**完整报告（按需）**：同一四段骨架 + 末尾诊断明细附录：全量 `positions[]`（含 `reason_code`/`gate_trace`/`warnings`）、`feedback`/`plan_review`（仅存在 T-1 计划时）、`macro`/`main_boards`、`review.portfolio`、`dragon_source`。旧快照缺结构化策略上下文时仍保留四段，用可核实的旧市场摘要填写对应部分，关注名单和条件不可用就明确写出，默认不倾倒旧逐只清单。
 
-## auction 竞价报告
+## auction 日常报告（默认四段）
 
 ```markdown
 # 竞价报告｜{trade_date}
 
-- 快照时点：09:25（集合竞价终态）
-- 实际运行时点：{run_at}（09:30 后运行仍读取/采集 09:25 终态）
-- 数据来源：mode={mode}；source={source}；pool_source={pool_source}；fallback_reason={fallback_reason}
-- 缓存：from_cache={from_cache}；validation_status={validation_status}
-- 数据质量：{data_quality.status}；原因码：{reason_codes}
-- 声明：本报告是候选池竞价快照，不是全市场/全板块结论；不构成投资建议。
+09:25 终态｜实际运行时点 {时点}｜{缓存状态}｜昨日计划 {复盘日或不可用}。{主要数据缺口}
 
-## 1. 快照时点与口径
-- 09:15–09:20 可撤单；09:20–09:25 不可撤单；09:25 形成开盘价。
-- 09:25 前的**匹配量**不是实际成交量；本报告不把它当成交量。
-- 09:30 后运行仍读取/采集 09:25 集合竞价终态，正常生成竞价强度报告；报告标注实际运行时点与缓存状态。
-- 快照命中时明确“来自缓存，未重新采集”。
+## 1. 今日条件建仓建议
+**{最值得关注的股票或暂无候选或无法判断}**。{昨日单票参考仓位、符合预期的关键依据及开盘待确认条件}
 
-## 2. 大盘温度
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| 本次数据不含全市场竞价温度/指数 | 不在本次数据范围 | 开盘后观察指数与涨跌家数 |
+## 2. 昨日关注股预期兑现对照
+| 股票 | 昨日预期 | 实际高低开 / 五日量比 | 是否符合预期（初判） | 今日建议 |
+|---|---|---|---|---|
+| {名称与代码} | {预期区间 / 最低竞价额比 / 封板时间} | {实际开盘幅度 / 五日匹配量比} | {竞价阶段结论} | {允许动作} |
 
-## 3. 板块方向
-| 事实 | 解读 | 待验证条件 |
-|---|---|---|
-| 本次数据只覆盖候选池，不含板块竞价数据 | 不在本次数据范围 | 开盘后观察板块联动 |
+## 3. 近五个交易日龙头竞价强度榜
+| 名次 | 股票 | 等级 / 强度 | 实际高低开 / 五日量比 | 方向 | 昨日关注 |
+|---|---|---|---|---|---|
+| {名次} | {名称与代码} | {等级 / 分数} | {开盘幅度 / 量比} | {中文方向} | {是/否/未知} |
 
-## 4. 个股竞价结构
-| 排名 | 代码/名称 | 等级 | 强度 | 方向 | 关键证据 | 数据状态 |
-|---|---|---|---|---|---|---|
-| {rank} | {code/name} | {level} | {strength} | {direction} | {evidence_summary} | {data_quality.status} |
+覆盖 {有竞价记录数}/{已核实龙头数}，可排名 {数量}；{关键否决、降级与缺失}
 
-## 5. 风险
-- `is_weak=true` / `reject_reason`：真实风险否决，不是低分档位。
-- `risk_events[]`：盘口估计事件，不是订单级成交。
-- `unavailable` / `empty` / `failed`：数据不足或采集失败，不等于看空。
-- `unverified=true`：本次评价不可用，分数只能当诊断值。
-
-## 6. 开盘后验证（仅额外行情观察）
-本节只用于 09:30 后的额外观察，不是竞价事实，**不得倒填**为 09:25 结论。
-| 条件（来自 actions[]） | 观察点 | 证伪条件 |
-|---|---|---|
-| {action} | {requires / post_open} | {若…则不成立} |
-
-## 7. 待验证与声明
-- 候选池血缘：{pool_source / fallback_reason}
-- 未覆盖维度：全市场温度、板块方向、实际成交量
-- 原文引用 validation_status 与 disclaimer；不构成投资建议。
+## 4. 开盘确认与风险
+- 开盘确认：{最关键的下一检查点和失效条件}
+- 风险：{影响建仓结论的主要风险及数据限制}
+- {声明}
 ```
 
-**字段来源与缺失回退**
+**口径与条件映射（auction）**
 
-| 段落 | 字段来源 | 缺失 / 降级处理 | 措辞约束 |
-|---|---|---|---|
-| Header | `trade_date`、`mode`、`source`、`pool_source`、`fallback_reason`、`from_cache`、`validation_status`；`run_at` 由 Agent 记录 | `from_cache=true` 必须写“缓存”；`pool_source=legacy` 必须写“非今日盘前推荐” | 不伪装实时；09:30 后运行仍标 09:25 终态 |
-| 1 | 固定时点语义 + `mode` | 无字段的维度写“不在本次数据范围” | 不把 09:25 前匹配量当成交量 |
-| 2 | 无 | 明确“不在本次数据范围” | 不伪造大盘/板块数据 |
-| 3 | 无 | 明确“不在本次数据范围” | 不从候选池反推板块 |
-| 4 | `snapshots[]` 的 `rank/strength/level/direction/dims/evidence_summary/data_quality` | `rank=null` 写 `rank_reason`；`unavailable` 不写分数 | 不把 `unavailable` 说成弱 |
-| 5 | `is_weak`、`reject_reason`、`risk_events` | `empty`/`failed` 分开说明 | 不把数据不足说成看空 |
-| 6 | `strategy_context.positions[].actions[]` | 上下文缺失 → 只输出旧摘要并说明 | 仅额外行情观察；不得把 09:30 后观察倒填成竞价事实 |
-| 7 | `validation_status`、`disclaimer` | 缺失时写“不可用” | 不承诺收益 |
+- **时点口径**：09:15–09:20 可撤单；09:20–09:25 不可撤单；09:25 形成开盘价；09:25 前的**匹配量**不是实际成交量。09:30 后运行仍读取/采集 09:25 终态并正常出报告；只有额外行情观察才归「开盘后验证」，不得倒填为 09:25 结论。
+- **§1 条件建仓**（模型条件预案，不是买入指令）：交集 = T-1 prep **真实推荐集**（`eligibility=eligible` 且 `position_pct>0`）∩ §2 竞价**初步符合预期** ∩ `premarket action_ceiling.status="wait"` ∩ 可用、无 veto、无已知硬风险、同口径完整数据（`data_quality.status="ok"`，行可用即非 `unavailable`/`empty`/`failed`/`unknown`）；用 `premarket.candidates[]`（`prep.expectations` / `auction`）与 `action_ceiling` 做冻结计划 join。
+  - 用现有竞价 `rank`/`strength` 在合格候选中指明领先的一只；同强度/名次并列可说明并列，**不发明打分或顺序买入规则**。一个都不满足 → 「今日暂无条件建仓候选」；关键数据缺失 → 「无法判断」。
+  - 只给「等待验证」、`requires`（开盘确认 / 外部硬风险 / 账户闸门）与 `after_verification` 四态映射；高于上限、低于预期、缺数据、未获准建仓（`no_new_position`/`observe_only`）都不提升为条件建仓候选。
+  - 账户闸门 `gates.account.status="unknown"` 时写「账户闸门未确认，不声称可执行仓位」。竞价强度榜只展示强弱，与条件建仓用途不同。
+- **§2 预期兑现对照**：集合 = T-1 prep 同一推荐集，**完整逐只**；昨日有而今日缺的代码保留并写「今日无竞价行/未覆盖」与原因。预期取冻结 `gap_low`/`gap_high`/`ratio_low`/`seal_by`；实际用官方开盘缺口 `official_open_gap_pct`（百分点）与 `volume_ratio_5d`（倍数，在 `raw_factors`），**不得用部分历史量比替代**。当日竞价评分的五日量比来自匹配量，prep 盘后反馈的竞价额比优先以昨日金额为基准、缺失才用有效历史金额均值，两者口径不同。因此这里对量能阈值只做五日量比参考对照，逐只注明结论是 09:25 初判；正式的竞价额比判断及封板兑现留待盘后反馈，不宣称其已经达标。按序判定：
+  1. 真实 veto（`is_weak=true` 或明确 `status="vetoed"`）→ 「风险否决」，引用 `reject_reason`；即使缺其他字段也单列。仅有缺盘口等 `reject_reason` 不代表否决；
+  2. 必要信息缺失/不可用、冻结上限缺失（如 `gap_high` 为 null）或实际缺口单位不能核实 → 不完整判定，统一写「无法判断」并保留已知证据；仅部分可验证要注明。受支持的当前契约中冻结开盘上下限与实际缺口同为百分点，直接比较，不依据数字大小猜测或换算；
+  3. 缺口 < `gap_low` 或五日匹配量比 < `ratio_low` → 「低于预期（初判）」；注明是价格未达标还是量能参考未达标；
+  4. 缺口 > `gap_high` 且五日匹配量比参考达到 → 「高于预期区间 / 追价警戒」；
+  5. `gap_low` ≤ 缺口 ≤ `gap_high`（含端点）且五日匹配量比 ≥ `ratio_low` → 「竞价符合预期（初判），开盘后待确认」。
+  质量降级、未知不当作弱或中性；封板截止/收盘不能在 09:25 宣布达成，整日四态（`confirmed` 等）只在实际判定时点写。
+- **§3 五日强度榜**：窗口 = T 日严格早于 T 的最近五个交易日【T-5..T-1】，以 T-1 prep 的 `dragon_source.dates` / `window_days` 确认，注明实际起止日期；若已证实 prep 非紧邻上一交易日，不用其旧窗口冒充。若用有效 legacy collect 的 `lookback_dates`，注明窗口并区分「有记录日」与「严格交易日」。入选身份 = 冻结 0.8 真龙并集：`review_candidates[].legacy.in_candidates=true`（真龙 raw）+ `prep.result.candidates[]` 中同 code 不在 `review_candidates` 的 raw-only 行（`review_pool=true` 的截断/排除兜底），按 code 去重并核验窗口血缘；**不得**拿整个 `review_candidates`、`role=leader` 或 `candidates[].is_true_dragon`（兼容投影为 null）当五日龙头。
+  - 旧/缺失快照无法确认身份且窗口日期确切时，可只读探测白名单 `research query --dataset dragons --from D1 --to D2 --fields trade_date,code,name --json`（处理分页/空/错误/日期过滤）；只核实真实入选，不完整时标已知范围与缺日；绝不从日历日/候选池猜测；优先冻结路径，不强制额外 query。
+  - 排序只用 T 日既有 `rank`/`strength`（同版本 `config_version`、完整质量、非 veto、非 unverified）；显示原有全池名次或明确标注「子集显示序」、名称代码、等级/强度、实际高开幅/量比、方向、是否昨日关注。被否决/降级/无数据（含入选但 `pool_source=prep` 未采集的龙头）单列/汇总代码、原因与「覆盖 M/N」（M 为有竞价记录的已核实龙头数，N 为已核实龙头并集数，并给可排名数）；窗口缺日或 `dates[].status` 为 error 时，即使已知 N 只全部有数据也注明五日入选范围不完整；不可排名不能写成强弱末位，缺分不填零。
+  - 默认给前五名与其余数，完整按需展开；可能有入选龙头不在实际采集池，**不追加** `--force`/`--pool` 等写路径；不能用回看后续行情倒填 09:25。缓存快照可能无原始池血缘：按已知日期与入选身份独立关联，不依赖池来源；无可靠窗口时保留榜标题并明确「不可用」。
+- **§4 风险与覆盖**：`unavailable` / `empty` / `failed` / `unverified` / `degraded` 都不等于看空；`from_cache=true` 必须写「来自缓存，未重新采集」且不冒充本次结果；大盘/板块无数据只在覆盖提示一行，不占正文。无计划或无可排名龙头保留各段标题与简短结论，省略空表。正文用中文显示 `validation_status=baseline_unvalidated` 为模型基线待验证。
 
-**明确排除**：确定性筛选公式、主力必拉升、确定性结论、收益背书。
+**auction 与 premarket 的 join、血缘校验（默认执行顺序）**
+
+1. 默认执行 `auction --json`（T1，遵循 T1 授权）后，**必须**执行同 T 的 `premarket --date T --json`（T0；先做叶子能力探测）；用 `premarket.prep.result`、`candidates[].prep.expectations`、`candidates[].auction`、`action_ceiling` 做冻结计划 join。
+2. 保留 auction 本次真实 `failed`/`empty`/`snapshot_error`/`from_cache`，**不能用旧缓存冒充本次结果**；本次竞价事实以本次 auction 输出为准。按 code 核对 premarket 竞价行与本次结果，失败、空盘口或缺行优先保留本次状态；快照保存失败、两侧该股证据不一致时不可用旧行的 `action_ceiling` 提升为条件建仓。
+3. 校验两边 `trade_date` 与上一计划血缘：`collect.prep_snapshot_date` 与 `premarket.prep.trade_date` 矛盾、`proven_gap=true`、`plan_usable=false`、日期错或快照缺失 → 不能宣称「昨日计划已验证 / 条件建仓」。
+4. `proven_gap=null` 表示仅凭离线信息不能声称已证实相邻交易日；如 collect 通过严格 T-1 prep 路径取得的 `prep_snapshot_date` 一致，则引用这项日期证据，否则注明相邻日未独立核实，相关结论标为暂定。
+5. 只读失败降级时保留有用竞价事实，**不另跑 `prep`、不强制重采、不触发因子构建**。
+
+**完整报告（按需）**：同一四段骨架 + 诊断明细附录：`snapshots[]` 全量（`rank`/`strength`/`level`/`direction`/`data_quality_status`/`reject_reason`/`risk_event_codes`）、`strategy_context.positions[]` 全量、`risk_events[]`、`quote`/`quote_missing`、`saved`/`empty`/`failed`/`snapshot_error`。
 
 ## 通用措辞约束
 
-- 事实与推断分开；推断必须写“解读：”。
-- 缺失写“缺失/不可用/不在本次数据范围”，不写 0、不写“弱/看空”。
-- 不把 `unknown` 写成“中性”；不把 `position_pct=0` 写成“清仓”。
-- 不按分数排“优先买哪只”，不给“先买 A 再买 B”。
-- 不复制权重、阈值、策略字段名与数值。
+- 事实与推断分开；推断必须写「解读：」。
+- 缺失写「缺失/不可用/不在本次数据范围」，不写 0、不写「弱/看空」。
+- 不把 `unknown` 写成「中性」；不把 `position_pct=0` 写成「清仓」。
+- 不把 `sentiment.position_pct`（市场参考仓位）当单票仓位；不做组合加总归一。
+- 不按分数排「优先买哪只」，不给「先买 A 再买 B」。
+- 不复制权重或自行设定策略阈值；引用当前冻结预期的实际数值。报告末尾引用 CLI 声明，说明模型基线待验证、不构成投资建议、不承诺收益。

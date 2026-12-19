@@ -154,8 +154,9 @@ dragon-quant review-account --from 20260101 --to 20260201 --strategy user:exampl
 
 ### 数据与存储
 
-行情链路 **TDX（`tmdx`，首选，个股 K 线/分时）+ 同花顺（板块）+ 腾讯（批量行情）**，`scan`
-与 `data` 命令无需 Cookie；雪球仅老链路（账户/复盘）使用。本地 SQLite 持久化
+行情链路 **TDX（`tmdx`，首选，个股 K 线/分时）+ 同花顺（板块）+ 腾讯（批量行情/收盘盘口）**，`scan`
+与 `data` 命令无需 Cookie；`data kline/minute` 与 `vpa` 默认 TDX，也可显式 `--source tencent`；
+雪球链路已整体退役（账户/复盘/VPA/Web 均已走 TDX）。本地 SQLite 持久化
 （惰性初始化、WAL、线程安全），数据资产支持云端双向同步。
 架构见 [architecture](docs/agent/architecture.md)，同步见 [assets](docs/agent/assets.md)。
 

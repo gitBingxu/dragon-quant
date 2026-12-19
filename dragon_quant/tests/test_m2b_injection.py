@@ -19,7 +19,7 @@ from dragon_quant.infra.provider.bundle import ProviderBundle
 from dragon_quant.review_account.models import Snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
-PROVIDER_NAMES = ("tdx", "ths", "xueqiu", "tencent")
+PROVIDER_NAMES = ("tdx", "ths", "tencent")
 DAY = "2026-09-07"
 
 
@@ -119,13 +119,13 @@ class TestVpaInjection(unittest.TestCase):
         from dragon_quant.vpa.engine import analyze
 
         bundle = fake_bundle()
-        bundle.xueqiu.get_kline.return_value = vpa_bars()
+        bundle.tdx.get_kline.return_value = vpa_bars()
 
         with patch("dragon_quant.infra.provider.data.create_providers") as factory:
             report = analyze("600001", days=30, services=services_with(bundle))
 
         factory.assert_not_called()
-        bundle.xueqiu.get_kline.assert_called_once_with("600001", days=30)
+        bundle.tdx.get_kline.assert_called_once_with("600001", days=30)
         self.assertFalse(report.fallback)
         self.assertTrue(report.factors)
 
@@ -134,7 +134,7 @@ class TestVpaInjection(unittest.TestCase):
         from dragon_quant.vpa.engine import analyze
 
         original = data.get_kline
-        data.get_kline = lambda code, source="xueqiu", days=20: []
+        data.get_kline = lambda code, source="tdx", days=20: []
         try:
             report = analyze("600001")
         finally:
@@ -177,13 +177,13 @@ class TestReviewAccountInjection(unittest.TestCase):
     def test_supplied_bundle_reaches_market_data_provider(self):
         bundle = fake_bundle()
         data = self._run(services_with(bundle))
-        self.assertIs(data.provider, bundle.xueqiu)
+        self.assertIs(data.provider, bundle.tdx)
 
     def test_omitted_services_keeps_default_provider(self):
-        from dragon_quant.infra.provider.xueqiu import XueqiuProvider
+        from dragon_quant.infra.provider.tdx import TdxProvider
 
         data = self._run()
-        self.assertIsInstance(data.provider, XueqiuProvider)
+        self.assertIsInstance(data.provider, TdxProvider)
 
     def test_review_account_main_is_the_public_entry(self):
         from dragon_quant.review_account import main, run_review_account
@@ -212,7 +212,7 @@ class TestLiveTradeInjection(unittest.TestCase):
 
         (cfg,), kwargs = trader_cls.call_args
         self.assertEqual(kwargs["source"], "v2")
-        self.assertIs(kwargs["data"].provider, bundle.xueqiu)
+        self.assertIs(kwargs["data"].provider, bundle.tdx)
         self.assertEqual(cfg.source, "v2")
 
     def test_run_sell_uses_injected_provider(self):
@@ -224,7 +224,7 @@ class TestLiveTradeInjection(unittest.TestCase):
             run_sell(DAY, as_of="10:00", verbose=False, services=services_with(bundle))
 
         _, kwargs = trader_cls.call_args
-        self.assertIs(kwargs["data"].provider, bundle.xueqiu)
+        self.assertIs(kwargs["data"].provider, bundle.tdx)
 
     def test_omitted_services_keeps_livetrader_default_construction(self):
         from dragon_quant.review_account.live_trade.service import run_buy

@@ -723,7 +723,7 @@ class THSProvider(StockProvider):
                              dimension=category)
         return kbars
 
-    # ─── 未实现（个股相关由雪球/腾讯提供）───
+    # ─── 未实现（个股相关由 TDX/腾讯提供）───
 
     def get_kline(self, code: str, days: int = 20) -> list[KBar]:
         raise NotImplementedError("同花顺 provider 不提供个股 K 线")

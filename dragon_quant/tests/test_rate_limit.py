@@ -21,9 +21,9 @@ class TestRateLimiter(unittest.TestCase):
                 order.append(name)
             return name
 
-        limiter.submit("xueqiu", task, "A")
-        limiter.submit("xueqiu", task, "B")
-        limiter.submit("xueqiu", task, "C")
+        limiter.submit("tdx", task, "A")
+        limiter.submit("tdx", task, "B")
+        limiter.submit("tdx", task, "C")
         results = limiter.wait_all(timeout=5)
 
         self.assertEqual(results, ["A", "B", "C"])
@@ -40,9 +40,9 @@ class TestRateLimiter(unittest.TestCase):
                 order.append(name)
             return name
 
-        limiter.submit("xueqiu", task, "A", delay=0.05)
-        limiter.submit("xueqiu", task, "B", delay=0.05)
-        limiter.submit("xueqiu", task, "C", delay=0.05)
+        limiter.submit("tdx", task, "A", delay=0.05)
+        limiter.submit("tdx", task, "B", delay=0.05)
+        limiter.submit("tdx", task, "C", delay=0.05)
         results = limiter.wait_all(timeout=5)
 
         self.assertEqual(results, ["A", "B", "C"])
@@ -65,11 +65,11 @@ class TestRateLimiter(unittest.TestCase):
                 running_count.remove(name)
             return name
 
-        limiter.submit("xueqiu", task, "XQ")
+        limiter.submit("tdx", task, "TDX")
         limiter.submit("ths", task, "THS")
         limiter.wait_all(timeout=5)
 
-        self.assertIn("XQ", started)
+        self.assertIn("TDX", started)
         self.assertIn("THS", started)
 
     def test_exception_propagation(self):

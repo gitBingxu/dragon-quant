@@ -913,7 +913,7 @@
       },
       "data minute": {
         "tests": [
-          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d4_minute_xueqiu_and_tencent_bars"
+          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d4_minute_tdx_and_tencent_bars"
         ],
         "notes": ""
       },
@@ -931,20 +931,20 @@
       },
       "data cookie-status": {
         "tests": [
-          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d7_cookie_status_empty_and_present"
+          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d7_cookie_status_is_a_zero_io_deprecation_tombstone"
         ],
         "notes": ""
       },
       "data cookie-fetch": {
         "tests": [
-          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d9_cookie_fetch_success_writes_temp_cookie_via_fake_playwright",
-          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d9_cookie_fetch_empty_and_error_never_write"
+          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d9_cookie_fetch_never_opens_a_browser_or_touches_network",
+          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d9_cookie_fetch_ignores_failure_modes_without_io"
         ],
         "notes": ""
       },
       "data cookie-set": {
         "tests": [
-          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d8_cookie_set_writes_only_the_temporary_cookie_file"
+          "dragon_quant/tests/e2e/test_logs_data_storage.py::test_d8_cookie_set_never_writes_or_echoes_credentials"
         ],
         "notes": ""
       },

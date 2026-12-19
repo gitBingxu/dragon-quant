@@ -345,11 +345,6 @@ def build_scan() -> dict:
             scan_dates, one_line_last=True),
     }
 
-    calendar_dates = weekday_dates("2026-07-01", "2026-09-11")
-    calendar = daily_series(
-        [12.0] * len(calendar_dates), [0.0] * len(calendar_dates),
-        calendar_dates)
-
     tdx = {
         "get_sector_ranking": {"by_category": ranking},
         "get_sector_components": {"by_code": components},
@@ -363,7 +358,6 @@ def build_scan() -> dict:
         # Only reached if a TDX category returns empty (S10 degraded case).
         "get_sector_ranking": {"by_category": {"hy": [], "gn": [], "dq": []}},
     }
-    xueqiu = {"get_kline": {"by_code": {"000001": calendar}}}
     return {
         "case": "scan",
         "now": NOW,
@@ -372,7 +366,6 @@ def build_scan() -> dict:
         "providers": {
             "tdx": tdx,
             "ths": ths,
-            "xueqiu": xueqiu,
             "tencent": {"batch_get_quotes": quotes},
         },
     }
@@ -431,10 +424,10 @@ def build_review() -> dict:
         "trade_date": TRADE_DATE,
         "note": "M1B review scenario; one successful, one no-entry, one error.",
         "providers": {
-            "xueqiu": {
+            "tdx": {
                 "get_kline": {
                     "by_code": {
-                        "000001": calendar,
+                        "SH000001": calendar,
                         "600001": main,
                         "600002": wall,
                         "600003": {"error": "RuntimeError: 模拟K线故障"},
@@ -602,7 +595,7 @@ def build_account() -> dict:
         "note": ("M1E2 review-account/buy/sell scenario; equivalent to the "
                  "unit-test FakeData used by the 99495.199 golden."),
         "providers": {
-            "xueqiu": {
+            "tdx": {
                 "get_kline": {"by_code": {"SH000001": calendar,
                                           "600001": daily}},
                 "get_5min_kline_for": {"by_code": {"600001": five_min}},
@@ -728,7 +721,7 @@ def build_bs_eval() -> dict:
         "trade_date": TRADE_DATE,
         "note": "BS 回放 E2E：双口径/半仓腿/partial/日K兜底/pending/no_signal/cannot_evaluate。",
         "providers": {
-            "xueqiu": {
+            "tdx": {
                 "get_kline": {"by_code": {
                     "SH000001": calendar,
                     "600001": daily_600001,

@@ -215,8 +215,8 @@ class TestScanScoringIntegration(unittest.TestCase):
         self.stack.enter_context(
             patch("dragon_quant.infra.market_calendar.tdx_trade_dates",
                   return_value=["2026-09-11"]))
-        self.ths, self.xq, self.tx = Mock(), Mock(), Mock()
-        # tdx 主链路：个股日K/分时/行情全部由 TDX 承载（雪球不参与 scan）
+        self.ths, self.tx = Mock(), Mock()
+        # tdx 主链路：个股日K/分时/行情全部由 TDX 承载（K 线无第二个来源）
         self.tdx = Mock()
         self.tdx.get_sector_ranking.side_effect = lambda asc=False, category="hy", **kw: []
         self.tdx.get_kline.return_value = _min_bars(10, [0, 1, 2, 3, 4, 10])
@@ -236,7 +236,7 @@ class TestScanScoringIntegration(unittest.TestCase):
         self.tx.batch_get_quotes.side_effect = lambda codes: [_quote(c, 10, 11) for c in codes]
         self.stack.enter_context(patch.object(
             orch, "create_providers",
-            return_value={"tdx": self.tdx, "ths": self.ths, "xueqiu": self.xq, "tencent": self.tx}))
+            return_value={"tdx": self.tdx, "ths": self.ths, "tencent": self.tx}))
         limiter = Mock()
         limiter.submit.side_effect = lambda provider, fn: fn()
         self.stack.enter_context(patch.object(orch, "RateLimiter", return_value=limiter))
@@ -279,7 +279,6 @@ class TestScanScoringIntegration(unittest.TestCase):
         self.assertNotIn("Rejected", output["report_text"])
         self.assertIn("Passed", output["report_text"])
         self.tdx.get_minute_kline.assert_any_call("SH000001")
-        self.xq.get_minute_kline.assert_not_called()
         self.assertIsNotNone(self.cache.get("kline:1min:SH000001"))
         with redirect_stdout(io.StringIO()) as stream:
             orch._print_cached_output(output, 1)
@@ -368,15 +367,15 @@ class TestScanScoringIntegration(unittest.TestCase):
         db.rebuild_dragons_for_date(date, version="test", calendar={date}, apply_5day_gate=False)
         self.assertEqual(self.rows("dragons_v2"), [("600002", 1, 1)])
 
-    def test_stock_klines_come_from_tdx_without_xueqiu(self):
-        """TDX 个股K线为空时不再回退雪球：照常完成扫描，xq 零调用。"""
-        # setUp：tdx 日K/分时为空、xq 数据齐全 —— 旧实现会回退雪球。
+    def test_stock_klines_come_from_tdx_only(self):
+        """个股K线/分时只走 TDX：工厂只有 tdx/ths/tencent 三个源。"""
         orch.scan(top_n=1, verbose=False, force=True)
-        self.xq.get_kline.assert_not_called()
-        self.xq.get_minute_kline.assert_not_called()
+        self.tdx.get_kline.assert_called()
+        self.assertEqual(
+            set(orch.create_providers.return_value), {"tdx", "ths", "tencent"})
 
     def test_phase_f_trade_calendar_uses_tdx_index_klines(self):
-        """Phase F 交易日历走 TDX 指数日K（tdx_trade_dates），不再用雪球日历。"""
+        """Phase F 交易日历走 TDX 指数日K（tdx_trade_dates）。"""
         with patch("dragon_quant.infra.market_calendar.tdx_trade_dates",
                    return_value=["2026-09-10", "2026-09-11"]) as tdx_cal, \
              patch("dragon_quant.infra.market_calendar.build_trade_calendar",
@@ -401,8 +400,7 @@ class TestScanServicesInjection(TestScanScoringIntegration):
     def _bundle(self):
         from dragon_quant.infra.provider.bundle import ProviderBundle
 
-        return ProviderBundle(tdx=self.tdx, ths=self.ths,
-                              xueqiu=self.xq, tencent=self.tx)
+        return ProviderBundle(tdx=self.tdx, ths=self.ths, tencent=self.tx)
 
     def _services(self, clock=None):
         from dragon_quant.app import build_services
@@ -424,9 +422,9 @@ class TestScanServicesInjection(TestScanScoringIntegration):
         self.ths.get_sector_1min_kline.assert_called()
         self.tdx.get_minute_kline.assert_called()
         self.tx.batch_get_quotes.assert_called()
-        # 雪球全程零调用：scan 数据链路只走 TDX/THS/腾讯
-        self.xq.get_kline.assert_not_called()
-        self.xq.get_minute_kline.assert_not_called()
+        # 数据链路只有 TDX/THS/腾讯 三个源（雪球 provider 已退役）
+        self.assertEqual(
+            set(self._services().providers.as_dict()), {"tdx", "ths", "tencent"})
         # Phase F: persistence unchanged (diagnostic ranking keeps both codes)
         self.assertEqual(self.rows("dragons_v2"), [("600002", 1, 1)])
         self.assertEqual({r["code"] for r in output["ranking"]},
@@ -513,63 +511,49 @@ class TestGetTradeDate(unittest.TestCase):
         dt = _dt.strptime(date_str, "%Y-%m-%d").replace(tzinfo=_tz(_td(hours=8)))
         return _make_kbar(int(dt.timestamp() * 1000), 1.0)
 
-    def _run(self, tdx=None, xq=None):
-        providers = {"tdx": tdx, "ths": None, "xueqiu": xq, "tencent": None}
+    def _run(self, tdx=None):
+        providers = {"tdx": tdx, "ths": None, "tencent": None}
         with patch.object(orch, "create_providers", return_value=providers):
             return orch._get_trade_date()
 
     def test_tdx_minute_first(self):
         tdx = Mock()
         tdx.get_minute_kline.return_value = [self._bar("2026-10-23")]
-        xq = Mock()
-        self.assertEqual(self._run(tdx, xq), "2026-10-23")
+        self.assertEqual(self._run(tdx), "2026-10-23")
         tdx.get_minute_kline.assert_called_once_with(orch.R.MARKET_SYMBOL)
-        xq.get_minute_kline.assert_not_called()
-        xq.get_kline.assert_not_called()
 
     def test_tdx_daily_fallback_when_minute_empty(self):
         tdx = Mock()
         tdx.get_minute_kline.return_value = []
         tdx.get_kline.return_value = [self._bar("2026-10-22")]
-        self.assertEqual(self._run(tdx, Mock()), "2026-10-22")
+        self.assertEqual(self._run(tdx), "2026-10-22")
         tdx.get_kline.assert_called_once_with(orch.R.MARKET_SYMBOL, days=5)
 
     def test_supplied_providers_bypass_create_providers(self):
         tdx = Mock()
         tdx.get_minute_kline.return_value = [self._bar("2026-10-24")]
-        providers = {"tdx": tdx, "ths": None, "xueqiu": None, "tencent": None}
+        providers = {"tdx": tdx, "ths": None, "tencent": None}
         with patch.object(orch, "create_providers") as factory:
             result = orch._get_trade_date(providers=providers)
         self.assertEqual(result, "2026-10-24")
         factory.assert_not_called()
 
-    def test_tdx_empty_returns_none_without_xueqiu_fallback(self):
-        """TDX 两层空结果不再回退雪球：直接 None（缓存与日期判定回退自然日）。"""
+    def test_tdx_empty_returns_none(self):
+        """TDX 两层空结果直接 None（缓存与日期判定回退自然日）。"""
         tdx = Mock()
         tdx.get_minute_kline.return_value = []
         tdx.get_kline.return_value = []
-        xq = Mock()
-        xq.get_minute_kline.return_value = [self._bar("2026-10-21")]
-        self.assertIsNone(self._run(tdx, xq))
-        xq.get_minute_kline.assert_not_called()
-        xq.get_kline.assert_not_called()
+        self.assertIsNone(self._run(tdx))
 
-    def test_tdx_provider_missing_returns_none_without_xueqiu(self):
-        """TDX provider 缺失时不再借雪球兜底。"""
-        xq = Mock()
-        xq.get_minute_kline.return_value = [self._bar("2026-10-20")]
-        self.assertIsNone(self._run(None, xq))
-        xq.get_minute_kline.assert_not_called()
-        xq.get_kline.assert_not_called()
+    def test_tdx_provider_missing_returns_none(self):
+        """TDX provider 缺失时返回 None（无第二个 K 线来源可兜底）。"""
+        self.assertIsNone(self._run(None))
 
-    def test_tdx_failure_returns_none_without_xueqiu(self):
-        """TDX 抛异常不再借雪球兜底：None + stderr 警告。"""
+    def test_tdx_failure_returns_none(self):
+        """TDX 抛异常返回 None + stderr 警告。"""
         tdx = Mock()
         tdx.get_minute_kline.side_effect = RuntimeError("tdx down")
         tdx.get_kline.side_effect = RuntimeError("tdx down")
-        xq = Mock()
         with patch("sys.stderr", new_callable=io.StringIO) as err:
-            self.assertIsNone(self._run(tdx, xq))
+            self.assertIsNone(self._run(tdx))
         self.assertIn("无法确定最近交易日", err.getvalue())
-        xq.get_minute_kline.assert_not_called()
-        xq.get_kline.assert_not_called()

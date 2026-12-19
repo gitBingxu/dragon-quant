@@ -1,126 +1,44 @@
+"""Cookie 管理 — 雪球 Cookie 链路已退役（仅保留本地弃用墓碑）。
+
+雪球数据源已从运行时移除：K 线/分时统一走 TDX（``tmdx`` / ``easy_tdx``，无需
+Cookie），板块走同花顺，批量行情/收盘盘口走腾讯。因此本模块：
+
+- **不打开浏览器、不发起任何网络请求**（playwright 不再被 Cookie 链路使用）；
+- **不读取/写入/删除任何 Cookie 文件**（历史 Cookie 文件保留原状，不迁移）；
+- **不回显调用方传入的 Cookie 内容**（避免凭据泄露到日志/终端）。
+
+三个 CLI 解析节点（``data cookie-status|cookie-fetch|cookie-set``）作为 parser
+覆盖率的**弃用墓碑**保留（78 节点 / 21 顶层命令契约不变），其处理器只打印本地
+弃用提示并返回成功，零 I/O。
 """
-Cookie 管理 — 雪球 Cookie 存取 + 无头浏览器自动获取。
 
-支持手动设置 & 无头浏览器自动获取。
-"""
+from __future__ import annotations
 
-import os
-import subprocess
-import sys
+# 仅为向后兼容保留：指向历史 Cookie 目录（常量，无 I/O，不做任何创建/清理）。
+from dragon_quant.infra.storage.paths import COOKIE_DIR  # noqa: F401
 
-from dragon_quant.infra.storage.paths import COOKIE_DIR
+__all__ = ["COOKIE_DIR", "COOKIE_DEPRECATION_MESSAGE", "get_xq", "set_xq", "fetch_xq"]
 
-XQ_FILE = COOKIE_DIR / "xueqiu"
-
-# 浏览器 UA（Chrome 148）
-UA = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/148.0.0.0 Safari/537.36"
+COOKIE_DEPRECATION_MESSAGE = (
+    "⚠️ 雪球 Cookie 已弃用：本系统不再使用雪球数据源，也无需任何 Cookie。\n"
+    "   K 线/分时 → TDX（tmdx，无需 Cookie）；板块 → 同花顺；行情 → 腾讯。\n"
+    "   该命令仅作为兼容墓碑保留，不会读写 Cookie 文件，也不会访问网络。"
 )
 
 
-def _ensure():
-    COOKIE_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def _data_dir():
-    """向后兼容别名"""
-    from dragon_quant.infra.storage.paths import DATA_DIR
-    return DATA_DIR
-
-
-# ─── 读写 ───
-
-def set_xq(c: str):
-    _ensure()
-    XQ_FILE.write_text(c.strip())
-    print(f"✅ 雪球 Cookie -> {XQ_FILE}")
-
-
 def get_xq() -> str:
-    return XQ_FILE.read_text().strip() if XQ_FILE.exists() else ""
+    """雪球 Cookie（已弃用）：恒返回空串，不读任何文件。"""
+    return ""
 
 
-# ─── 浏览器自动获取 ───
+def set_xq(cookie: str | None = None) -> str:
+    """设置雪球 Cookie（已弃用）：不写文件，也不回显传入的凭据。
 
-# 隐藏自动化特征（降低被风控触发验证的概率）
-_STEALTH_JS = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-
-# 国内镜像，加速 chromium 下载（阿里 npmmirror）
-_PLAYWRIGHT_MIRROR = "https://npmmirror.com/mirrors/playwright/"
-
-
-def _launch_chromium(p, headless: bool):
-    """启动 chromium；内核缺失/版本不匹配时自动下载后重试一次。"""
-    args = ["--disable-blink-features=AutomationControlled"]
-    try:
-        return p.chromium.launch(headless=headless, args=args)
-    except Exception as e:
-        msg = str(e)
-        if "Executable doesn't exist" not in msg and "playwright install" not in msg:
-            raise  # 非内核缺失问题，原样抛出
-        print("🔧 首次使用，正在下载 Chromium 内核（约 150MB，仅此一次）…", file=sys.stderr)
-        env = dict(os.environ)
-        env.setdefault("PLAYWRIGHT_DOWNLOAD_HOST", _PLAYWRIGHT_MIRROR)
-        r = subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "chromium"],
-            env=env,
-        )
-        if r.returncode != 0:
-            raise RuntimeError(
-                "Chromium 内核自动下载失败。\n"
-                "  请手动执行：playwright install chromium\n"
-                "  国内网络先设镜像：PLAYWRIGHT_DOWNLOAD_HOST="
-                "https://npmmirror.com/mirrors/playwright/ playwright install chromium"
-            )
-        try:
-            return p.chromium.launch(headless=headless, args=args)
-        except Exception as e2:
-            raise RuntimeError(
-                f"Chromium 启动失败：{e2}\n"
-                "  请确认已正确安装：playwright install chromium"
-            )
-
-
-def _browser_cookies(url: str, headless: bool = True) -> str:
-    """打开页面并提取 Cookie。
-
-    headless: True 无界面，False 显示窗口。
+    返回弃用提示文案，由命令层打印。
     """
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        raise RuntimeError(
-            "未安装 playwright（自动获取 Cookie 依赖无头浏览器）。\n"
-            "  请先执行：pip install playwright && playwright install chromium\n"
-            "  或手动设置 Cookie：dragon-quant data cookie-set --cookie \"xq_a_token=...; u=...\""
-        )
-    with sync_playwright() as p:
-        b = _launch_chromium(p, headless)
-        ctx = b.new_context(
-            user_agent=UA,
-            locale="zh-CN", timezone_id="Asia/Shanghai")
-        ctx.add_init_script(_STEALTH_JS)
-        page = ctx.new_page()
-        page.goto(url, wait_until="domcontentloaded")
-        page.wait_for_timeout(3000)  # 等页面 JS 写入 Cookie
-        raw = ctx.cookies()
-        b.close()
-    if not raw:
-        return ""
-    return "; ".join(f"{c['name']}={c['value']}" for c in raw)  # type: ignore[index]
+    return COOKIE_DEPRECATION_MESSAGE
 
 
 def fetch_xq() -> str:
-    """获取雪球 Cookie — headless 无界面（首页无需验证）"""
-    try:
-        c = _browser_cookies("https://xueqiu.com/", headless=True)
-    except RuntimeError as e:
-        print(f"❌ {e}", file=sys.stderr)
-        return ""
-    if c:
-        set_xq(c)
-        return c
-    print("⚠️ 雪球 Cookie 获取失败")
-    return ""
+    """自动获取雪球 Cookie（已弃用）：不启动浏览器、不访问网络，返回弃用提示。"""
+    return COOKIE_DEPRECATION_MESSAGE

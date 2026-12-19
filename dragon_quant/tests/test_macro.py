@@ -60,7 +60,6 @@ class TestMacroSpecs(unittest.TestCase):
             self.assertTrue(spec.same_day_close)
             self.assertEqual(spec.priority, ("tdx",))
             self.assertIsNone(spec.tencent)
-            self.assertIsNone(spec.xueqiu)
             self.assertIsNone(spec.yahoo)
         for key in ("ust10y", "gold"):
             self.assertFalse(by_key[key].same_day_close)
@@ -256,11 +255,12 @@ class TestTdxMacroDailyK(unittest.TestCase):
                 p.get_macro_quotes(list(MACRO_SPECS), TRADE_DATE)
 
 
-# 历史 provider 契约：当前 MACRO_SPECS 不再路由到腾讯/雪球，方法保留用于兼容与测试
+# 历史 provider 契约：当前 MACRO_SPECS 不再路由到腾讯，方法保留用于兼容与测试
+# （雪球源已退役，MacroSpec 不再有 xueqiu 字段与 source 顺序项）
 _LEGACY_INDEX_SPEC = MacroSpec(
     key="legacy_us_index", label="道指", kind="index", price_unit="points",
-    chg_unit="pct", tdx=(), priority=("tencent", "xueqiu"),
-    tencent="usDJI", xueqiu=".DJI",
+    chg_unit="pct", tdx=(), priority=("tencent",),
+    tencent="usDJI",
 )
 
 
@@ -300,48 +300,6 @@ class TestTencentMacro(unittest.TestCase):
                    side_effect=RuntimeError("429")):
             with self.assertRaises(RuntimeError):
                 TencentProvider().get_macro_quotes(
-                    [_LEGACY_INDEX_SPEC], TRADE_DATE)
-
-
-class TestXueqiuMacro(unittest.TestCase):
-    def _data(self):
-        from zoneinfo import ZoneInfo
-        ts = int(datetime.fromisoformat("2026-10-20T16:00:00")
-                 .replace(tzinfo=ZoneInfo("America/New_York")).timestamp() * 1000)
-        return {"data": {"quote": {"current": 51966.03, "last_close": 52002.41,
-                                   "percent": -0.07, "chg": -36.38,
-                                   "timestamp": ts}}}
-
-    def test_no_route_returns_empty(self):
-        from dragon_quant.infra.provider.xueqiu import XueqiuProvider
-        with patch("dragon_quant.infra.provider.xueqiu.get_xq", return_value=None):
-            out = XueqiuProvider().get_macro_quotes(list(MACRO_SPECS), TRADE_DATE)
-        self.assertEqual(out, {})
-
-    def test_no_cookie_returns_empty(self):
-        from dragon_quant.infra.provider.xueqiu import XueqiuProvider
-        with patch("dragon_quant.infra.provider.xueqiu.get_xq", return_value=None):
-            out = XueqiuProvider().get_macro_quotes(
-                [_LEGACY_INDEX_SPEC], TRADE_DATE)
-        self.assertEqual(out, {})
-
-    def test_success(self):
-        from dragon_quant.infra.provider.xueqiu import XueqiuProvider
-        with patch("dragon_quant.infra.provider.xueqiu.get_xq", return_value="ck"), \
-             patch("dragon_quant.infra.provider.xueqiu._fetch_macro_quote_json",
-                   return_value=self._data()):
-            out = XueqiuProvider().get_macro_quotes(
-                [_LEGACY_INDEX_SPEC], TRADE_DATE)
-        self.assertEqual(out["legacy_us_index"]["session_date"], "2026-10-20")
-        self.assertEqual(out["legacy_us_index"]["source"], "xueqiu")
-
-    def test_http_failure_raises(self):
-        from dragon_quant.infra.provider.xueqiu import XueqiuProvider
-        with patch("dragon_quant.infra.provider.xueqiu.get_xq", return_value="ck"), \
-             patch("dragon_quant.infra.provider.xueqiu._fetch_macro_quote_json",
-                   side_effect=RuntimeError("403")):
-            with self.assertRaises(RuntimeError):
-                XueqiuProvider().get_macro_quotes(
                     [_LEGACY_INDEX_SPEC], TRADE_DATE)
 
 

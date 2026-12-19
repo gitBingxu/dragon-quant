@@ -351,13 +351,12 @@ _CURRENT_TIME_INVENTORY = {
     "dragon_quant/infra/assets/sync/backends/s3.py": {"datetime.now": 1},
     "dragon_quant/infra/assets/sync/backends/signer.py": {"datetime.now": 1},
     "dragon_quant/infra/provider/tdx.py": {
-        "time.time": 53, "time.mktime": 1,
+        "time.time": 57,
         "time.strftime": 1, "time.localtime": 1},
     "dragon_quant/infra/provider/tencent.py": {"time.time": 3, "time.mktime": 1},
     "dragon_quant/infra/provider/ths.py": {
         "time.time": 14, "time.mktime": 3,
         "time.strftime": 1, "time.localtime": 1},
-    "dragon_quant/infra/provider/xueqiu.py": {"time.time": 5},
     "dragon_quant/infra/clock.py": {"datetime.now": 1},
 }
 
@@ -367,16 +366,13 @@ _CURRENT_TIME_EXCEPTIONS = {
         "SystemClock 适配器本体：唯一允许产生真实当前时间的位置。",
     "dragon_quant/infra/provider/tdx.py":
         "E2E 用 fake provider 整体替换，模块体不执行；time.time 仅作耗时测量，"
-        "time.mktime/strftime/localtime 只解析给定 K 线时间戳。",
+        "strftime/localtime 只解析给定 K 线时间戳。",
     "dragon_quant/infra/provider/tencent.py":
         "E2E 用 fake provider 整体替换，模块体不执行；time.time 仅耗时测量，"
         "time.mktime 只解析给定时间字符串。",
     "dragon_quant/infra/provider/ths.py":
         "E2E 用 fake provider 整体替换，模块体不执行；time.time 仅耗时测量，"
         "mktime/strftime/localtime 只解析给定时间戳。",
-    "dragon_quant/infra/provider/xueqiu.py":
-        "E2E 用 fake provider 整体替换，模块体不执行；time.time 仅耗时测量与"
-        "请求防缓存参数，不写持久化墙钟字段。",
     "dragon_quant/infra/assets/sync/backends/signer.py":
         "SigV4 签名时间戳，只在真实 S3 传输路径执行；E2E 使用 fake backend。",
     "dragon_quant/infra/assets/sync/backends/s3.py":
@@ -583,7 +579,6 @@ _PROVIDER_CONSTRUCTION_NAMES = frozenset({
     "build_provider_bundle",
     "TdxProvider",
     "THSProvider",
-    "XueqiuProvider",
     "TencentProvider",
 })
 
@@ -821,7 +816,7 @@ _PREP_FILES = ("__init__", "main", "service", "compute", "rebuild", "collectors"
 _LEGACY_PATCH_TARGETS = frozenset({
     "PrepError", "run_prep", "PrepContext", "PrepPlan", "CollectorSpec",
     "ASSET_COLLECTORS", "TdxProvider", "THSProvider", "TencentProvider",
-    "XueqiuProvider", "collect_macro", "YahooMacroSource", "assets_db",
+    "collect_macro", "YahooMacroSource", "assets_db",
     "dragons_mirror", "DragonsMirrorStale", "time", "SHANGHAI",
     "position_advice", "compute_sentiment", "compute_main_boards",
     "compute_candidates", "compute_macro", "_compute_all", "_lianban_count",

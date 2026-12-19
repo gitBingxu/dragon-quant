@@ -27,7 +27,7 @@ def _strategy_runtime(selection, cfg):
 
 
 def _market_data_from_services(services) -> Optional[MarketData]:
-    """可选 M2 装配注入：用 bundle 的雪球 provider 构造 MarketData；无注入返回 None。
+    """可选 M2 装配注入：用 bundle 的 K 线 provider（tdx）构造 MarketData；无注入返回 None。
 
     None 让 ``LiveTrader`` 保持既有 ``MarketData()`` 默认构造（旧调用与
     ``LiveTrader(..., data=...)`` 低层注入面不变）。
@@ -37,7 +37,7 @@ def _market_data_from_services(services) -> Optional[MarketData]:
     bundle = getattr(services, "providers", None)
     if bundle is None:
         return None
-    return MarketData(provider=bundle.xueqiu)
+    return MarketData(provider=bundle.tdx)
 
 
 def _make_trader(cfg: StrategyConfig, source: str, services, *,
@@ -59,8 +59,8 @@ def run_buy(trade_date: str, source: str = "v2", verbose: bool = True,
     """执行买入信号回放。
 
     ``services`` 为可选 M2 装配注入口：传入且其 ``providers`` 非空时，行情/
-    分时使用 ``services.providers.xueqiu``；不传保持既有构造路径。策略、成交、
-    信号与输出不变。
+    分时使用 ``services.providers.tdx``（TDX，无 Cookie）；不传保持既有构造路径。
+    策略、成交、信号与输出不变。
 
     ``selection`` 为 workspace 策略选择；省略时复用内建规则（旧行为不变）。
     """

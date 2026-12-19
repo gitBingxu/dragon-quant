@@ -6,7 +6,7 @@
   - ``same_day_close=True``：取日 K 中日期 ``<= trade_date`` 的最后一根（同日收盘，
     用于日经/A50 期指；夜盘归下一交易日 bar，故 T+1 bar 自然被排除）。
   - ``same_day_close=False``：取日期 ``< trade_date`` 的最后一根（上一已完成 bar）。
-- ``collect_macro`` 按全局源顺序（tdx → tencent → yahoo → xueqiu）批次拉取，
+- ``collect_macro`` 按全局源顺序（tdx → tencent → yahoo）批次拉取，
   每个源只接收「priority 含该源且尚未满足」的品种；单源失败记 ``source_errors`` 后继续。
 - quote 类回退源必须自行校验 ``session_date < trade_date``，否则拒绝
   （防止把盘中值写进 T 日资产）；同日口径品种不支持 Yahoo（其日期换算固定纽约时区）。
@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 NEW_YORK = ZoneInfo("America/New_York")
 
-_SOURCE_ORDER = ("tdx", "tencent", "yahoo", "xueqiu")
+_SOURCE_ORDER = ("tdx", "tencent", "yahoo")
 
 YAHOO_HOST = "https://query1.finance.yahoo.com"
 YAHOO_UA = (
@@ -47,7 +47,6 @@ class MacroSpec:
     tdx: tuple[tuple[str, str], ...]
     priority: tuple[str, ...]
     tencent: Optional[str] = None
-    xueqiu: Optional[str] = None
     yahoo: Optional[str] = None
     same_day_close: bool = False   # True: <= trade_date（同日）；False: < trade_date
 

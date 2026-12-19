@@ -83,7 +83,7 @@ python -m dragon_quant review --ui-only               # 仅看结果
 
 `GET /api/dragons/{trade_date}/{code}/performance?as_of=YYYYMMDD` 是抽屉内的局部增强，与 `/api/dragons` 冻结契约、固定 5 日回测、`dragon_review_strict` 侧表完全隔离。
 
-- **实现**：`dragon_quant/review/performance.py::compute_performance` 纯函数（无 DB / 无 provider / 无时钟），仅复用 `find_entry_day` 与 `kbar_to_dict`；有效 bar 逻辑本地实现并与 `review.main._is_valid_bar` 做 parity 测试。路由经 `deps.kline_provider()`（雪球，普通 `def` 线程池）与 `deps.clock_module()`（缺省 `as_of` = Asia/Shanghai 当天）注入，均可被测试替换。
+- **实现**：`dragon_quant/review/performance.py::compute_performance` 纯函数（无 DB / 无 provider / 无时钟），仅复用 `find_entry_day` 与 `kbar_to_dict`；有效 bar 逻辑本地实现并与 `review.main._is_valid_bar` 做 parity 测试。路由经 `deps.kline_provider()`（TDX，普通 `def` 线程池）与 `deps.clock_module()`（缺省 `as_of` = Asia/Shanghai 当天）注入，均可被测试替换。
 - **口径**：宽松入场——入选后首个 `high != low` 日按最低价买入；窗口从买入日到 `as_of` 的最新**有效**日 K（不依赖交易日历、不跳过 T+1）。峰值只看买入日之后，并列取最早日期；回撤窗口为「买入日 → 峰值日」，峰值后的新低不计入。
 - **状态与 HTTP**：记录存在时一律 200；`status` ∈ `ok` / `no_entry` / `empty_window` / `error`（传输或数据问题写 `error` 文本）。400 只给参数错误（非法日期、`as_of < trade_date`），404 只给龙头记录不存在。
 - **记录存在性（2026-11-01 增量）**：`dragons_v2` 行命中，**或**当日原始扫描真龙贡献（`scan_stocks_v2` join `scans_v2`，过滤 `is_true_dragon is not False` / `rank is not None` / `rank <= scan_top_n`，按 `code` 取最佳贡献）命中即视为记录存在；两处都无才 404。计算链路不变。

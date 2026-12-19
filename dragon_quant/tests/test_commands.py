@@ -129,7 +129,7 @@ def _fake_bundle():
     from dragon_quant.infra.provider.bundle import ProviderBundle
 
     return ProviderBundle(**{
-        name: MagicMock(name=name) for name in ("tdx", "ths", "xueqiu", "tencent")
+        name: MagicMock(name=name) for name in ("tdx", "ths", "tencent")
     })
 
 
@@ -825,7 +825,7 @@ class TestMigratedHandlers(unittest.TestCase):
 
         kbar = SimpleNamespace(
             time=1, open=1.0, close=2.0, high=3.0, low=0.5, volume=10, pct=1.5)
-        args = SimpleNamespace(data_action="kline", code="600001", source="xueqiu", days=20)
+        args = SimpleNamespace(data_action="kline", code="600001", source="tdx", days=20)
         services = object()
         buf = io.StringIO()
         with patch("dragon_quant.infra.provider.data.get_kline", return_value=[kbar]) as get, \
@@ -833,7 +833,7 @@ class TestMigratedHandlers(unittest.TestCase):
             data_command.handle(args, services)
 
         get.assert_called_once_with(
-            "600001", source="xueqiu", days=20, services=services)
+            "600001", source="tdx", days=20, services=services)
         self.assertEqual(json.loads(buf.getvalue()), {
             "time": 1, "open": 1.0, "close": 2.0, "high": 3.0,
             "low": 0.5, "volume": 10, "pct": 1.5,
@@ -915,9 +915,9 @@ class TestMigratedHandlers(unittest.TestCase):
             name="vol_amount", title="成交量/额", signal="bullish",
             score=80.0, note="note", evidence=[], details={})
         report = SimpleNamespace(
-            code="600001", source="xueqiu", health_score=80.0,
+            code="600001", source="tdx", health_score=80.0,
             signal="bullish", summary="summary", factors=[factor], fallback=False)
-        args = SimpleNamespace(code="600001", source="xueqiu", days=60, no_save=False)
+        args = SimpleNamespace(code="600001", source="tdx", days=60, no_save=False)
         services = object()
         buf = io.StringIO()
         with patch("dragon_quant.vpa.main.analyze", return_value=report) as analyze, \
@@ -927,7 +927,7 @@ class TestMigratedHandlers(unittest.TestCase):
             vpa_command.handle(args, services)
 
         analyze.assert_called_once_with(
-            "600001", source="xueqiu", days=60, services=services)
+            "600001", source="tdx", days=60, services=services)
         self.assertEqual(buf.getvalue(), "REPORT\n")
         upsert.assert_called_once()
         self.assertEqual(upsert.call_args.kwargs["code"], "600001")
@@ -938,12 +938,12 @@ class TestMigratedHandlers(unittest.TestCase):
         from dragon_quant.commands import vpa as vpa_command
 
         fallback = SimpleNamespace(
-            code="600001", source="xueqiu", health_score=0.0, signal="neutral",
+            code="600001", source="tdx", health_score=0.0, signal="neutral",
             summary="", factors=[], fallback=True)
         for no_save, report in ((False, fallback), (True, fallback)):
             with self.subTest(no_save=no_save):
                 args = SimpleNamespace(
-                    code="600001", source="xueqiu", days=60, no_save=no_save)
+                    code="600001", source="tdx", days=60, no_save=no_save)
                 with patch("dragon_quant.vpa.main.analyze", return_value=report), \
                         patch("dragon_quant.vpa.main.render", return_value="R"), \
                         patch("dragon_quant.vpa.main.upsert_vpa") as upsert, \

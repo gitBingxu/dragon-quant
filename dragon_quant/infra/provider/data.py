@@ -1,7 +1,7 @@
 """
 原子数据查询 API — 暴露底层 Provider 的原子能力
 
-将雪球/腾讯等数据源的查询接口作为顶层函数暴露，
+将 TDX/同花顺/腾讯等数据源的查询接口作为顶层函数暴露，
 Agent 可以直接调用获取个股K线、实时行情、板块数据等。
 
 用法（Python API）:
@@ -28,10 +28,9 @@ Agent 可以直接调用获取个股K线、实时行情、板块数据等。
   quote = get_quote("600172")
   quotes = batch_get_quotes(["600172", "000001", "002409"])
 
-  # Cookie 管理（雪球 Cookie 仅 review-account/prep 等老链路需要；scan 不依赖）
-  cookie_status()     # 查看 Cookie 状态
-  fetch_cookies()     # 自动刷新所有 Cookie
-  fetch_cookies(source="xueqiu")  # 只刷新雪球
+  # Cookie（已弃用：全链路不再需要 Cookie，调用即返回本地弃用提示，零 I/O）
+  cookie_status()
+  fetch_cookies()
 
 CLI 用法:
   python -m dragon_quant data sector
@@ -143,7 +142,15 @@ def get_sector_5min_kline(sector_code: str, bars: int = 100, services=None) -> l
 # ═══ 个股相关 ═══
 
 def _provider_for(providers: dict, source: str):
-    """按 source 取 provider；未知 source 显式报错，不静默落雪球。"""
+    """按 source 取 provider；未知 source 显式报错，不静默落到默认源。
+
+    ``xueqiu`` 已退役：显式传入时给出迁移指引（改用 ``tdx``），且不会构造/调用
+    任何雪球代码（零雪球流量）。
+    """
+    if source == "xueqiu":
+        raise ValueError(
+            "数据源 'xueqiu' 已退役（雪球链路移除，无需 Cookie）。"
+            "请改用 source='tdx'（通达信，K 线/分时同源、复权口径 normal/before/after）。")
     p = providers.get(source)
     if p is None:
         raise ValueError(f"未知数据源: {source!r}（可选: {sorted(providers)}）")
@@ -156,7 +163,7 @@ def get_kline(code: str, source: str = "tdx", days: int = 20,
 
     Args:
         code: 股票代码，如 "600172"
-        source: 数据源，tdx=通达信（默认，无 Cookie），tencent=腾讯，xueqiu=雪球
+        source: 数据源，tdx=通达信（默认，无 Cookie）或 tencent=腾讯
         days: 天数
         services: 可选 M2 装配注入；有 providers 时按 ``source`` 取对应 provider。
     Returns:
@@ -179,7 +186,7 @@ def get_minute_kline(code: str, source: str = "tdx", services=None) -> list[KBar
     p = _provider_for(providers, source)
     if source == "tencent":
         return p.get_5min_kline(code)
-    # tdx/xueqiu 直接用 get_minute_kline
+    # tdx 直接用 get_minute_kline
     return p.get_minute_kline(code) if hasattr(p, 'get_minute_kline') else p.get_5min_kline(code)
 
 
@@ -188,7 +195,7 @@ def get_quote(code: str, source: str = "tencent", services=None) -> Optional[Quo
 
     Args:
         code: 股票代码
-        source: 数据源，tencent=腾讯（默认）, xueqiu=雪球
+        source: 数据源，tencent=腾讯（默认）或 tdx
         services: 可选 M2 装配注入；有 providers 时按 ``source`` 取对应 provider。
     Returns:
         Quote 或 None（获取失败时）
@@ -231,44 +238,29 @@ def get_auction(code: str, services=None) -> list[dict]:
     return tdx.get_auction(code)
 
 
-# ═══ Cookie 管理 ═══
+# ═══ Cookie 管理（已弃用：零 I/O 墓碑） ═══
 
 def cookie_status() -> dict:
-    """查看当前 Cookie 状态
+    """雪球 Cookie 状态（**已弃用**）。
 
-    返回雪球 Cookie 是否存在及长度。
-    如果返回空字符串，说明 Cookie 缺失或过期，需要刷新。
-
-    Returns:
-        {"xueqiu": {"ok": False, "length": 0}}
+    全链路不再使用雪球数据源，也无需任何 Cookie。本函数不读文件、不访问网络，
+    直接返回本地弃用提示（保持 dict 返回类型）。
     """
-    from dragon_quant.infra.provider.cookie import get_xq
+    from dragon_quant.infra.provider.cookie import COOKIE_DEPRECATION_MESSAGE
 
-    xq = get_xq()
     return {
-        "xueqiu": {"ok": bool(xq), "length": len(xq)},
+        "deprecated": True,
+        "source": "xueqiu",
+        "ok": False,
+        "length": 0,
+        "message": COOKIE_DEPRECATION_MESSAGE,
     }
 
 
 def fetch_cookies(source: str = "all") -> dict:
-    """自动刷新 Cookie（使用无头浏览器 Playwright）
+    """刷新 Cookie（**已弃用**）。
 
-    Cookie 过期会导致 API 返回 400 / 401 / 空数据。
-    遇到接口异常时，优先尝试此方法刷新 Cookie，然后重试业务请求。
-
-    Args:
-        source: "all" 或 "xueqiu"，均刷新雪球
-    Returns:
-        {"xueqiu": {"ok": True, "length": 567}}
+    不启动浏览器、不发起网络请求、不写任何文件；返回与 :func:`cookie_status`
+    相同的本地弃用提示。``source`` 参数仅为兼容旧调用而保留。
     """
-    from dragon_quant.infra.provider.cookie import fetch_xq
-
-    if source in ("all", "xueqiu"):
-        fetch_xq()
-
-    # 重置 Provider 缓存，下次调用时重新初始化
-    global _providers
-    with _lock:
-        _providers = None
-
     return cookie_status()

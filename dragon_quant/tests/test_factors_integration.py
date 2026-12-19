@@ -132,14 +132,14 @@ class FactorIntegrationBase(unittest.TestCase):
             {"name": "divergence", "title": "背离", "signal": "bearish",
              "score": 33.0, "note": "", "evidence": [], "details": {}},
         ]
-        db.upsert_vpa(trade_date, "600001", name="甲", source="xueqiu",
+        db.upsert_vpa(trade_date, "600001", name="甲", source="tdx",
                       health_score=70.0, signal="bullish", summary="",
                       factors_json=json.dumps(factors, ensure_ascii=False))
         self._exec("UPDATE vpa_analysis SET created_at = ? "
                    "WHERE trade_date = ? AND code = '600001'",
                    (f"{trade_date} 16:10:00", trade_date))
         # 跨日回填污染样本（review.py 用运行当天 K 线写历史 trade_date）
-        db.upsert_vpa(trade_date, "600002", name="乙", source="xueqiu",
+        db.upsert_vpa(trade_date, "600002", name="乙", source="tdx",
                       health_score=40.0, signal="bearish", summary="",
                       factors_json=json.dumps(factors, ensure_ascii=False))
         self._exec("UPDATE vpa_analysis SET created_at = datetime(?, '+1 day') "

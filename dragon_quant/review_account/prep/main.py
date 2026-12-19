@@ -31,7 +31,6 @@ from dragon_quant.infra.provider.macro import (  # noqa: F401
 from dragon_quant.infra.provider.tdx import TdxProvider  # noqa: F401
 from dragon_quant.infra.provider.tencent import TencentProvider  # noqa: F401
 from dragon_quant.infra.provider.ths import THSProvider  # noqa: F401
-from dragon_quant.infra.provider.xueqiu import XueqiuProvider  # noqa: F401
 from dragon_quant.infra.assets import db as assets_db, dragons_mirror  # noqa: F401
 from dragon_quant.infra.assets.dragons_mirror import DragonsMirrorStale
 
@@ -124,7 +123,6 @@ _LEGACY_PATCH_TARGETS = (
     "TdxProvider",
     "THSProvider",
     "TencentProvider",
-    "XueqiuProvider",
     "assets_db",
     "dragons_mirror",
 )

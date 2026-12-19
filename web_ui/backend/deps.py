@@ -80,17 +80,20 @@ def storage_paths():
 
 
 def benchmark_provider():
-    """``/api/account/benchmark`` 的雪球 K 线 provider（既有行为）。"""
-    from dragon_quant.infra.provider.xueqiu import XueqiuProvider
+    """``/api/account/benchmark`` 的基准指数 K 线 provider（TDX，无 Cookie）。
 
-    return XueqiuProvider()
+    指数基准（默认 ``SH000001``）恒为不复权，由 ``TdxProvider`` 的指数口径保证。
+    """
+    from dragon_quant.infra.provider.tdx import TdxProvider
+
+    return TdxProvider()
 
 
 def kline_provider():
     """``/api/dragons/.../performance`` 的日 K provider（与账户基准解耦）。"""
-    from dragon_quant.infra.provider.xueqiu import XueqiuProvider
+    from dragon_quant.infra.provider.tdx import TdxProvider
 
-    return XueqiuProvider()
+    return TdxProvider()
 
 
 def clock_module():

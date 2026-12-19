@@ -102,11 +102,11 @@ def resolve_window_dates(trade_date: str, calendar: list,
 
 def _validate_trade_date(trade_date: str, tdx: TdxProvider,
                          now: Optional[datetime] = None) -> list[str]:
-    """prep 本地日期门禁（不依赖雪球日历），返回完整交易日列表。
+    """prep 本地日期门禁（不依赖外部日历服务），返回完整交易日列表。
 
     - T > 今日 → 报错；
     - T == 今日：<16:40 报「盘后数据尚未就绪」（A50 期指 16:30 收盘 + 缓冲；
-      不查日历，雪球日历盘中不含当日会误判）；
+      不查日历，盘中日历不含当日会误判）；
       ≥16:40 用 TDX 指数日K校验当日确为交易日（排除周末/节假日盘后误跑）；
     - T < 今日：TDX 指数日K自建日历校验；日历不可用与非交易日报错严格区分。
     """

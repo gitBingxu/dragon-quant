@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from dragon_quant.infra.storage.cache import DataCache
-from dragon_quant.infra.provider.xueqiu import XueqiuProvider
+from dragon_quant.infra.provider.tdx import TdxProvider
 from dragon_quant.infra import clock
 from dragon_quant.review_account.market import (
     SHANGHAI, DataCoverageError, at, build_daily_row, build_row, daily_bar, event_date,
@@ -16,18 +16,28 @@ from dragon_quant.review_account.models import (
 
 class MarketData:
     def __init__(self, provider=None, cache=None, offline=False):
-        self.provider = provider or XueqiuProvider()
+        self.provider = provider or TdxProvider()
         self.cache = cache or DataCache()
         self.offline = offline
         self._daily = {}
         self._bars = {}
+
+    def _cache_prefix(self, period: str, fq_type: str) -> str:
+        """缓存命名前缀：包含 **实际 provider 身份 + 复权 + 周期**。
+
+        迁移后数据源变了（雪球 → TDX），旧雪球缓存的 **价格口径与时间戳语义**
+        都不同，不能因为 key 相同就当成 tdx 数据复用（不应“伪装成 tdx”）。
+        旧文件不删除、不迁移（无破坏性清理），只是不再命中。
+        """
+        name = getattr(self.provider, "name", None) or type(self.provider).__name__
+        return f"kline:{period}:{name}:{fq_type}"
 
     def daily(self, code: str, start: str, refresh=False) -> list:
         days = max(260, (clock.now(SHANGHAI).date() - datetime.fromisoformat(start).date()).days + 90)
         today = clock.now(SHANGHAI).strftime("%Y-%m-%d")
         key = (code, days)
         if key not in self._daily or refresh:
-            cache_key = f"kline:day:{code}:normal:{days}"
+            cache_key = f"{self._cache_prefix('day', 'normal')}:{code}:{days}"
             bars = None if refresh else self.cache.load_for_trade_date(cache_key, today, namespace="account")
             if bars is None and not self.offline:
                 bars = self.provider.get_kline(code, days=days, fq_type="normal")
@@ -55,7 +65,7 @@ class MarketData:
         return result
 
     def intraday(self, code: str, day: str, until: int | None = None) -> list:
-        cache_key = f"kline:5min:{code}:normal"
+        cache_key = f"{self._cache_prefix('5min', 'normal')}:{code}"
         key = (code, day)
         now = clock.now(SHANGHAI)
         closed = (day < now.strftime("%Y-%m-%d")

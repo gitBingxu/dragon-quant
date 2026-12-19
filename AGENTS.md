@@ -11,7 +11,7 @@
 
 系统当前使用**五维「识别真龙」评分体系**（由 `scan` 触发）：带动性 30% / 领涨性 25% / 抗跌性 15% / 流动性 20% / 资金承接 10%，**门槛+加权两段式聚合**（四大特征任一低于门槛即一票否决，资金承接不否决仅加权贡献）。数值细则以 [评分规范](archived_md/score/评分器Refactor.md) 为准，流程见 [scan](docs/agent/scan.md)。
 
-数据源：**TDX（首选，`tmdx`）+ 同花顺（板块）+ 腾讯（批量行情/收盘盘口）**，均不依赖付费接口。**scan 与 `data kline/minute` 的个股 K 线/分时只走 TDX（无雪球回退）**；雪球（需 Cookie）仅 `review-account`/`prep`/`vpa`/Web benchmark 等老链路使用。**板块口径为「行业 + 概念 + 地区」三维融合总榜**（取涨幅前 8），**领跌 Top20 仍按行业**（资金承接「对手盘」语义不变）。
+数据源：**TDX（首选，`tmdx`）+ 同花顺（板块）+ 腾讯（批量行情/收盘盘口）**，均不依赖付费接口。**原雪球承载的个股 K 线/分时链路（回测、账户、复盘、因子、VPA、Web benchmark）已全部迁移到 TDX**，`scan` 也只走 TDX；`data kline/minute`、`vpa` **默认 TDX，仍可显式 `--source tencent`**。雪球数据源已整体退役，全链路不再需要 Cookie。**板块口径为「行业 + 概念 + 地区」三维融合总榜**（取涨幅前 8），**领跌 Top20 仍按行业**（资金承接「对手盘」语义不变）。
 
 > **v1 已废弃**：所有龙头/扫描/候选池逻辑只读 `dragons_v2`（物理表沿用 `*_v2`，`scan_id` 为 `v2_YYYYMMDD_topN`）。`--source v1` 仅用于查询历史数据，**不再新增任何 v1 写入、分支或功能**；新命令一律固定 `source="v2"`。
 
@@ -30,19 +30,19 @@ python -m dragon_quant dashboard          # 本地可视化面板（[web] 可选
 
 [README](README.md) 只保留项目定位、核心链路与 `scan` / `review` 快速使用；完整命令与参数以各命令 `-h` 为准，本文不重复第二份。
 
-**前置条件（一句版）**：板块数据走同花顺**无需 Cookie**；个股 K 线/分时走 TDX **无需 Cookie**（`data kline/minute` 默认 tdx，可选 tencent）；仅 `review-account`/`prep` 等老链路依赖雪球 Cookie；数据目录可用 `DQ_DATA_DIR` 覆盖。Cookie 路径与设置方式、数据源与反爬最小提示见 [scan](docs/agent/scan.md)。
+**前置条件（一句版）**：板块数据走同花顺**无需 Cookie**；个股 K 线/分时默认走 TDX **无需 Cookie**（`scan` 固定 TDX；`data kline/minute` 与 `vpa` 可显式选 tencent）；雪球链路已退役，**任何命令都不再需要 Cookie**（`data cookie-*` 为零 I/O 弃用墓碑）；数据目录可用 `DQ_DATA_DIR` 覆盖。数据源与反爬最小提示见 [scan](docs/agent/scan.md)。
 
 ---
 
 ## 必须遵守的约束
 
 - **存储惰性初始化（B1）**：`import dragon_quant` / `import dragon_quant.infra.storage.paths` / `-h` / `-v` **不得创建**任何数据目录、`dragon.db` / `assets.db`、WAL/SHM、缓存、报告或 Cookie 文件；包根 `scan` / `run_review` 为 PEP 562 惰性导出。首次真实存储访问（`infra.storage.connection._connect`、`infra.assets.db._connect(create=True)`、`app.ensure_storage`、扫描报告写入、`DataCache` 落盘）才按 `DQ_DATA_DIR` 幂等建目录与 schema；`connection._connect` 首次连接带锁建 schema（失败不置 ready，可重试），`init_db()` 保持公开幂等 API。
-- **运行时依赖**：`playwright`（Cookie 自动获取 + 浏览器辅助；chromium 内核首次 `cookie-fetch` 时自动下载，走国内镜像）为必选；`tmdx`（通达信 TDX 首选数据链路）为**默认依赖**（`pip install dragon-quant` 自动安装；缺失时每次 CLI 命令除 -h/--help/-v/--version 在 stderr 提示补装）。新增第三方依赖不受限，但须满足：许可证与 MIT 兼容、包仍活跃维护、引入时同步更新本段与 README 的依赖说明。**`[web]` 可选 extra**（`fastapi>=0.162` MIT / `uvicorn>=0.54` BSD-3）仅 `dashboard` 使用，未装不影响其它命令；`dev` extra 另含 `httpx` 供 TestClient。注意 `tmdx` 自身已硬依赖 pandas/numpy（传递安装在 venv 中，项目代码不直接 import）。项目要求 Python≥3.10。
+- **运行时依赖**：`playwright` 为必选（历史 Cookie 自动获取链路已随雪球退役，当前运行时不再调用；保留声明属独立包策略，移除需单独立项）；`tmdx`（通达信 TDX 首选数据链路）为**默认依赖**（`pip install dragon-quant` 自动安装；缺失时每次 CLI 命令除 -h/--help/-v/--version 在 stderr 提示补装）。新增第三方依赖不受限，但须满足：许可证与 MIT 兼容、包仍活跃维护、引入时同步更新本段与 README 的依赖说明。**`[web]` 可选 extra**（`fastapi>=0.162` MIT / `uvicorn>=0.54` BSD-3）仅 `dashboard` 使用，未装不影响其它命令；`dev` extra 另含 `httpx` 供 TestClient。注意 `tmdx` 自身已硬依赖 pandas/numpy（传递安装在 venv 中，项目代码不直接 import）。项目要求 Python≥3.10。
 - **跨平台**：数据目录用 `DQ_DATA_DIR` 覆盖，默认按平台存。
 - **线程安全**：DataCache 操作持 `threading.Lock`；DB 每次操作独立连接 + WAL。
 - **历史兼容**：旧 `*_v1` 表可显式查询；新扫描固定使用 `scan/scores/` 与 `*_v2` 表，不再保留旧四维评分代码。
 - **因子分层依赖（强制）**：`infra/factor/*` **禁止 import** `scan/scores/*`、`infra/provider/*`、`review_account/*`（P0.5 仅 `infra/factor/finance.py` 允许 import provider）；`infra/storage/*` / `scan/storage/*` / `vpa/storage.py` 禁止 import `infra/factor/*`；因子层读五维/vpa/prep/auction 产物只走既有只读仓储 API（函数内 lazy import）。项目代码零 `import pandas`（tmdx 传递依赖，仅经 `df.to_dict("records")` 适配）。
-- **provider 接口兼容**：`StockProvider` 新增板块 K 线方法用默认 `raise NotImplementedError`（非 `@abstractmethod`），否则 `create_providers()` 一次实例化全部 4 个 provider 时会崩。
+- **provider 接口兼容**：`StockProvider` 新增板块 K 线方法用默认 `raise NotImplementedError`（非 `@abstractmethod`），否则 `create_providers()` 一次实例化全部 3 个 provider 时会崩。
 
 ---
 

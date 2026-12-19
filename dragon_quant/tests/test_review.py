@@ -24,7 +24,9 @@ class TestReviewPackageFacade(unittest.TestCase):
         assert review.run_review is main.run_review
         assert review.review_dragon is main.review_dragon
         assert review.build_trade_calendar is main.build_trade_calendar
-        assert review.XueqiuProvider is main.XueqiuProvider
+        assert review.TdxProvider is main.TdxProvider
+        # 雪球 provider 已退役：包面板不再转发任何 XueqiuProvider 别名。
+        assert not hasattr(review, "XueqiuProvider")
 
     def test_review_package_proxy_forwards_patch_to_main(self):
         import dragon_quant.review as review
@@ -342,7 +344,7 @@ class TestRunReview(unittest.TestCase):
         """单条 dragon 记录正常回测"""
         with patch("dragon_quant.review.main.dragon_store.get_pending_dragons") as mock_pending, \
              patch("dragon_quant.review.main.dragon_store.save_dual_review") as mock_update, \
-             patch("dragon_quant.review.main.XueqiuProvider") as mock_provider_cls, \
+             patch("dragon_quant.review.main.TdxProvider") as mock_provider_cls, \
              patch("dragon_quant.review.main.build_trade_calendar",
                    return_value=self._calendar):
 
@@ -373,7 +375,7 @@ class TestRunReview(unittest.TestCase):
         """自动筛选：跳过不在 5~20 交易日窗口的记录"""
         with patch("dragon_quant.review.main.dragon_store.get_pending_dragons") as mock_pending, \
              patch("dragon_quant.review.main.dragon_store.save_dual_review"), \
-             patch("dragon_quant.review.main.XueqiuProvider") as mock_provider_cls, \
+             patch("dragon_quant.review.main.TdxProvider") as mock_provider_cls, \
              patch("dragon_quant.review.main.build_trade_calendar",
                    return_value=self._calendar):
 
@@ -405,7 +407,7 @@ class TestRunReview(unittest.TestCase):
         """force=True 时传 review_status=None，不传 status 过滤"""
         with patch("dragon_quant.review.main.dragon_store.get_pending_dragons",
                    return_value=[]) as mock_pending, \
-             patch("dragon_quant.review.main.XueqiuProvider") as mock_provider_cls, \
+             patch("dragon_quant.review.main.TdxProvider") as mock_provider_cls, \
              patch("dragon_quant.review.main.build_trade_calendar",
                    return_value=self._calendar):
             mock_provider = MagicMock()
@@ -420,7 +422,7 @@ class TestRunReview(unittest.TestCase):
         """source 参数透传到 pending 查询和回测结果更新。"""
         with patch("dragon_quant.review.main.dragon_store.get_pending_dragons") as mock_pending, \
              patch("dragon_quant.review.main.dragon_store.save_dual_review") as mock_update, \
-             patch("dragon_quant.review.main.XueqiuProvider") as mock_provider_cls:
+             patch("dragon_quant.review.main.TdxProvider") as mock_provider_cls:
             mock_pending.return_value = [{
                 "code": "000001", "name": "平安银行", "trade_date": "2026-05-19",
             }]
@@ -443,7 +445,7 @@ class TestRunReview(unittest.TestCase):
         """force=True 时仍过滤 5~20 交易日窗口"""
         with patch("dragon_quant.review.main.dragon_store.get_pending_dragons") as mock_pending, \
              patch("dragon_quant.review.main.dragon_store.save_dual_review"), \
-             patch("dragon_quant.review.main.XueqiuProvider") as mock_provider_cls, \
+             patch("dragon_quant.review.main.TdxProvider") as mock_provider_cls, \
              patch("dragon_quant.review.main.build_trade_calendar",
                    return_value=self._calendar):
 
@@ -485,7 +487,7 @@ class TestRunReview(unittest.TestCase):
                    return_value=[{"code": "600172", "name": "黄河旋风",
                                   "trade_date": "2026-05-19"}]), \
              patch("dragon_quant.review.main.dragon_store.save_dual_review"), \
-             patch("dragon_quant.review.main.XueqiuProvider") as mock_provider_cls, \
+             patch("dragon_quant.review.main.TdxProvider") as mock_provider_cls, \
              patch("dragon_quant.review.main.build_trade_calendar",
                    return_value=set()) as calendar:
             mock_provider_cls.return_value.get_kline.return_value = []
@@ -498,7 +500,7 @@ class TestRunReview(unittest.TestCase):
 
 
 class TestRunReviewServicesInjection(unittest.TestCase):
-    """M2A: run_review consumes a supplied provider bundle without constructing XueqiuProvider."""
+    """M2A: run_review consumes a supplied provider bundle without constructing TdxProvider."""
 
     def setUp(self):
         self._calendar = {"2026-05-19", "2026-05-20", "2026-05-21", "2026-05-22"}
@@ -511,35 +513,35 @@ class TestRunReviewServicesInjection(unittest.TestCase):
             _mk_kbar("2026-05-21", 13.0, 14.0, 14.5, 12.5, 7.7),
         ]
 
-    def _services(self, xueqiu):
+    def _services(self, tdx):
         from unittest.mock import MagicMock
 
         from dragon_quant.app import build_services
         from dragon_quant.infra.provider.bundle import ProviderBundle
 
         bundle = ProviderBundle(
-            tdx=MagicMock(name="tdx"), ths=MagicMock(name="ths"),
-            xueqiu=xueqiu, tencent=MagicMock(name="tencent"),
+            tdx=tdx, ths=MagicMock(name="ths"),
+            tencent=MagicMock(name="tencent"),
         )
         return build_services(providers=bundle)
 
     def test_supplied_bundle_provider_is_used_for_kline_loading(self):
-        xueqiu = MagicMock()
-        xueqiu.get_kline.return_value = self._klines()
+        tdx = MagicMock()
+        tdx.get_kline.return_value = self._klines()
 
         with patch("dragon_quant.review.main.dragon_store.get_pending_dragons") as mock_pending, \
                 patch("dragon_quant.review.main.dragon_store.save_dual_review") as mock_update, \
-                patch("dragon_quant.review.main.XueqiuProvider") as provider_cls, \
+                patch("dragon_quant.review.main.TdxProvider") as provider_cls, \
                 patch("dragon_quant.review.main.build_trade_calendar",
                       return_value=self._calendar):
             mock_pending.return_value = [{
                 "code": "000001", "name": "平安银行", "trade_date": "2026-05-19",
             }]
             results = run_review(trade_date="2026-05-19", verbose=False,
-                                 services=self._services(xueqiu))
+                                 services=self._services(tdx))
 
         provider_cls.assert_not_called()
-        call = xueqiu.get_kline.call_args
+        call = tdx.get_kline.call_args
         assert call.args == ("000001",)
         assert call.kwargs["fq_type"] == "normal"
         assert call.kwargs["days"] >= 20
@@ -567,15 +569,15 @@ class TestRunReviewServicesInjection(unittest.TestCase):
         bundled.get_kline.assert_not_called()
 
     def test_no_pending_records_do_not_touch_supplied_providers(self):
-        xueqiu = MagicMock()
+        tdx = MagicMock()
         with patch("dragon_quant.review.main.dragon_store.get_pending_dragons",
                    return_value=[]), \
-                patch("dragon_quant.review.main.XueqiuProvider") as provider_cls:
-            results = run_review(verbose=False, services=self._services(xueqiu))
+                patch("dragon_quant.review.main.TdxProvider") as provider_cls:
+            results = run_review(verbose=False, services=self._services(tdx))
 
         self.assertEqual(results, [])
         provider_cls.assert_not_called()
-        xueqiu.get_kline.assert_not_called()
+        tdx.get_kline.assert_not_called()
 
 
 # ── 双口径（严格：入选次日开盘价）────────────────────────────────────
@@ -797,7 +799,7 @@ class TestRunReviewDualCaliber(unittest.TestCase):
                 patch("dragon_quant.review.main.strict_store.list_statuses",
                       return_value={}), \
                 patch("dragon_quant.review.main.dragon_store.save_dual_review") as save, \
-                patch("dragon_quant.review.main.XueqiuProvider") as provider_cls:
+                patch("dragon_quant.review.main.TdxProvider") as provider_cls:
             results = run_review(recompute_all=True, dry_run=True,
                                  verbose=False)
 

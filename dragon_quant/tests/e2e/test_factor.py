@@ -796,7 +796,7 @@ def test_f9_eval_metrics_match_reviewed_numeric_golden():
                           golden_json("eval_success.json"))
 
         # The fake daily-K seam serves every code plus the index calendar.
-        assert transport_since(box, offset) == [("xueqiu", "get_kline")] * 7
+        assert transport_since(box, offset) == [("tdx", "get_kline")] * 7
 
 
 # ─── F10: eval insufficient_data ───────────────────────────────────────────
@@ -1392,7 +1392,7 @@ def _decision_scenario(box: EnvSandbox) -> Path:
     决策回测会按可成交口径剔除 ``illiquid``，因此这里只调整 amount/volume。
     """
     payload = json.loads(SCENARIO.read_text(encoding="utf-8"))
-    by_code = payload["providers"]["xueqiu"]["get_kline"]["by_code"]
+    by_code = payload["providers"]["tdx"]["get_kline"]["by_code"]
     for code, bars in by_code.items():
         if code == "SH000001":
             continue

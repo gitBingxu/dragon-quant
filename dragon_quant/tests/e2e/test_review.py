@@ -1,7 +1,7 @@
 """M1B review behavior baseline: R1–R8 (R9–R11 are Web/M1F).
 
 The fixture seeds three pending ``dragons_v2`` rows (completed / no_entry /
-error), runs the real ``review`` CLI against fake Xueqiu klines, and pins the
+error), runs the real ``review`` CLI against fake TDX klines, and pins the
 exact buy price / 5-day return / drawdown / hold days / VPA rows.  Web server
 branches (``--ui`` / ``--ui-only``) and the write-failure warning (R11) belong
 to M1F and are deliberately not implemented here.
@@ -328,7 +328,7 @@ def test_r7_force_recomputes_completed_row():
 
         scenario = json.loads(SCENARIO.read_text(encoding="utf-8"))
         # Raise the 08-21 high to 11.00 so max_return_5d becomes 10.00.
-        for bar in scenario["providers"]["xueqiu"]["get_kline"]["by_code"]["600001"]:
+        for bar in scenario["providers"]["tdx"]["get_kline"]["by_code"]["600001"]:
             if bar["pct"] == 2.0 and bar["high"] == 10.8:
                 bar["high"] = 11.0
                 bar["close"] = 11.0
@@ -473,7 +473,7 @@ def test_r14_recompute_all_dry_run_counts_without_fetch_or_write():
         assert sqlite_count(box.data_dir / "dragon.db",
                             "dragon_review_strict") == 0
         assert not [c for c in provider_calls(box)
-                    if c.get("provider") == "xueqiu"
+                    if c.get("provider") == "tdx"
                     and c.get("method") == "get_kline"]
 
 

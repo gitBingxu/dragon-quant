@@ -202,7 +202,7 @@ def _patched_assets_db(tmp: str):
 
 def _services(tdx):
     return SimpleNamespace(providers=SimpleNamespace(
-        tdx=tdx, ths=None, tencent=None, xueqiu=None))
+        tdx=tdx, ths=None, tencent=None))
 
 
 def _recording_registry(calls: list[tuple]):

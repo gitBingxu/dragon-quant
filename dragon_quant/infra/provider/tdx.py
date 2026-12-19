@@ -30,6 +30,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from dragon_quant.infra import clock
 from dragon_quant.infra.models import KBar, Quote, SectorPerformance, StockInfo
 from dragon_quant.infra.provider.base import StockProvider
 
@@ -81,15 +82,36 @@ def warn_if_unavailable() -> None:
         return
     advice = "请执行 `pip install tmdx`（或 `pip install dragon-quant`）补装。"
     print(
-        "⚠️ 未安装 tmdx（通达信 TDX 首选数据链路），tdx 主链路不可用时将回退到同花顺/雪球/腾讯老链路。\n"
+        "⚠️ 未安装 tmdx（通达信 TDX 首选数据链路），tdx 主链路不可用时将回退到同花顺/腾讯老链路。\n"
         f"【建议】{advice}\n"
-        "【注意】后续 review-account / buy / sell 等命令将依赖 tmdx，建议提前安装。",
+        "【注意】review-account / buy / sell 等命令的 K 线/分时依赖 tmdx，建议提前安装。",
         file=sys.stderr,
     )
 
 
 # 仓库指数别名 → TDX 代码（上证指数 SH000001 → 999999；000001 是平安银行不映射）
 _INDEX_ALIAS = {"SH000001": "999999"}
+
+# 指数代码前缀（无公司行为，复权一律 NONE）：上证系列 / 行业+概念板块指数 / 深证系列
+_INDEX_PREFIXES = ("999", "880", "881", "399")
+
+# 显式市场前缀 → easy_tdx.Market（SH=1 / SZ=0 / BJ=2）。显式前缀优先于数字启发式：
+# 迁移前雪球 ``_symbol()`` 原样保留 ``SH``/``SZ`` 前缀，迁移后必须继续尊重调用方声明，
+# 否则 ``SH000300``（沪深300）会被数字启发式误判成深市个股 000300。
+_EXPLICIT_MARKET = {"SH": 1, "SZ": 0, "BJ": 2}
+
+# ─── 复权口径（对外 fq_type 与 TDX Adjust 的映射）────────────────────────────
+# 对外沿用既有 ``fq_type`` 词汇（normal/before/after = 不复权/前复权/后复权），
+# 内部映射到 easy_tdx.Adjust 属性名。省略 fq_type 时保持历史 TDX 前复权行为，
+# 避免 scan / data kline 等存量调用口径漂移。
+_FQ_DEFAULT = "QFQ"
+_FQ_BY_TYPE = {"normal": "NONE", "before": "QFQ", "after": "HFQ"}
+
+# 5 分钟 bar 的毫秒跨度（bar 时间对齐与窗口计算共用）
+_BAR_5MIN_MS = 300_000
+
+# 5 分钟历史单次最多请求根数：约 100 个交易日，防止无界分页/无界回溯
+_MAX_5MIN_BARS = 4800
 
 # 板块维度 → easy_tdx.BoardType 属性名（运行时从 et.BoardType 取，避免导入期依赖）
 _BOARD_TYPE_BY_CATEGORY = {"hy": "HY", "gn": "GN", "dq": "DQ"}
@@ -122,13 +144,54 @@ def _market_of(code: str) -> int:
 
 
 def _resolve(code: str) -> tuple[int, str]:
-    """(market_int, tdx_6位code)。处理指数别名。"""
-    c = code.upper()
+    """(market_int, tdx_6位code)。处理指数别名与**显式市场前缀**。
+
+    优先级：别名（``SH000001`` → 沪市 ``999999``）> 显式 ``SH``/``SZ``/``BJ`` 前缀
+    > 数字启发式。保留显式前缀语义是因为迁移前雪球链路原样传递前缀（``SH000300``
+    是沪市指数），丢前缀会让指数落到错误市场并静默返回空数据。
+    无前缀的裸代码仍完全沿用既有数字启发式（``000001`` 仍是深市平安银行）。
+    """
+    c = str(code or "").upper()
     if c in _INDEX_ALIAS:
         return _market_of(_INDEX_ALIAS[c]), _INDEX_ALIAS[c]
-    if c.startswith(("SH", "SZ", "BJ")):
-        c = c[2:]
+    prefix = c[:2]
+    if prefix in _EXPLICIT_MARKET and len(c) > 2:
+        return _EXPLICIT_MARKET[prefix], c[2:]
     return _market_of(c), c
+
+
+def _is_index(code: str) -> bool:
+    """是否指数代码（指数没有公司行为，复权必须恒为 NONE）。
+
+    - ``SH000001`` 经别名表识别；
+    - 显式 ``SH`` + ``000xxx`` 就是沪市指数系列（沪深300 / 上证50 / 中证500 等）；
+    - 裸 ``000001`` / ``SZ000001`` 仍是深市个股（平安银行），不得当指数；
+    - 其余沿用既有前缀启发式（``999`` / ``880`` / ``881`` / ``399``）。
+    """
+    c = str(code or "").upper()
+    if c in _INDEX_ALIAS:
+        return True
+    if c.startswith("SH"):
+        digits = c[2:]
+        return digits.startswith(_INDEX_PREFIXES) or digits.startswith("000")
+    if c.startswith(("SZ", "BJ")):
+        c = c[2:]
+    return c.startswith(_INDEX_PREFIXES)
+
+
+def _adjust_name(fq_type: Optional[str]) -> str:
+    """对外 ``fq_type`` → ``easy_tdx.Adjust`` 属性名。
+
+    省略（``None``）保持历史前复权；未知取值显式 ``ValueError``，不能落进
+    provider 的「异常吞掉返回空」兜底，否则错误复权/拼写错误会被静默当成默认值。
+    """
+    if fq_type is None:
+        return _FQ_DEFAULT
+    key = str(fq_type).strip().lower()
+    if key not in _FQ_BY_TYPE:
+        raise ValueError(
+            f"不支持复权类型 fq_type={fq_type!r}（可选 normal/before/after）")
+    return _FQ_BY_TYPE[key]
 
 # ─── 安全数值 / 时间戳 ─────────────────────────────────────────────────────
 
@@ -148,17 +211,31 @@ def _f(v, default: float = 0.0) -> float:
 
 
 def _ts_ms(dt) -> int:
-    """datetime / pd.Timestamp / iso 字符串 → 本地 epoch 毫秒。"""
+    """datetime / pd.Timestamp / iso 字符串 → epoch 毫秒（naive 视为 Asia/Shanghai）。
+
+    TDX 返回的是交易所本地（Asia/Shanghai）朴素时间。这里显式按 ``_CST`` 解释，
+    而不是 ``time.mktime`` 的宿主机本地时区，保证 CI/容器（UTC）与本地口径一致。
+    """
     if dt is None:
         return 0
     try:
-        import datetime as _dt
         if isinstance(dt, str):
-            dt = _dt.datetime.fromisoformat(dt)
-        return int(time.mktime((dt.year, dt.month, dt.day,
-                                dt.hour, dt.minute, 0, 0, 0, -1))) * 1000
+            dt = datetime.fromisoformat(dt)
+        if getattr(dt, "tzinfo", None) is None:
+            dt = dt.replace(tzinfo=_CST)
+        else:
+            dt = dt.astimezone(_CST)
+        return int(dt.timestamp()) * 1000
     except Exception:
         return 0
+
+
+def _dedupe_ascending(bars: list[KBar]) -> list[KBar]:
+    """按 timestamp 去重并升序（分页边界可能重复同一根 bar，保留最后一根）。"""
+    by_ts: dict[int, KBar] = {}
+    for bar in bars:
+        by_ts[bar.timestamp] = bar
+    return [by_ts[ts] for ts in sorted(by_ts)]
 
 # ─── 数据转换（纯函数，可单测）──────────────────────────────────────────────
 
@@ -830,8 +907,19 @@ class TdxProvider(StockProvider):
 
     # ─── 个股 ───
 
-    def get_kline(self, code: str, days: int = 20) -> list[KBar]:
-        """个股日 K（前复权 QFQ）。"""
+    def get_kline(self, code: str, days: int = 20,
+                  fq_type: Optional[str] = None) -> list[KBar]:
+        """个股日 K。
+
+        ``fq_type`` 沿用对外词汇：``normal``=不复权 / ``before``=前复权 /
+        ``after``=后复权；省略时保持历史 TDX **前复权（QFQ）**行为（scan / data
+        kline 存量口径不漂移）。指数（含 ``SH000001``）没有公司行为，复权恒为
+        ``NONE``；基准/指数迁移后仍是不复权。未知 ``fq_type`` 直接 ``ValueError``
+        （在异常吞掉兜底之外校验，不静默当默认值）。
+        """
+        adjust_name = _adjust_name(fq_type)
+        if _is_index(code):
+            adjust_name = "NONE"
         t0 = time.time()
         try:
             et = _import_easytdx()
@@ -844,9 +932,10 @@ class TdxProvider(StockProvider):
             with self._lock:
                 df = client.get_stock_kline(
                     market=market, code=c, period=et.Period.DAILY,
-                    count=max(days, 1), adjust=et.Adjust.QFQ,
+                    count=max(days, 1), adjust=getattr(et.Adjust, adjust_name),
                 )
-            kbars = _to_kbars(df.to_dict("records")) if not df.empty else []
+            kbars = _dedupe_ascending(_to_kbars(df.to_dict("records"))) \
+                if not df.empty else []
             elapsed = (time.time() - t0) * 1000
             if self._logger:
                 self._logger.api("tdx", "kline", ok=bool(kbars),
@@ -884,6 +973,85 @@ class TdxProvider(StockProvider):
             elapsed = (time.time() - t0) * 1000
             if self._logger:
                 self._logger.api("tdx", "5min_kline", ok=False,
+                                 elapsed_ms=elapsed, error=str(e))
+            return []
+
+    def get_5min_kline_for(self, code: str, target_ts: int,
+                           bars_before: int = 48, bars_after: int = 96,
+                           fq_type: str = "after") -> list[KBar]:
+        """指定时点附近的 5 分钟 K 线（**真实历史回溯**）。
+
+        与 ``get_5min_kline`` 不同，本方法必须真去历史深处定位 ``target_ts`` 所在
+        交易日：只拿最近两日 bar 再按日期过滤属于“用近两日冒充历史”，因此
+        当服务端历史深度不足、目标日没有任何 bar 时 **诚实返回 ``[]``**（账户侧
+        会降级为日 K 兜底），绝不用最近 bar 重贴时间戳。
+
+        时间语义（**已用真实 TDX 数据校验**，tmdx 3.0.1 / MacClient）：
+        ``get_stock_kline(period=MIN_5)`` 默认（``bar_time="start"``）返回的每日
+        时刻就是 ``09:35…11:30, 13:05…15:00``——与本仓
+        :func:`dragon_quant.review_account.market.bar_times` 的“已完成 bar 结束”
+        契约逐根对齐；再改传 ``bar_time="end"`` 会变成 ``09:40…15:05`` 并让
+        ``validate_bars`` 时间戳不匹配。因此这里 **不再额外偏移**，保持与
+        ``get_5min_kline`` 相同的时刻空间（scan 存量消费者也不会漂移）。
+
+        返回按 timestamp 升序去重的 bar，范围限定在
+        ``[target_ts - bars_before, target_ts + bars_after]`` 内，并保证目标日
+        全天 bar 不会因为窗口参数较小而被截掉。
+
+        ``fq_type`` 同 :meth:`get_kline`（normal/before/after），未知取值抛
+        ``ValueError``；transport/解析失败或历史不足返回 ``[]``（懒调用方契约）。
+        """
+        adjust_name = _adjust_name(fq_type)
+        if _is_index(code):
+            adjust_name = "NONE"
+        bars_before = max(int(bars_before), 0)
+        bars_after = max(int(bars_after), 0)
+        t0 = time.time()
+        try:
+            et = _import_easytdx()
+            if et is None:
+                return []
+            client = self._get_client()
+            if client is None:
+                return []
+            market, c = _resolve(code)
+            target_day = datetime.fromtimestamp(target_ts / 1000.0, _CST)
+            gap_days = max((clock.now(_CST).date() - target_day.date()).days, 0)
+            # 自然日 → 5 分钟根数：48 根/交易日 × 5/7；再加窗口与预热量。
+            # 有界（_MAX_5MIN_BARS），SDK 内部按 700/页自动分页。
+            needed = int(gap_days * 48 * 5 / 7) + bars_before + bars_after + 48
+            count = min(max(needed, bars_before + bars_after + 48),
+                        _MAX_5MIN_BARS)
+            with self._lock:
+                df = client.get_stock_kline(
+                    market=market, code=c, period=et.Period.MIN_5,
+                    count=count, adjust=getattr(et.Adjust, adjust_name),
+                )
+            records = (df.to_dict("records")
+                       if df is not None and not df.empty else [])
+            bars = _dedupe_ascending(_to_kbars(records)) if records else []
+            target_date = target_day.strftime("%Y-%m-%d")
+            if not any(_bar_date(bar) == target_date for bar in bars):
+                # 历史深度不足 / 目标日无 bar：诚实报缺失，不拿近期 bar 冒名。
+                if self._logger:
+                    self._logger.api(
+                        "tdx", "5min_kline_for", ok=False,
+                        elapsed_ms=(time.time() - t0) * 1000,
+                        note=f"{code} target={target_date} 超出历史深度 n={len(bars)}")
+                return []
+            lo = target_ts - bars_before * _BAR_5MIN_MS
+            hi = target_ts + bars_after * _BAR_5MIN_MS
+            window = [bar for bar in bars
+                      if lo <= bar.timestamp <= hi or _bar_date(bar) == target_date]
+            elapsed = (time.time() - t0) * 1000
+            if self._logger:
+                self._logger.api("tdx", "5min_kline_for", ok=bool(window),
+                                 elapsed_ms=elapsed, note=f"{code} n={len(window)}")
+            return window
+        except Exception as e:
+            elapsed = (time.time() - t0) * 1000
+            if self._logger:
+                self._logger.api("tdx", "5min_kline_for", ok=False,
                                  elapsed_ms=elapsed, error=str(e))
             return []
 

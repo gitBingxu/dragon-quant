@@ -20,7 +20,7 @@ import sys
 from datetime import datetime, timedelta
 from typing import Optional
 
-from dragon_quant.infra.provider.xueqiu import XueqiuProvider
+from dragon_quant.infra.provider.tdx import TdxProvider
 from dragon_quant.infra import clock
 from dragon_quant.review.strict_metrics import (
     evaluate_strict,
@@ -80,7 +80,7 @@ def _build_review_calendar(from_date: str, to_date: str) -> set[str]:
 
 
 def review_dragon(code: str, trade_date: str,
-                  provider: Optional[XueqiuProvider] = None, *,
+                  provider: Optional[TdxProvider] = None, *,
                   klines: Optional[list[dict]] = None,
                   calendar: Optional[set[str]] = None,
                   as_of: Optional[str] = None) -> dict:
@@ -102,7 +102,7 @@ def review_dragon(code: str, trade_date: str,
 
     if klines is None:
         if provider is None:
-            provider = XueqiuProvider()
+            provider = TdxProvider()
         days = _single_record_kline_days(trade_date, today)
         try:
             klines_raw = provider.get_kline(code, days=days, fq_type="normal")
@@ -244,7 +244,7 @@ def run_review(trade_date: Optional[str] = None,
                force: bool = False,
                verbose: bool = True,
                source: str = "v2",
-               provider: Optional[XueqiuProvider] = None,
+               provider: Optional[TdxProvider] = None,
                services=None,
                *,
                recompute_all: bool = False,
@@ -369,9 +369,9 @@ def run_review(trade_date: Optional[str] = None,
     if provider is None and services is not None:
         bundle = getattr(services, "providers", None)
         if bundle is not None:
-            provider = bundle.xueqiu
+            provider = bundle.tdx
     if provider is None:
-        provider = XueqiuProvider()
+        provider = TdxProvider()
 
     if recompute_all:
         if verbose:

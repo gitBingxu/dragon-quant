@@ -5,7 +5,7 @@
 - D3 ``--yes`` + pip 被 procguard 拒绝：exit 1 + 手动指令，无 traceback；
 - D4 静态缓存头；
 - D5 P0 端点冒烟（seed dragon.db / assets.db），含 trade-dates.items 全长；
-- D6 入选后表现端点（fake xueqiu.get_kline，零网络）；
+- D6 入选后表现端点（fake tdx.get_kline，零网络）；
 - D7 近几日卡片读原始扫描真龙榜（含被 5 日去重排除项），回测池不变。
 """
 

@@ -116,8 +116,7 @@ def _providers_from_services(services):
     """可选 M2 装配注入：取出 ``ProviderBundle``；无注入返回 None。
 
     None 表示沿用既有 ``TdxProvider()`` / ``THSProvider()`` /
-    ``TencentProvider()`` / ``XueqiuProvider()`` 构造路径，旧调用与
-    monkeypatch 目标保持不变。
+    ``TencentProvider()`` 构造路径，旧调用与 monkeypatch 目标保持不变。
     """
     if services is None:
         return None
@@ -149,7 +148,6 @@ class PrepContext:
     review_only: bool = False
     review_codes: list = field(default_factory=list)
     tencent: Optional[object] = None
-    xueqiu: Optional[object] = None
 
 
 @dataclass
@@ -945,7 +943,7 @@ def _collect_macro(ctx: PrepContext) -> dict:
 
     源对象：tdx（扩展行情日 K，主链路）、yahoo（仅美债/黄金回退）。
     日经/A50 的 priority 只有 tdx，无回退；全部失败由 collect_macro 抛 RuntimeError。
-    腾讯/雪球 provider 的宏观方法保留历史契约，但当前 MACRO_SPECS 无该源路由。
+    雪球源已退役（当前 MACRO_SPECS 无该源路由，provider 也不再提供）。
     """
     sources = {
         "tdx": ctx.tdx,
@@ -1123,8 +1121,8 @@ def _collect_all(trade_date: str, *, window_trade_dates: list,
       任何异常都不写 payload，保证「在 payloads 中 = 本次成功且 payload 与状态自洽」。
     - ``window_trade_dates`` 必填（由 ``resolve_window_dates`` 从已校验日历解析）；
       ``now`` 与 run_prep 的门禁共用同一实例（ctx.today / as_of 同源）。
-    - ``services`` 为可选 M2 装配注入口：其 ``providers`` 非空时四个 provider 全部
-      取自 bundle（不构造任何默认 provider）；省略或 bundle 为空时沿用旧构造路径。
+    - ``services`` 为可选 M2 装配注入口：其 ``providers`` 非空时三个 provider（tdx/ths/tencent）
+      全部取自 bundle（不构造任何默认 provider）；省略或 bundle 为空时沿用旧构造路径。
     - ``review_only`` / ``review_codes``：review 独立修复模式，只请求缺失代码并与
       存量 payload 按键合并；调用方不得把本次 report 并入 ``collection_report``。
     """
@@ -1141,7 +1139,6 @@ def _collect_all(trade_date: str, *, window_trade_dates: list,
         tdx=tdx or (bundle.tdx if bundle is not None else legacy("TdxProvider")()),
         ths=bundle.ths if bundle is not None else legacy("THSProvider")(),
         tencent=bundle.tencent if bundle is not None else legacy("TencentProvider")(),
-        xueqiu=bundle.xueqiu if bundle is not None else legacy("XueqiuProvider")(),
         window_trade_dates=list(window_trade_dates),
         window_days=window_days,
         collected=dict(seeded),

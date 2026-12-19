@@ -90,7 +90,7 @@ def handle(args, services):
                 args.from_date, args.to_date, names=names, **export_kwargs)
         elif action == "eval":
             from dragon_quant.review_account.main import MarketData
-            provider = getattr(getattr(services, "providers", None), "xueqiu", None)
+            provider = getattr(getattr(services, "providers", None), "tdx", None)
             data = MarketData(provider=provider) if provider is not None else MarketData()
             eval_kwargs = dict(
                 horizon=args.horizon, groups=args.groups, version=args.version,
@@ -102,7 +102,7 @@ def handle(args, services):
                 args.name, args.from_date, args.to_date, data=data, **eval_kwargs)
         elif action == "decision-review":
             from dragon_quant.review_account.main import MarketData
-            provider = getattr(getattr(services, "providers", None), "xueqiu", None)
+            provider = getattr(getattr(services, "providers", None), "tdx", None)
             data = MarketData(provider=provider) if provider is not None else MarketData()
             payload = service.decision_review(
                 args.source, args.from_date, args.to_date,

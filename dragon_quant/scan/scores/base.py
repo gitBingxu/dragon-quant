@@ -75,7 +75,7 @@ def common_minute_axis(*bar_lists: list[KBar]) -> list[int]:
 def gain_curve(bars: list[KBar], axis: list[int]) -> list[Optional[float]]:
     """归一化涨幅曲线 g[t] = close[t]/preclose − 1，按 axis 对齐并前向填充。
 
-    直接取 KBar.pct（provider 已按昨收正确填充：雪球 percent / 同花顺相对 node.pre），
+    直接取 KBar.pct（provider 已按昨收正确填充：TDX/同花顺相对 node.pre），
     避免用「首分钟价」误当昨收导致高开股量级被压缩。缺口前向填充，轴起点前无数据填 None。
     """
     if not bars:
@@ -111,7 +111,7 @@ def desc_rank_score(value: float, sample: list[float]) -> tuple[float, int, int]
 
 
 def pre_close_of(bars: list[KBar]) -> float:
-    """从一条当日 1分K 推断昨收：首根 open（雪球 minute open=上一分钟 close，
+    """从一条当日 1分K 推断昨收：首根 open（1分K open=上一分钟 close，
     首根 open≈昨收）。无数据返回 0。"""
     if not bars:
         return 0.0

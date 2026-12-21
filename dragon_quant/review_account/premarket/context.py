@@ -16,7 +16,7 @@ Facade 注入，``local_trade_days`` 只用于 ``proven_gap`` 单边证明。
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 from .actions import build_ceiling
@@ -36,7 +36,13 @@ _EVIDENCE_KEYS = ("last_time", "official_open_px", "last_indicative_price",
 _RAW_KEYS = ("official_open_gap_pct", "auction_turnover_pct",
              "volume_ratio_5d", "final_unmatched_matched_ratio",
              "post20_price_return_pct", "tail_matched_acceleration",
-             "final_unmatched_lots_signed")
+             "final_unmatched_lots_signed",
+             # 真实 opening print（旧 volume_ratio_5d 仍为虚拟末笔量比）
+             "opening_print_status", "opening_price", "opening_lots",
+             "opening_amount", "opening_amount_ratio",
+             "opening_amount_ratio_basis", "opening_amount_history_n",
+             "opening_volume_ratio_5d", "opening_volume_ratio_partial",
+             "opening_volume_history_n")
 
 
 # ─── 工具 ──────────────────────────────────────────────────────────────────
@@ -72,6 +78,39 @@ def _as_date(value: Any) -> Optional[date]:
         return date.fromisoformat(text)
     except ValueError:
         return None
+
+
+def _context_hash(context: Any) -> Optional[str]:
+    """strategy_context canonical JSON → sha256 前 12 位（与采集血缘同法）。"""
+
+    if not isinstance(context, Mapping):
+        return None
+    import hashlib
+    import json
+
+    try:
+        encoded = json.dumps(dict(context), sort_keys=True, ensure_ascii=False,
+                             default=str).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(encoded).hexdigest()[:12]
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    """``YYYY-MM-DD HH:MM:SS`` / ISO → aware datetime（无时区按 +08:00）。"""
+
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("T", " ")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone(timedelta(hours=8)))
+    return parsed
 
 
 def _iso_date(value: Any, fallback: str) -> str:
@@ -374,7 +413,8 @@ def _candidate(candidate: Mapping[str, Any], *, order: int,
                prep: Mapping[str, Any], auction_view: dict,
                actions_mapping: dict, actions_default: list[str],
                facts: Optional[Mapping[str, Any]], plan_usable: bool,
-               liquidatable_auction: bool) -> dict:
+               liquidatable_auction: bool,
+               prep_reason: Optional[str] = None) -> dict:
     prep_block = {
         "source_trade_date": prep.get("trade_date"),
         "eligibility": candidate.get("eligibility"),
@@ -394,7 +434,8 @@ def _candidate(candidate: Mapping[str, Any], *, order: int,
     }
     ceiling = build_ceiling(
         prep_usable=plan_usable,
-        prep_reason=_prep_unusable_reason(prep) if not plan_usable else None,
+        prep_reason=(prep_reason or _prep_unusable_reason(prep))
+        if not plan_usable else None,
         eligibility=candidate.get("eligibility"),
         position_pct=candidate.get("position_pct"),
         expectations_present=isinstance(candidate.get("expectations"), Mapping),
@@ -438,6 +479,64 @@ def _candidate(candidate: Mapping[str, Any], *, order: int,
 # ─── 对外入口 ──────────────────────────────────────────────────────────────
 
 
+def _cutoff_ts(trade_day: Optional[date]) -> Optional[datetime]:
+    """目标交易日 09:25（+08:00）信息截止时点。"""
+
+    if trade_day is None:
+        return None
+    return datetime(trade_day.year, trade_day.month, trade_day.day,
+                    9, 25, 0, tzinfo=timezone(timedelta(hours=8)))
+
+
+def _local_days_cover(prep_date: Optional[date], trade_day: Optional[date],
+                      local_trade_days: Optional[list[str]]) -> bool:
+    """本地证据无缺口覆盖 (prep_date, trade_day) 内每个工作日（证明严格 T-1）。"""
+
+    if prep_date is None or trade_day is None or trade_day <= prep_date:
+        return False
+    evidence = {
+        parsed.isoformat() for parsed in (
+            _as_date(day) for day in (local_trade_days or []))
+        if parsed is not None
+    }
+    if prep_date.isoformat() not in evidence:
+        return False
+    cursor = prep_date + timedelta(days=1)
+    while cursor < trade_day:
+        if cursor.weekday() < 5 and cursor.isoformat() not in evidence:
+            return False
+        cursor += timedelta(days=1)
+    return True
+
+
+def _lineage_credible(lineage: Mapping[str, Any], trade_date: str,
+                      cutoff: Optional[datetime]) -> bool:
+    """血缘是否具备可验证身份（来源/日期/非空 hash/真实 captured_at ≤ 截止）。"""
+
+    if not lineage:
+        return False
+    if lineage.get("source") != "auction_collect":
+        return False
+    if str(lineage.get("trade_date") or "") != trade_date:
+        return False
+    frozen_hash = lineage.get("prep_context_hash")
+    if not isinstance(frozen_hash, str) or not frozen_hash:
+        return False
+    if not isinstance(lineage.get("prep_trade_date"), str) \
+            or not lineage.get("prep_trade_date"):
+        return False
+    if not isinstance(lineage.get("prep_created_at"), str) \
+            or not lineage.get("prep_created_at"):
+        return False
+    captured = _parse_ts(lineage.get("captured_at"))
+    if captured is None or cutoff is None or captured > cutoff:
+        return False
+    frozen_at = _parse_ts(lineage.get("prep_frozen_at"))
+    if frozen_at is None or frozen_at > cutoff:
+        return False
+    return True
+
+
 def build_context(prep: Mapping[str, Any], auction: Mapping[str, Any], *,
                   trade_date: str, run_at: str,
                   local_trade_days: Optional[list[str]] = None) -> dict:
@@ -471,16 +570,76 @@ def build_context(prep: Mapping[str, Any], auction: Mapping[str, Any], *,
     prep_date = _as_date(prep.get("trade_date"))
     age_days = None
     proven_gap = None
+    strict_t1 = False
+    unusable_reason: Optional[str] = None
     if prep.get("available") and prep_date and trade_day:
         age_days = (trade_day - prep_date).days
         gap_days = [day for day in (local_trade_days or [])
                     if _as_date(day) and prep_date < _as_date(day) < trade_day]
         proven_gap = True if gap_days else None
+        strict_t1 = (not proven_gap
+                     and _local_days_cover(prep_date, trade_day,
+                                             local_trade_days))
+    if proven_gap:
+        plan_usable = False
+        unusable_reason = "prep_not_strict_t_minus_1"
+
+    # PIT 以目标交易日 09:25 为信息截止：晚写/缺时间/错误日期/与可信冻结血缘
+    # 冲突均 fail closed；只有真实截日前冻结、同计划身份（非空 hash + positions）
+    # 才能认证；早于截止真实写入的既有路径保留。
+    prep_late = False
+    lineage_conflict = False
+    cutoff = _cutoff_ts(trade_day)
+    if prep.get("available"):
+        prep_dt = _parse_ts(prep.get("created_at"))
+        lineage = _as_dict(auction.get("prep_lineage"))
+        current_hash = _context_hash(result.get("strategy_context"))
+        context_dict = _as_dict(result.get("strategy_context"))
+        positions_now = _as_list(context_dict.get("positions"))
+        credible = _lineage_credible(lineage, iso_trade_date, cutoff)
+        if prep_dt is None:
+            prep_late = True
+        elif cutoff is not None and prep_dt > cutoff:
+            frozen_hash = lineage.get("prep_context_hash")
+            lineage_created = _parse_ts(lineage.get("prep_created_at"))
+            lineage_captured = _parse_ts(lineage.get("captured_at"))
+            frozen_ok = bool(
+                credible
+                and lineage.get("prep_trade_date") == prep.get("trade_date")
+                and lineage.get("prep_created_at") == prep.get("created_at")
+                and lineage.get("prep_frozen_at") == prep.get("frozen_at")
+                and lineage_created is not None and lineage_created <= cutoff
+                and lineage_captured is not None
+                and lineage_captured >= lineage_created
+                and lineage.get("plan_frozen") is True
+                and bool(positions_now)
+                and isinstance(frozen_hash, str) and bool(frozen_hash)
+                and isinstance(current_hash, str) and bool(current_hash)
+                and frozen_hash == current_hash)
+            if not frozen_ok:
+                prep_late = True
+        elif credible:
+            conflict = bool(
+                lineage.get("prep_trade_date") != prep.get("trade_date")
+                or lineage.get("prep_created_at") != prep.get("created_at")
+                or lineage.get("prep_context_hash") != current_hash)
+            if conflict:
+                lineage_conflict = True
+        if prep_late:
+            plan_usable = False
+            unusable_reason = "prep_written_after_auction"
+        elif lineage_conflict:
+            plan_usable = False
+            unusable_reason = "prep_frozen_lineage_conflict"
 
     pool = _build_pool(prep, auction, review_candidates,
                        review_usable=review_available)
     degraded = (_prep_degraded(prep, proven_gap=bool(proven_gap))
                 + _auction_degraded(auction, pool))
+    if prep_late:
+        degraded.append("prep_written_after_auction")
+    if lineage_conflict:
+        degraded.append("prep_frozen_lineage_conflict")
     # 稳定去重（保持首次出现顺序）。
     degraded = list(dict.fromkeys(degraded))
 
@@ -516,6 +675,7 @@ def build_context(prep: Mapping[str, Any], auction: Mapping[str, Any], *,
             facts=facts_by_code.get(code),
             plan_usable=plan_usable,
             liquidatable_auction=auction_usable and row_usable,
+            prep_reason=unusable_reason,
         ))
 
     compat_versions = sorted({
@@ -622,12 +782,21 @@ def build_context(prep: Mapping[str, Any], auction: Mapping[str, Any], *,
         "strictness": (
             None if not prep.get("trade_date")
             else "proven_not_t_minus_1" if proven_gap
-            else "latest_strictly_before"),
+            else "latest_strictly_before" if strict_t1
+            else "unknown"),
         "proven_gap": proven_gap,
+        "late_written": prep_late,
+        "pit_status": ("late_written_not_actionable" if prep_late
+                       else "ok" if prep.get("available") else "unavailable"),
         "age_calendar_days": age_days,
         "created_at": prep.get("created_at"),
         "frozen_at": prep.get("frozen_at"),
         "frozen_at_reason": prep.get("frozen_at_reason"),
+        "reconstructed": (prep.get("reconstructed")
+                          if isinstance(prep.get("reconstructed"), Mapping)
+                          else (result.get("reconstructed")
+                                if isinstance(result.get("reconstructed"), Mapping)
+                                else None)),
         "schema_version": prep.get("schema_version"),
         "schema_supported": bool(prep.get("schema_supported")),
         "review_available": review_available,

@@ -266,7 +266,9 @@ TOP_KEYS = [
 ]
 PREP_KEYS = [
     "available", "state", "trade_date", "strictness", "proven_gap",
+    "late_written", "pit_status",
     "age_calendar_days", "created_at", "frozen_at", "frozen_at_reason",
+    "reconstructed",
     "schema_version", "schema_supported", "review_available", "review_config",
     "result",
 ]

@@ -507,6 +507,20 @@ class TdxProvider(_FakeProvider):
             return None
         return _require_dict(payload, "get_auction_snapshot")
 
+    def get_opening_print(self, code: str, trade_date: str, *,
+                          count: int = 10000,
+                          retrieved_at: str | None = None,
+                          max_pages: int = 3) -> dict:
+        # E2E 假 provider 不制造真实 09:25 成交证据（离线无该数据）；返回显式
+        # 缺失状态，不触发 scenario 未声明方法错误。
+        return {
+            "schema_version": 1, "trade_date": trade_date, "code": code,
+            "time": None, "price": None, "lots": None, "amount": None,
+            "source": "tdx_transactions",
+            "retrieved_at": retrieved_at or f"{trade_date}T16:40:00+08:00",
+            "status": "missing", "reason": "fake_provider_no_opening_print",
+        }
+
     def get_5min_kline_for_date(self, code: str, date: str):  # type: ignore[no-untyped-def]
         payload = _respond(
             self.provider, "get_5min_kline_for_date", code=code, date=date

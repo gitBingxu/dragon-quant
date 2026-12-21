@@ -51,12 +51,16 @@ def _plan_rows(context: dict, key: str, keys: tuple) -> list[dict]:
 
 
 def effective_prev_plan(prev: dict | None,
-                        stored_prev_plan: dict | None) -> dict | None:
+                        stored_prev_plan: dict | None,
+                        *, expected_trade_date: str | None = None) -> dict | None:
     """有效 T-1 计划：上一快照 ``strategy_context`` 优先，保留资产回退。
 
     升序重建时第 2 天起上一快照就是新算出的快照，因此反馈评估的是新计划；
     快照存在但无 ``strategy_context`` 时才回退到已保留的 ``prev_plan`` 资产。
     两者都没有 → ``None``（首日计划合法缺席，不伪造）。
+
+    严格 T-1：``expected_trade_date`` 已知时，上一快照或保留资产实际日期必须
+    **恰好等于**真实前一交易日，否则拒绍（禁止用 11-18 冒充 11-20 的昨日计划）。
     """
 
     if isinstance(prev, dict):
@@ -64,20 +68,25 @@ def effective_prev_plan(prev: dict | None,
         if isinstance(context, dict) and isinstance(context.get("positions"), list):
             market = context.get("market") if isinstance(context.get("market"), dict) else {}
             trade_date = prev.get("trade_date")
-            return {
-                "as_of": trade_date,
-                "source_trade_date": trade_date,
-                "context_version": context.get("context_version"),
-                "context_hash": None,
-                "market_state": market.get("state"),
-                "positions": _plan_rows(context, "positions", _PLAN_POSITION_KEYS),
-                "feedback_plans": _plan_rows(
-                    context, "feedback_plans", _PLAN_FEEDBACK_KEYS),
-                "degraded": [],
-            }
+            if expected_trade_date and trade_date != expected_trade_date:
+                prev = None
+            else:
+                return {
+                    "as_of": trade_date,
+                    "source_trade_date": trade_date,
+                    "context_version": context.get("context_version"),
+                    "context_hash": None,
+                    "market_state": market.get("state"),
+                    "positions": _plan_rows(context, "positions", _PLAN_POSITION_KEYS),
+                    "feedback_plans": _plan_rows(
+                        context, "feedback_plans", _PLAN_FEEDBACK_KEYS),
+                    "degraded": [],
+                }
     if isinstance(stored_prev_plan, dict):
         positions = stored_prev_plan.get("positions")
-        if isinstance(positions, list) and positions:
+        source_date = stored_prev_plan.get("source_trade_date")
+        date_ok = not expected_trade_date or source_date == expected_trade_date
+        if isinstance(positions, list) and positions and date_ok:
             return stored_prev_plan
     return None
 

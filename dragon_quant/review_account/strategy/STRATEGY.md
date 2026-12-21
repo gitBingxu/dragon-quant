@@ -166,3 +166,8 @@ stateDiagram-v2
 - **不可比基线声明**：默认值变更是**策略默认参数变更**，本基线下的 `review-account` 结果与历史 3 日基线**不可直接比较**；复现旧基线请显式 `candidate_lookback_days=3`（`--config` 传入）。prep 命中路径不受该参数影响。
 - **失败语义**：镜像 `/` 当日缺行会让池 loader fail-fast（`DragonsMirrorStale`），`review-account` 与 `buy` 中止并提示 `assets backfill-dragons`；`sell` 降级为「仅按持仓判定」并在 `degraded` 输出 `candidate_pool_unavailable`。
 - **运维**：`assets backfill-dragons --dry-run` 体检；对账是单向下限，孤儿行只能靠 `--dry-run` 的 `orphan_rows` 或 `--prune` 发现。
+
+## 2026-12-19 总仓位预算 / 真实竞价额比语义
+
+- `sentiment.position_pct` 仍是情绪启发式结果，同时作为市场**总建仓预算上限**：`prep` 编排在独立单票 sizing 后统一缩减，`0` 时无正单票推荐（`market_budget_zero`），`null` 时正候选 `unknown`/`market_budget_unknown`，正预算下合计 ≤ 上限且余量不强行分配；`buy`/`review-account` 消费的候选与 `strategy_context` 同源。`config_version` 升为 `review_baseline_v2`，旧快照默认不可比。
+- T+1 反馈优先真实 09:25 opening print 额比（`opening_amount_ratio`），量比未知但独立失效仍 `invalidated`；gap 低且未失效 `weakened`；gap 达标且无独立负条件但量比未知 → `unknown`（`opening_ratio_unknown`），不默认 weakened。日K价基未知/QFQ 时真实开盘不与旧前收混算：优先 `official_prev_close`，否则 gap 未知（`prev_close_basis_unknown`）并降级 `daily_price_basis_unknown`。既有阈值与动作映射不变。

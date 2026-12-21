@@ -240,7 +240,8 @@ class TestReports(unittest.TestCase):
         for token in (
             "is_mainline=true", "watchlist=true", "mainline_unavailable",
             "该主线未识别出角色", "unknown_reason", "保持 rank 原顺序",
-            "sentiment.position_pct", "市场参考仓位", "不做组合加总",
+            "sentiment.position_pct", "市场总仓位预算上限", "position_budget",
+            "market_budget_zero", "market_budget_unknown",
             "eligibility=eligible", "position_pct>0",
             "feedback_plans[].expected", "expectations_unavailable",
             "只观察", "无可准备建仓", "无法给出", "not_qualified",
@@ -444,8 +445,9 @@ class TestSkillTomorrowStrategy(unittest.TestCase):
 
     def test_outputs_position_semantics(self):
         section = _strategy_output_section()
-        for token in ("单票建议仓位", "市场参考仓位", "不建议新建仓", "不是清仓",
-                      "不可相加", "sum_exceeds_100", "不做归一",
+        for token in ("单票建议仓位", "市场总仓位预算上限", "不建议新建仓", "不是清仓",
+                      "不可相加", "position_budget", "market_budget_zero",
+                      "market_budget_unknown", "position_pct_pre_budget",
                       "优先买哪只", "reason_code", "eligibility"):
             self.assertIn(token, section)
 

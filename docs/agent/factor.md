@@ -112,3 +112,8 @@ python -m dragon_quant factor fin status
 - `factor build` / `list` / `query` 新增 `--workspace`：命令层装配 `combined_specs`（内建 + 用户因子）并作为 `specs` 注入；`infra.factor` 不 import workspace，保持分层规则。
 - 用户因子注册名 `ws_<短 workspace_id>.<local>`；版本纳入 spec/模块/helpers 哈希；重复、悬空、循环整体拒绝。
 - 策略读取经 `workspace.factors.FactorReader` 强制 `available_at <= 决策时点`；缺失与未来不可用不补零。详见 [workspace](workspace.md)。
+
+## 2026-12-19 快照质量修复对因子层影响
+
+- `prep_review` 因子 `REVIEW_CONFIG_VERSION="review_baseline_v2"`、`REVIEW_CONFIG_HASH="5a259e87556e"`（与 review config 单一真源一致）；既有 definition 不重定义，旧 config_hash 快照按现有 fail-closed 机制不可比。
+- `stock_daily` 日 K 行新增 `price_basis`（新取回 `"none"`=不复权；旧数据缺失/`"qfq"` 记 `unknown`/旧口径），payload 增加 `price_basis` 摘要（`{"default","non_raw_codes"}`）；旧 QFQ/未知不与新 raw 混为同一序列（`merge_daily_rows` 整段替换、拒绝混合口径序列，且拉取不完整时不得静默丢旧非零 bar）；消费方在绝对开盘/收盘比较时须按 `price_basis` 显式降级：T+1 反馈 gap 优先用 `official_prev_close`（若存在），否则 gap 明确未知（`prev_close_basis_unknown`）并降级 `daily_price_basis_unknown`。`volume_ratio_5d` 因子仍为虚拟末笔匹配量比旧口径；真实 opening print 字段（`opening_*`）独立新增，未被重定义为旧因子名。

@@ -58,6 +58,9 @@ _POSITION_KEYS = (
     "missing_dims",
     "eligibility",
     "position_pct",
+    "position_pct_pre_budget",
+    "budget_scale_factor",
+    "position_budget_pct",
     "position_basis",
     "reason_code",
     "gate_trace",
@@ -99,6 +102,8 @@ def _feedback_plan(candidate: Mapping[str, Any]) -> dict:
         "code": candidate.get("code"),
         "role": candidate.get("role"),
         "position_pct": candidate.get("position_pct"),
+        "position_pct_pre_budget": candidate.get("position_pct_pre_budget"),
+        "budget_scale_factor": candidate.get("budget_scale_factor"),
         "expected": None,
         "conditions": [],
         "allowed_actions": list(STATE_ACTIONS["unknown"]),
@@ -225,6 +230,7 @@ def build_context(review: dict, config: ReviewConfig = CONFIG) -> dict:
             "mainline_score": item.get("mainline_score"),
             "role_map": dict(item.get("role_map") or {})
             if isinstance(item.get("role_map"), Mapping) else {},
+            "role_observations": _list(item.get("role_observations")),
             "evidence": _list(item.get("evidence")),
             "unknown_reason": item.get("unknown_reason"),
         }
@@ -249,6 +255,7 @@ def build_context(review: dict, config: ReviewConfig = CONFIG) -> dict:
         # T 日冻结的 T+1 预期与四态条件（产品 §11.1 / §13.1）；T+1 只读。
         "feedback_plans": [_feedback_plan(item) for item in candidates],
         "portfolio": dict(_as_dict(source.get("portfolio"))),
+        "position_budget": copy.deepcopy(source.get("position_budget")),
         "data_quality": _data_quality(source, candidates),
         "enums": {
             "state": list(_STATES),

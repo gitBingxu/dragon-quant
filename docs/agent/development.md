@@ -155,3 +155,11 @@
 - Web 策略选择/执行默认只读，需 `dashboard --workspace-writes`（或 `DQ_DASHBOARD_WORKSPACE_WRITES=1`）显式启用；跨站 Origin 一律拒绝。
 - 真实浏览器交互用隔离 `DQ_DATA_DIR`/workspace + `PLAYWRIGHT_BROWSERS_PATH` 指向本机已装 chromium 的脚本验证（列表→选择→保存→CLI 读取→CLI 切换→Web 刷新→账户表单下拉），截图留证；E2E pytest 因 conftest 隔离浏览器目录而不跑真实浏览器。
 - wheel 消费测试构建本地 wheel，在临时 venv `--no-deps` 安装后执行用户策略与用户因子，并重复安装验证用户代码不被覆盖；构建失败即失败，不跳过。
+
+## 2026-12-19 快照质量修复：历史修复工具与测试
+
+- 历史修复脚本（默认 dry-run；默认拒绝默认真实业务数据目录，可用 `--allow-real-path` 显式覆盖；只在隔离 `DQ_DATA_DIR` 写入；即使 db 模块已预导入也强制绑定显式隔离路径）：
+  - `scripts/repair_opening_prints.py`：显式 `--dates` 或 `--start/--end`（pair 来源=目标日已存 auction 行 × 严格前 T-5..T-1 交易日，去重 pair）；`--import-evidence` 支持标准 JSON 与直接 JSONL（逐行对象，如已采 `opening_raw.jsonl`）；`--calendar-dates` 显式已证交易日历（与本地多证据并集，不自动信任文件内任意日期）；`--expected-pairs/--expected-valid/--expected-missing` 不匹配返回 3 且不写库；报告 valid/missing/conflicts/invalid/scope 范围差异；缺失/冲突不写伪记录，非法/午夜 `retrieved_at` 拒绝；`--apply` 按日期原子 merge/checkpoint（`--state-file`），已有效存量不覆盖、幂等可重试。
+  - `scripts/repair_stock_daily_raw.py`：`--import-evidence` 导入已采 raw 日K JSON/JSONL（离线不联网；覆盖 `existing_rows ∪ requested_codes`、保留旧窗口日期与元数据、同日 raw 替换、仅删除源 `missing_dates` 明确且旧 `volume==amount==0` 的伪 bar；非零缺失/未覆盖整段保旧并标 `unknown` + 报告 errors/uncovered）；无 import 时保留原 `batch_get_daily_klines(end_date=date)`（不复权 NONE）路径与逐日 raw_repair 审计。
+  - `scripts/apply_snapshot_repair.py`：显式三路径 `--baseline/--final/--target`（互不相同/正确类型/默认拒绝默认真实路径）；默认 dry-run 只读；expected delta 仅允许已批准范围（prep_assets stock_daily/dragons 11-19..12-18 既有行、auction_opening_prints 11-12..12-18 新行、prep_snapshots/auction_snapshots v2 既有行），其余表/行/删除/越界即 abort；目标键须等于 baseline 或 final，drift abort 全量不写；单事务 `BEGIN IMMEDIATE` 更新/插入（既有行保留 target id、新行自动 id）、提交前逐键读回 + `quick_check`、幂等 noop；只输出范围/数量/键摘要。
+- 主要测试 owner：`dragon_quant/tests/test_prep_snapshot_repair.py`、`dragon_quant/tests/test_snapshot_repair_rework.py`（F1-F5/W1-W6/N1 回归与安全写回 fixture：dry-run/冲突回滚/越界拒绝/幂等/其他表不变），以及更新的 `test_review_*`、`test_auction_*`、`test_premarket_*`、`test_prep*`、`test_cli.py`、`test_provider_tdx.py`、`test_stock_daily_backfill.py`、`test_skill_content.py`。E2E/golden 只按批准行为变更更新。

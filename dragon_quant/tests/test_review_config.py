@@ -33,8 +33,9 @@ PROFILES = (
 )
 
 
-def test_config_version_is_baseline_v1() -> None:
-    assert CONFIG_VERSION == "review_baseline_v1"
+def test_config_version_is_baseline_v2() -> None:
+    # 市场总仓位预算与归一角色语义变更 → v2（旧版历史结果不可与新版混比）。
+    assert CONFIG_VERSION == "review_baseline_v2"
 
 
 def test_config_is_frozen_dataclass() -> None:

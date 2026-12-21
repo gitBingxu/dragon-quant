@@ -236,3 +236,14 @@ archived_md/         # 已落地的调研与技术方案
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## 快照质量口径（2026-12-19）
+
+- `prep`/`auction` 的市场总仓位预算（`sentiment.position_pct`）统一约束单票建议合计（0 → 无正推荐/`market_budget_zero`；null → `unknown`；正预算超限按比例缩减），`review.config_version="review_baseline_v2"`；角色 `role_map` 与 `review_candidates` 同源，严格 T-1 不跨日借计划。
+- `auction` 引入真实 09:25 opening print（`opening_*`：真实开盘价/手数/额、真实额比 `opening_amount_ratio`、真实五日成交量比 `opening_volume_ratio_5d`）与旧 `volume_ratio_5d`（虚拟末笔匹配量比）分离；`prep` T+1 反馈优先真实额比，量比未知且无独立失效时 `unknown`（`opening_ratio_unknown`）。独立证据资产 `auction_opening_prints`/`auction_prep_lineage`；历史修复工具见 `scripts/repair_opening_prints.py`、`scripts/repair_stock_daily_raw.py`（默认 dry-run，仅隔离 `DQ_DATA_DIR`）。
+- `stock_daily` 日 K 改为不复权（`price_basis="none"`），旧 QFQ/未知口径不与新 raw 混用；日K价基未知时反馈 gap 优先官方前收否则明确未知。
+- `prep` 无 `--date` 默认今日盘后（非交易日/未过 16:40 拒绝并提示显式 `--date`，不重写旧快照；`--recompute` 无日期仅锚定最近真实 prep 资产/快照日）；aux-only 日期不可重算、prep 和 auction 历史重算均写 `reconstructed` provenance 并保留原始记录时间。
+- `premarket`：`proven_gap=true` 时 `plan_usable=false`、候选最多 `observe_only`（`blocked_by=prep_not_strict_t_minus_1`）；缺足够日期证据 `strictness=unknown`；晚写/缺哈希/空 positions 血缘 fail closed（`prep_written_after_auction` / `prep_frozen_lineage_conflict`）。
+- 历史修复/写回：`scripts/repair_opening_prints.py` 支持 JSONL 证据导入与严格期望核对；`scripts/repair_stock_daily_raw.py` 支持 JSONL 离线 raw 导入与逐日缺失报告；`scripts/apply_snapshot_repair.py` 三路径显式、默认 dry-run、唯一范围+CAS/drift abort+单事务读回+幂等写回（main 执行真实写回）。

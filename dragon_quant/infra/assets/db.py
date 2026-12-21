@@ -278,6 +278,151 @@ def save_prep_assets(trade_date: str, payloads: dict[str, dict],
             conn.close()
 
 
+def list_auction_asset_codes_readonly(trade_date: str) -> list[str]:
+    """只读某日 auction_assets code 列表（mode=ro、零 DDL）。"""
+
+    conn = _connect_readonly()
+    if conn is None:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT code FROM auction_assets WHERE trade_date = ? ORDER BY code",
+            (trade_date,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    return [str(row[0]) for row in rows if row and row[0]]
+
+
+def readonly_table_dates(table: str, *, include_aux: bool = True) -> list[str]:
+    """只读枚举表内 trade_date（mode=ro、零 DDL；表/库不存在返回 []）。
+
+    ``prep_assets`` 默认包含伴随证据；``include_aux=False`` 时排除仅有辅助
+    证据的日期（不是 prep 事实资产日）。
+    """
+
+    if table not in {"prep_assets", "prep_snapshots", "auction_assets",
+                     "auction_snapshots", "dragons"}:
+        return []
+    conn = _connect_readonly()
+    if conn is None:
+        return []
+    try:
+        if table == "prep_assets" and not include_aux:
+            placeholders = ",".join("?" for _ in AUX_PREP_ASSET_TYPES)
+            rows = conn.execute(
+                "SELECT DISTINCT trade_date FROM prep_assets "
+                f"WHERE asset_type NOT IN ({placeholders}) ORDER BY trade_date",
+                tuple(sorted(AUX_PREP_ASSET_TYPES)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT DISTINCT trade_date FROM {table} ORDER BY trade_date"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    return [str(row[0]) for row in rows if row and row[0]]
+
+
+def readonly_dragons_window_trade_dates(max_payloads: int = 120,
+                                        *, db_path=None) -> list[str]:
+    """只读读取存量 dragons 资产的 ``window_trade_dates`` / ``days[]`` 日期。"""
+
+    conn = _connect_readonly(path=db_path)
+    if conn is None:
+        return []
+    try:
+        payloads = conn.execute(
+            "SELECT payload_json FROM prep_assets WHERE asset_type = 'dragons' "
+            "ORDER BY trade_date DESC LIMIT ?",
+            (max(1, int(max_payloads)),),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    dates: set[str] = set()
+    for (payload_json,) in payloads:
+        payload, error = _load_json(payload_json, None)
+        if error is not None or not isinstance(payload, dict):
+            continue
+        for day in payload.get("window_trade_dates") or []:
+            if isinstance(day, str) and day:
+                dates.add(day)
+        for entry in payload.get("days") or []:
+            day = entry.get("trade_date") if isinstance(entry, dict) else None
+            if isinstance(day, str) and day:
+                dates.add(day)
+    return sorted(dates)
+
+
+def readonly_stock_daily_trading_dates(max_assets: int = 120,
+                                       *, db_path=None) -> list[str]:
+    """只读扫描最近 ``max_assets`` 份 stock_daily 资产，返回有成交的 bar 日期。"""
+
+    conn = _connect_readonly(path=db_path)
+    if conn is None:
+        return []
+    try:
+        payloads = conn.execute(
+            "SELECT payload_json FROM prep_assets WHERE asset_type = 'stock_daily' "
+            "ORDER BY trade_date DESC LIMIT ?",
+            (max(1, int(max_assets)),),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    dates: set[str] = set()
+    for (payload_json,) in payloads:
+        payload, error = _load_json(payload_json, None)
+        if error is not None or not isinstance(payload, dict):
+            continue
+        rows = payload.get("rows")
+        if not isinstance(rows, dict):
+            continue
+        for bars in rows.values():
+            if not isinstance(bars, list):
+                continue
+            for bar in bars:
+                if not isinstance(bar, dict):
+                    continue
+                day = bar.get("date")
+                volume = bar.get("volume")
+                if not isinstance(day, str) or not day:
+                    continue
+                if isinstance(volume, bool) or not isinstance(volume, (int, float)):
+                    continue
+                if volume > 0:
+                    dates.add(day)
+    return sorted(dates)
+
+
+def get_prep_asset_readonly(trade_date: str, asset_type: str) -> Optional[dict]:
+    """只读单日单类资产（``mode=ro``、零 DDL；缺表/库不存在返回 None）。"""
+
+    conn = _connect_readonly()
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT payload_json FROM prep_assets WHERE trade_date = ? AND asset_type = ?",
+            (trade_date, asset_type),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row:
+        return None
+    payload, error = _load_json(row[0], None)
+    return payload if error is None and isinstance(payload, dict) else None
+
+
 def get_prep_asset(trade_date: str, asset_type: str) -> Optional[dict]:
     """读取单日单类资产，无记录返回 None。"""
     conn = _connect(create=False)
@@ -294,8 +439,12 @@ def get_prep_asset(trade_date: str, asset_type: str) -> Optional[dict]:
         conn.close()
 
 
-def get_prep_assets(trade_date: str) -> dict[str, dict]:
-    """读取整日全部资产 {asset_type: payload}（compute 段唯一入口）。"""
+def get_prep_assets(trade_date: str, *, include_aux: bool = False) -> dict[str, dict]:
+    """读取整日全部资产 {asset_type: payload}（compute 段唯一入口）。
+
+    ``include_aux=False``（默认）排除伴随证据资产（``auction_opening_prints``
+    / ``auction_prep_lineage``），它们不是 prep 完整复盘的现实资产事实。
+    """
     conn = _connect(create=False)
     if conn is None:
         return {}
@@ -305,9 +454,156 @@ def get_prep_assets(trade_date: str) -> dict[str, dict]:
             "SELECT asset_type, payload_json FROM prep_assets WHERE trade_date = ?",
             (trade_date,),
         ).fetchall()
-        return {r[0]: json.loads(r[1]) for r in rows}
     finally:
         conn.close()
+    result = {r[0]: json.loads(r[1]) for r in rows}
+    if include_aux:
+        return result
+    return {key: value for key, value in result.items()
+            if key not in AUX_PREP_ASSET_TYPES}
+
+
+# ─── 真实 09:25 opening print 独立证据（prep_assets 额外 asset_type）────────
+
+OPENING_PRINTS_ASSET_TYPE = "auction_opening_prints"
+PREP_LINEAGE_ASSET_TYPE = "auction_prep_lineage"
+#: 伴随/历史证据资产：不计入 prep 完整复盘的“真实资产日”与 compute 可用资产。
+AUX_PREP_ASSET_TYPES = frozenset({OPENING_PRINTS_ASSET_TYPE,
+                                  PREP_LINEAGE_ASSET_TYPE})
+
+
+def merge_auction_opening_prints(
+    trade_date: str, records_by_code: dict,
+    *, as_of: Optional[str] = None,
+    diagnostics: Optional[dict] = None,
+) -> dict:
+    """原子 per-code merge 真实 opening print 证据（已有效记录不被失败/冲突覆盖）。
+
+    存储于 ``prep_assets(trade_date, 'auction_opening_prints')``，payload 为
+    ``{schema_version, trade_date, as_of, rows_by_code}``；与 ``auction_assets``
+    盘口完全分离。任何非法入参在写入前校验；无效记录不覆盖已有有效记录。
+    """
+
+    from dragon_quant.infra.assets import opening_prints as op
+
+    day = op._norm_date(trade_date) or str(trade_date)
+    incoming = records_by_code if isinstance(records_by_code, dict) else {}
+    with _lock:
+        conn = _connect()
+        try:
+            _ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT payload_json FROM prep_assets "
+                "WHERE trade_date = ? AND asset_type = ?",
+                (day, OPENING_PRINTS_ASSET_TYPE),
+            ).fetchone()
+            existing_payload: dict = {}
+            if row:
+                loaded, error = _load_json(row[0], {})
+                if error is None and isinstance(loaded, dict):
+                    existing_payload = loaded
+            existing_rows = existing_payload.get("rows_by_code")
+            existing_rows = existing_rows if isinstance(existing_rows, dict) else {}
+            merged_rows = dict(existing_rows)
+            conflicts = list(existing_payload.get("conflicts") or [])
+            for code, incoming_record in incoming.items():
+                code_text = str(code)
+                conflict = op.records_conflict(
+                    existing_rows.get(code_text), incoming_record)
+                if conflict is not None:
+                    conflicts.append(conflict)
+                merged = op.merge_records(
+                    existing_rows.get(code_text), incoming_record,
+                    trade_date=day, code=code_text)
+                if merged is not None:
+                    merged_rows[code_text] = merged
+            resolved_as_of = as_of or existing_payload.get("as_of")
+            if not resolved_as_of:
+                stamps = [
+                    str(rec.get("retrieved_at"))
+                    for rec in merged_rows.values()
+                    if isinstance(rec, dict) and rec.get("retrieved_at")
+                ]
+                resolved_as_of = max(stamps) if stamps else day
+            payload = op.build_payload(
+                day, merged_rows, as_of=str(resolved_as_of),
+                diagnostics=diagnostics)
+            if conflicts:
+                payload["conflicts"] = conflicts[-50:]
+            _upsert_prep_asset(conn, day, OPENING_PRINTS_ASSET_TYPE, payload)
+            conn.commit()
+            return payload
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def get_auction_opening_prints(trade_date: str) -> Optional[dict]:
+    """只读单日 opening print 证据 payload（mode=ro 零 DDL）；无记录/损坏返回 None。"""
+
+    conn = _connect_readonly()
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT payload_json FROM prep_assets "
+            "WHERE trade_date = ? AND asset_type = ?",
+            (trade_date, OPENING_PRINTS_ASSET_TYPE),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row:
+        return None
+    payload, error = _load_json(row[0], None)
+    return payload if error is None and isinstance(payload, dict) else None
+
+
+def list_auction_opening_prints(
+    trade_dates, codes=None,
+) -> dict[str, dict[str, dict]]:
+    """批量只读：{trade_date: {code: record}}（可选 codes 过滤）；不建库无 DDL。"""
+
+    wanted_dates = sorted({str(day) for day in (trade_dates or []) if day})
+    wanted_codes = None
+    if codes is not None:
+        wanted_codes = {str(code).zfill(6) for code in codes if code}
+    result: dict[str, dict[str, dict]] = {day: {} for day in wanted_dates}
+    if not wanted_dates:
+        return result
+    conn = _connect_readonly()
+    if conn is None:
+        return result
+    try:
+        placeholders = ",".join("?" for _ in wanted_dates)
+        rows = conn.execute(
+            "SELECT trade_date, payload_json FROM prep_assets "
+            f"WHERE asset_type = ? AND trade_date IN ({placeholders})",
+            (OPENING_PRINTS_ASSET_TYPE, *wanted_dates),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    finally:
+        conn.close()
+    for day, payload_json in rows:
+        payload, error = _load_json(payload_json, None)
+        if error is not None or not isinstance(payload, dict):
+            continue
+        rows_by_code = payload.get("rows_by_code")
+        if not isinstance(rows_by_code, dict):
+            continue
+        for code, record in rows_by_code.items():
+            if not isinstance(record, dict):
+                continue
+            code_text = str(code).zfill(6)
+            if wanted_codes is not None and code_text not in wanted_codes:
+                continue
+            result.setdefault(str(day), {})[code_text] = record
+    return result
 
 
 def save_prep_snapshot(trade_date: str, result: dict, source: str = "v2") -> None:
@@ -832,7 +1128,39 @@ def _list_dates(table: str, *, db_path=None) -> list[str]:
 
 
 def list_prep_asset_dates(*, db_path=None) -> list[str]:
-    return _list_dates("prep_assets", db_path=db_path)
+    """存在真实 prep 事实资产的日期（排除只有伴随证据资产的日期）。"""
+
+    conn = _connect(create=False, path=db_path)
+    if conn is None:
+        return []
+    try:
+        _ensure_schema(conn, migrate=False)
+        placeholders = ",".join("?" for _ in AUX_PREP_ASSET_TYPES)
+        rows = _row_list(
+            conn,
+            "SELECT DISTINCT trade_date FROM prep_assets "
+            f"WHERE asset_type NOT IN ({placeholders}) ORDER BY trade_date",
+            tuple(sorted(AUX_PREP_ASSET_TYPES)),
+        )
+    finally:
+        conn.close()
+    return [row[0] for row in rows]
+
+
+def latest_prep_fact_date(*, db_path=None) -> Optional[str]:
+    """最近真实 prep 复盘日（真实资产或快照；零网络、零辅助资产误选）。"""
+
+    candidates: list[str] = []
+    try:
+        candidates.extend(list_prep_asset_dates(db_path=db_path))
+    except Exception:
+        pass
+    try:
+        candidates.extend(list_prep_snapshot_dates(source="v2", db_path=db_path))
+    except Exception:
+        pass
+    candidates = [day for day in candidates if isinstance(day, str) and day]
+    return max(candidates) if candidates else None
 
 
 def list_auction_asset_dates(*, db_path=None) -> list[str]:

@@ -116,3 +116,11 @@ python -m dragon_quant sell --force
 - `buy` / `sell` / `review-account` 新增 `--workspace`、`--strategy`；`review-account` 另在 Web 表单与 `/api/account/runs` 接受 `strategy_id`。
 - 选择优先级：显式 `--strategy` > 已保存选择 > 内建默认。`sell --strategy ID` 只筛选该归属持仓，不替换退出规则；旧持仓无 `strategy_ref` 走 legacy 内建。
 - 引擎经 `review_account/strategy/runtime.py` 统一决策；T+1、成交、费用、手数、仓位与同 code 幂等仍由系统执行。详见 [workspace](workspace.md)。
+
+## 2026-12-19 总仓位预算与角色/日期语义（快照质量修复）
+
+- `sentiment.position_pct` 语义为市场**总建仓预算上限**（0–1）：`review` 编排统一缩减后 `review_candidates[].eligibility/position_pct`、`strategy_context.positions[]`、`feedback_plans[]`、兼容 `candidates[]`、`review-account`/`buy` 消费同源。`0` 不再出现正单票推荐（`market_budget_zero`）；`null` 时正候选转 `unknown`（`market_budget_unknown`）；正预算下合计 ≤ 上限（沿用 0.5% step / 0.5% min，余额不强行分配）；`portfolio.sum_pct` 为最终合计，旧 `sum_exceeds_100` 仅旧快照兼容告警。预算记录见 `review.position_budget`/`strategy_context.position_budget` 与候选 `position_pct_pre_budget`/`budget_scale_factor`/`position_budget_pct`。
+- `review.config_version="review_baseline_v2"`（hash 同步变化），旧版快照默认不可直接比较；角色 `mainlines[].role_map` 与同 code `review_candidates[].role` 同源一致，`role_observations[]` 是主线观察标注不改变候选池/推荐资格。
+- 严格 T-1：无法确认紧邻交易日时不使用更早快照充当昨日计划（11-20 不用 11-18）；`dragons.days[]` 区分 `empty`（scan 成功零真龙）与 `missing`（无 scan 记录）。
+- 真实 09:25 opening print 与 `auction`/`prep` 真实额比字段见 `prep-auction.md`；T+1 反馈缺真实额比但满足独立失效仍 `invalidated`，gap 达标且无独立负条件但量比未知 → `unknown`（`opening_ratio_unknown`）；日K价基未知且缺 `official_prev_close` 时 gap 未知 `prev_close_basis_unknown`。
+- `prep` 无 `--date` 默认今日盘后（非交易日/未过 16:40 拒绝并提示 `--date`，不重写旧快照）；premarket 对 `proven_gap=true` 或晚写/血缘冲突计划给 `plan_usable=false`、候选最多 `observe_only`；详见 `prep-auction.md` / `premarket.md`。

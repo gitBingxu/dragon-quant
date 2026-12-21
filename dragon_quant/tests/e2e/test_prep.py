@@ -465,7 +465,14 @@ def test_p5_recompute_is_offline_and_rebuilds_only_the_dragons_asset():
              if key not in rebuilt_audit})
         assert_json_equal(report_of(prep_assets(box)),
                           report_of(assets_before))
-        assert_json_equal(snapshot_result(box), snapshot_before)
+        recomputed = snapshot_result(box)
+        assert recomputed["reconstructed"]["retrospective"] is True
+        assert recomputed["reconstructed"]["reason"] == "prep_recompute"
+        assert recomputed["reconstructed"]["original_created_at"]
+        assert_json_equal(
+            {key: value for key, value in recomputed.items()
+             if key != "reconstructed"},
+            snapshot_before)
 
 
 def test_p6_force_recollects_every_collectable_asset():
@@ -604,7 +611,8 @@ def test_p11a_default_date_with_empty_mirror_refuses_to_guess():
         result = run_prep(box, ["prep"])
         assert_exit(result, 1)
         assert result.stdout == ""
-        assert "assets.db.dragons 为空而源库有 7 行" in result.stderr
+        # 只对选定日期（今日）做源库/镜像对账，不再统计全库行数。
+        assert "assets.db.dragons 为空而源库有 2 行" in result.stderr
         assert "assets backfill-dragons" in result.stderr
         assert not (box.data_dir / "assets.db").exists()
 

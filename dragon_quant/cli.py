@@ -324,7 +324,7 @@ Use \"dragon-quant <command> -h\" for command-specific help.
 """,
     )
     prep_p.add_argument("--date", default=None,
-                        help="复盘日 (YYYYMMDD / YYYY-MM-DD，默认最新有龙头数据的交易日)")
+                        help="复盘日 (YYYYMMDD / YYYY-MM-DD；默认今日盘后，非交易日/无当日 scan 不重写旧快照；--recompute 无日期默认最近真实复盘资产/快照日)")
     prep_mode = prep_p.add_mutually_exclusive_group()
     prep_mode.add_argument("--recompute", action="store_true",
                            help="跳过检测与采集，用已存数据资产重算快照（无资产时报错）")

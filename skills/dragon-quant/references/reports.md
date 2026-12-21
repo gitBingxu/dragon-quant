@@ -41,13 +41,15 @@
 | 段落 | 字段来源 | 条件 / 缺失回退 | 措辞约束 |
 |---|---|---|---|
 | 1 | `review.mainlines[]`（`is_mainline`/`watchlist`/`rank`/`state`/`mainline_score`/`role_map`/`evidence`/`unknown_reason`） | 只列 `is_mainline=true`，保持 rank 原顺序；`mainline_unavailable` 或全空 → 「主线不可用（原因）」；`watchlist=true` 不是真主线；`role_map` 空 → 「该主线未识别出角色」 | 角色代码按快照关联名称，缺失只列代码；不凭涨幅自行指定主线；`unknown_reason` 翻译为中文原因 |
-| 2 | `sentiment.position_pct`（市场参考仓位，0–1 小数 → ×100 百分数）、`position_advice`、`temperature_score`、计数、`degraded` | `null` → 未知（不补 0）；`0` → 不建议新建仓 | 标「市场参考仓位」，不是单票仓位；不做组合加总 |
-| 3 | `strategy_context.positions[]`（`eligibility`/`position_pct`/`mainline`/`role`/`review_grade`/`review_score`/`confidence`/`reason_code`）+ `feedback_plans[].expected`（按 `code` join） | 推荐集 = `eligibility=eligible` 且 `position_pct>0`，保持原顺序；`position_pct` 已是百分数，不再 ×100；`expected` 缺失（`unknown_reason="expectations_unavailable"`）→ 保留该股标「只观察（observe_only）」；`strategy_context` 缺失/版本不认识 → 「无法给出」；`review` 可用但无推荐 → 「0 只 / 无可准备建仓」 | `position_pct=0` 是「不建议新建仓」**不是清仓**；`null` 是「无法给出」；全量 `positions[]`（含 0/null）默认只按 `reason_code` 汇总计数与主要原因，按需展开 |
+| 2 | `sentiment.position_pct`（市场**总仓位预算上限**，0–1 小数 → ×100 百分数）、`position_advice`、`temperature_score`、计数、`degraded`、`position_budget` | `null` → 预算未知（正仓位候选转 `unknown`/`null`，不补 0）；`0` → 预算为零（原正推荐均 `0`/`not_qualified` + `reason_code=market_budget_zero`，保留硬风险/未知等原原因）；`>0` → 单票建议经 `position_budget` 统一比例缩减（合计 ≤ 预算，余额可不分配） | 标「市场总仓位预算上限」，不是单票仓位；`portfolio.sum_pct` 为预算分配后的合计，不得当可同时满额执行；旧快照无 `position_budget` 时才用 `sum_exceeds_100` 兼容告警 |
+| 3 | `strategy_context.positions[]`（`eligibility`/`position_pct`/`position_pct_pre_budget`/`budget_scale_factor`/`position_budget_pct`/`mainline`/`role`/`review_grade`/`review_score`/`confidence`/`reason_code`）+ `feedback_plans[].expected`（按 `code` join） | 推荐集 = `eligibility=eligible` 且 `position_pct>0`（已应用市场总仓位预算），保持原顺序；`position_pct` 已是百分数，不再 ×100；`expected` 缺失（`unknown_reason="expectations_unavailable"`）→ 保留该股标「只观察（observe_only）」；`strategy_context` 缺失/版本不认识 → 「无法给出」；`review` 可用但无推荐 → 「0 只 / 无可准备建仓」 | `position_pct=0` 是「不建议新建仓」**不是清仓**；`null` 是「无法给出」；`position_budget_zero` / `market_budget_unknown` 分别翻译为预算为零/预算未知；全量 `positions[]`（含 0/null）默认只按 `reason_code` 汇总计数与主要原因，按需展开。角色以 `mainlines[].role_map` 与同 code `role` 一致为准，`role_observations[]`（`in_detail_pool=false`）只作主线角色观察、不强行当推荐 |
 | 4 | `data_quality`、`dragon_source.window_days`、`portfolio.warning`、`disclaimer` | 缺失写「缺失/不可用」，不填 0 | 组合不可相加、不做归一；不按分数排「优先买哪只」 |
 
 **默认汇总（§3）**：`0` / `null` / 不合格（`not_qualified`）或资格未知不入推荐表，按单票仓位三态及资格给出互斥摘要，避免重复计数；需要时再附全量。主线龙头与推荐列表保持区分，不因 `role=leader` 就列入。关注理由优先用同 code 的 `review_candidates[].role_basis`、已知客观事实与复盘评级，避免只报分数或无信息的空原因。预期区间用百分比、量比用倍数，`seal_by=null` 表示无封板时间要求；正负值保留。若 `portfolio.warning="sum_exceeds_100"`，在结论处提醒「合计超过 100%，不能同时按此建仓」。无推荐或关键数据缺失时直接用一句结论代替空表，仍保留四段标题。
 
-**完整报告（按需）**：同一四段骨架 + 末尾诊断明细附录：全量 `positions[]`（含 `reason_code`/`gate_trace`/`warnings`）、`feedback`/`plan_review`（仅存在 T-1 计划时）、`macro`/`main_boards`、`review.portfolio`、`dragon_source`。旧快照缺结构化策略上下文时仍保留四段，用可核实的旧市场摘要填写对应部分，关注名单和条件不可用就明确写出，默认不倾倒旧逐只清单。
+**严格 T-1 与 PIT**：昨日计划只能来自真实紧邻前一交易日；上一快照日期不符时 `review.prev.mainlines="rejected"`（`degraded` 含 `prev_not_strict_t_minus_1`），不得跨日借用 11-18 冒充 11-20 的昨日计划。`dragons.days[].status` 区分合法 `empty`（scan 成功但零真龙）与 `missing`（无 scan 记录，`missing_reason="no_scan_record"`）。
+
+**完整报告（按需）**：同一四段骨架 + 末尾诊断明细附录：全量 `positions[]`（含 `reason_code`/`gate_trace`/`warnings`/预算字段）、`feedback`/`plan_review`（仅存在 T-1 计划时）、`macro`/`main_boards`、`review.portfolio`、`dragon_source`、`review.mainlines[].role_observations`。旧快照缺结构化策略上下文时仍保留四段，用可核实的旧市场摘要填写对应部分，关注名单和条件不可用就明确写出，默认不倾倒旧逐只清单。旧快照无 `position_budget`/真实 opening print 时明确标不可验证，不混用旧估算额。
 
 ## auction 日常报告（默认四段）
 
@@ -84,7 +86,7 @@
   - 用现有竞价 `rank`/`strength` 在合格候选中指明领先的一只；同强度/名次并列可说明并列，**不发明打分或顺序买入规则**。一个都不满足 → 「今日暂无条件建仓候选」；关键数据缺失 → 「无法判断」。
   - 只给「等待验证」、`requires`（开盘确认 / 外部硬风险 / 账户闸门）与 `after_verification` 四态映射；高于上限、低于预期、缺数据、未获准建仓（`no_new_position`/`observe_only`）都不提升为条件建仓候选。
   - 账户闸门 `gates.account.status="unknown"` 时写「账户闸门未确认，不声称可执行仓位」。竞价强度榜只展示强弱，与条件建仓用途不同。
-- **§2 预期兑现对照**：集合 = T-1 prep 同一推荐集，**完整逐只**；昨日有而今日缺的代码保留并写「今日无竞价行/未覆盖」与原因。预期取冻结 `gap_low`/`gap_high`/`ratio_low`/`seal_by`；实际用官方开盘缺口 `official_open_gap_pct`（百分点）与 `volume_ratio_5d`（倍数，在 `raw_factors`），**不得用部分历史量比替代**。当日竞价评分的五日量比来自匹配量，prep 盘后反馈的竞价额比优先以昨日金额为基准、缺失才用有效历史金额均值，两者口径不同。因此这里对量能阈值只做五日量比参考对照，逐只注明结论是 09:25 初判；正式的竞价额比判断及封板兑现留待盘后反馈，不宣称其已经达标。按序判定：
+- **§2 预期兑现对照**：集合 = T-1 prep 同一推荐集，**完整逐只**；昨日有而今日缺的代码保留并写「今日无竞价行/未覆盖」与原因。预期取冻结 `gap_low`/`gap_high`/`ratio_low`/`seal_by`；实际开盘缺口用 `official_open_gap_pct`（百分点）并优先使用真实 09:25 opening print 字段：`raw_factors.opening_print_status`、`opening_price`、`opening_lots`、`opening_amount`、`opening_amount_ratio`（昨日有效额优先，缺昨日取近 T-5..T-1 有效额均值，附 `basis`/`n`）、`opening_volume_ratio_5d`（必须 5 个严格前交易日全有效，否则 `null` 另给 `opening_volume_ratio_partial`/`opening_volume_history_n`，不得用部分历史量比替代完整五日量比）。旧 `volume_ratio_5d` 仍是虚拟末笔匹配量比（旧口径保留，**不是**真实开盘成交量比，不得当真实额比 proxy）；旧「五日匹配量比」与真实开盘额比两者口径不同（前者是竞价盘口估算参考，后者是真实成交额比）。；`opening_print_status` 非 `ok`（`missing`/`conflict`/`official_open_mismatch`/`error`）或 `opening_print_confirmable=false` 时写未知并阻断确认，不得拿 09:30 或估算均价冒充开盘成交。正式 T+1 反馈优先用真实 `opening_amount_ratio`：量比未知但独立失效仍可 `invalidated`；gap 明确低且未失效可 `weakened`；gap 达标、无独立负条件但量比未知 → `unknown` + 稳定原因 `opening_ratio_unknown`（不得默认 weakened）。按序判定：
   1. 真实 veto（`is_weak=true` 或明确 `status="vetoed"`）→ 「风险否决」，引用 `reject_reason`；即使缺其他字段也单列。仅有缺盘口等 `reject_reason` 不代表否决；
   2. 必要信息缺失/不可用、冻结上限缺失（如 `gap_high` 为 null）或实际缺口单位不能核实 → 不完整判定，统一写「无法判断」并保留已知证据；仅部分可验证要注明。受支持的当前契约中冻结开盘上下限与实际缺口同为百分点，直接比较，不依据数字大小猜测或换算；
   3. 缺口 < `gap_low` 或五日匹配量比 < `ratio_low` → 「低于预期（初判）」；注明是价格未达标还是量能参考未达标；
@@ -93,15 +95,15 @@
   质量降级、未知不当作弱或中性；封板截止/收盘不能在 09:25 宣布达成，整日四态（`confirmed` 等）只在实际判定时点写。
 - **§3 五日强度榜**：窗口 = T 日严格早于 T 的最近五个交易日【T-5..T-1】，以 T-1 prep 的 `dragon_source.dates` / `window_days` 确认，注明实际起止日期；若已证实 prep 非紧邻上一交易日，不用其旧窗口冒充。若用有效 legacy collect 的 `lookback_dates`，注明窗口并区分「有记录日」与「严格交易日」。入选身份 = 冻结 0.8 真龙并集：`review_candidates[].legacy.in_candidates=true`（真龙 raw）+ `prep.result.candidates[]` 中同 code 不在 `review_candidates` 的 raw-only 行（`review_pool=true` 的截断/排除兜底），按 code 去重并核验窗口血缘；**不得**拿整个 `review_candidates`、`role=leader` 或 `candidates[].is_true_dragon`（兼容投影为 null）当五日龙头。
   - 旧/缺失快照无法确认身份且窗口日期确切时，可只读探测白名单 `research query --dataset dragons --from D1 --to D2 --fields trade_date,code,name --json`（处理分页/空/错误/日期过滤）；只核实真实入选，不完整时标已知范围与缺日；绝不从日历日/候选池猜测；优先冻结路径，不强制额外 query。
-  - 排序只用 T 日既有 `rank`/`strength`（同版本 `config_version`、完整质量、非 veto、非 unverified）；显示原有全池名次或明确标注「子集显示序」、名称代码、等级/强度、实际高开幅/量比、方向、是否昨日关注。被否决/降级/无数据（含入选但 `pool_source=prep` 未采集的龙头）单列/汇总代码、原因与「覆盖 M/N」（M 为有竞价记录的已核实龙头数，N 为已核实龙头并集数，并给可排名数）；窗口缺日或 `dates[].status` 为 error 时，即使已知 N 只全部有数据也注明五日入选范围不完整；不可排名不能写成强弱末位，缺分不填零。
+  - 排序只用 T 日既有 `rank`/`strength`（同版本 `config_version`、完整质量、非 veto、非 unverified）；显示原有全池名次或明确标注「子集显示序」、名称代码、等级/强度、实际高开幅、真实五日成交量比 `opening_volume_ratio_5d`（N不足写未知或部分口径 `opening_volume_ratio_partial` + `opening_volume_history_n`，不拿旧 `volume_ratio_5d` 冒充）、方向、是否昨日关注。被否决/降级/无数据（含入选但 `pool_source=prep` 未采集的龙头）单列/汇总代码、原因与「覆盖 M/N」（M 为有竞价记录的已核实龙头数，N 为已核实龙头并集数，并给可排名数）；窗口缺日或 `dates[].status` 为 error 时，即使已知 N 只全部有数据也注明五日入选范围不完整；不可排名不能写成强弱末位，缺分不填零。
   - 默认给前五名与其余数，完整按需展开；可能有入选龙头不在实际采集池，**不追加** `--force`/`--pool` 等写路径；不能用回看后续行情倒填 09:25。缓存快照可能无原始池血缘：按已知日期与入选身份独立关联，不依赖池来源；无可靠窗口时保留榜标题并明确「不可用」。
-- **§4 风险与覆盖**：`unavailable` / `empty` / `failed` / `unverified` / `degraded` 都不等于看空；`from_cache=true` 必须写「来自缓存，未重新采集」且不冒充本次结果；大盘/板块无数据只在覆盖提示一行，不占正文。无计划或无可排名龙头保留各段标题与简短结论，省略空表。正文用中文显示 `validation_status=baseline_unvalidated` 为模型基线待验证。
+- **§4 风险与覆盖**：`unavailable` / `empty` / `failed` / `unverified` / `degraded` 都不等于看空；`from_cache=true` 必须写「来自缓存，未重新采集」且不冒充本次结果；大盘/板块无数据只在覆盖提示一行，不占正文。无计划或无可排名龙头保留各段标题与简短结论，省略空表。正文用中文显示 `validation_status=baseline_unvalidated` 为模型基线待验证。可观测 `opening_prints` 覆盖（`opening_print_status` 分布、`opening_amount_ratio_ok`、`opening_volume_ratio_5d_ok`，独立数据质量轴，不因非推荐额比缺失影响强度榜）。
 
 **auction 与 premarket 的 join、血缘校验（默认执行顺序）**
 
 1. 默认执行 `auction --json`（T1，遵循 T1 授权）后，**必须**执行同 T 的 `premarket --date T --json`（T0；先做叶子能力探测）；用 `premarket.prep.result`、`candidates[].prep.expectations`、`candidates[].auction`、`action_ceiling` 做冻结计划 join。
 2. 保留 auction 本次真实 `failed`/`empty`/`snapshot_error`/`from_cache`，**不能用旧缓存冒充本次结果**；本次竞价事实以本次 auction 输出为准。按 code 核对 premarket 竞价行与本次结果，失败、空盘口或缺行优先保留本次状态；快照保存失败、两侧该股证据不一致时不可用旧行的 `action_ceiling` 提升为条件建仓。
-3. 校验两边 `trade_date` 与上一计划血缘：`collect.prep_snapshot_date` 与 `premarket.prep.trade_date` 矛盾、`proven_gap=true`、`plan_usable=false`、日期错或快照缺失 → 不能宣称「昨日计划已验证 / 条件建仓」。
+3. 校验两边 `trade_date` 与上一计划血缘：`collect.prep_snapshot_date` 与 `premarket.prep.trade_date` 矛盾、`proven_gap=true`、`plan_usable=false`、日期错或快照缺失 → 不能宣称「昨日计划已验证 / 条件建仓」。`prep.strictness="unknown"`（缺足够日期证据）不得声称严格 T-1；`proven_gap=true` 时每只候选最多 `observe_only` 且 `blocked_by` 含 `prep_not_strict_t_minus_1`。`prep.late_written=true` / `pit_status="late_written_not_actionable"`（快照写入晚于 T 09:25，或血缘缺非空 hash/有效 captured_at/非空 positions/身份冲突）时只允许回顾，不能作为当时行动依据；`data_quality.degraded` 含 `prep_written_after_auction` / `prep_frozen_lineage_conflict` 同步说明；历史重建快照 `reconstructed.retrospective=true` 不得冒充当时冻结证据。
 4. `proven_gap=null` 表示仅凭离线信息不能声称已证实相邻交易日；如 collect 通过严格 T-1 prep 路径取得的 `prep_snapshot_date` 一致，则引用这项日期证据，否则注明相邻日未独立核实，相关结论标为暂定。
 5. 只读失败降级时保留有用竞价事实，**不另跑 `prep`、不强制重采、不触发因子构建**。
 
@@ -112,6 +114,6 @@
 - 事实与推断分开；推断必须写「解读：」。
 - 缺失写「缺失/不可用/不在本次数据范围」，不写 0、不写「弱/看空」。
 - 不把 `unknown` 写成「中性」；不把 `position_pct=0` 写成「清仓」。
-- 不把 `sentiment.position_pct`（市场参考仓位）当单票仓位；不做组合加总归一。
+- 不把 `sentiment.position_pct`（市场总仓位预算）当单票仓位；单票建议已按该预算统一缩减（合计不超过预算），但组合仍不可视为能同时满额执行、不给优先顺序。
 - 不按分数排「优先买哪只」，不给「先买 A 再买 B」。
 - 不复制权重或自行设定策略阈值；引用当前冻结预期的实际数值。报告末尾引用 CLI 声明，说明模型基线待验证、不构成投资建议、不承诺收益。

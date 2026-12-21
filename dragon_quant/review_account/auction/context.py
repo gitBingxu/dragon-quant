@@ -21,6 +21,11 @@ _RAW_SUBSET = (
     "official_open_gap_pct", "auction_turnover_pct", "volume_ratio_5d",
     "final_unmatched_matched_ratio", "post20_price_return_pct",
     "tail_matched_acceleration", "final_unmatched_lots_signed",
+    # 真实 opening print（独立于虚拟盘口末笔量比）
+    "opening_print_status", "opening_price", "opening_lots", "opening_amount",
+    "opening_amount_ratio", "opening_amount_ratio_basis",
+    "opening_amount_history_n", "opening_volume_ratio_5d",
+    "opening_volume_ratio_partial", "opening_volume_history_n",
 )
 _STATUS_PRIORITY = {"failed": 0, "empty": 1, "unknown": 2,
                     "unavailable": 3, "vetoed": 4, "scored": 5}

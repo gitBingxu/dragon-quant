@@ -50,6 +50,20 @@ def legacy(name: str) -> Any:
         f"{__package__}.{name} 缺失：旧 patch 目标必须由 prep 包门面导出")
 
 
+def _local_scan_dates() -> Optional[set]:
+    """本地只读 scan 日期集合（区分合法 empty vs 无 scan 记录）；失败 → None。"""
+
+    try:
+        from dragon_quant.scan.storage.main import list_scan_dates
+
+        dates = list_scan_dates()
+    except Exception:
+        return None
+    resolved = {str(day) for day in (dates or []) if isinstance(day, str) and day}
+    # 没有本地 scan 记录库/日期证据时返回 None（不能声称「所有空日都无 scan」）。
+    return resolved or None
+
+
 def _stale_dates(dates: list) -> dict[str, int]:
     """逐日镜像对账（异常不外抛给载荷构造；由调用方决定严格度）。"""
     return legacy("dragons_mirror").stale_dates(dates)
@@ -75,6 +89,7 @@ def build_dragons_payload(window: list, window_days: int, *,
                           day_rows: Optional[dict] = None,
                           day_errors: Optional[dict] = None,
                           stale: Optional[dict] = None,
+                          scan_dates: Optional[set] = None,
                           extra: Optional[dict] = None) -> dict:
     """逐日窗口 + 血缘构造 dragons 资产 payload（普通采集与 recompute 重建共用）。
 
@@ -99,16 +114,27 @@ def build_dragons_payload(window: list, window_days: int, *,
                      f"（源库 {stale[day]} 行）；运行 {BACKFILL_HINT} 修复")
         scan_ids = sorted({r.get("scan_id") for r in rows if r.get("scan_id")})
         versions = sorted({r.get("version") for r in rows if r.get("version")})
+        if error:
+            status = "error"
+        elif rows:
+            status = "ok"
+        elif scan_dates is not None:
+            # 区分「scan 成功但零真龙」（合法 empty）与「没有 scan 记录」（未确认缺失）。
+            status = "empty" if day in scan_dates else "missing"
+        else:
+            status = "empty"
         entry = {
             "trade_date": day,
             # 同日多次 scan（不同 topN）无法唯一归属 → null，不输出列表
             "scan_id": scan_ids[0] if len(scan_ids) == 1 else None,
             "version": versions[0] if len(versions) == 1 else None,
             "count": len(rows),
-            "status": "error" if error else ("ok" if rows else "empty"),
+            "status": status,
         }
         if error:
             entry["error"] = error
+        elif status == "missing":
+            entry["missing_reason"] = "no_scan_record"
         days.append(entry)
         for row in rows:
             item = dict(row)
@@ -217,7 +243,7 @@ def rebuild_dragons_for_recompute(trade_date: str, assets: dict) -> Optional[dic
     return build_dragons_payload(
         window, WINDOW_TRADING_DAYS, trade_date=trade_date,
         window_source="local", day_rows=day_rows, day_errors=day_errors,
-        stale=stale, extra=extra)
+        stale=stale, scan_dates=_local_scan_dates(), extra=extra)
 
 
 def _same_dragons_payload(old, new) -> bool:

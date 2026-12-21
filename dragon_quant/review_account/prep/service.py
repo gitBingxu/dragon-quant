@@ -167,11 +167,192 @@ def plan_prep(assets: dict, trade_date: str, today: str, *,
                     list(review_plan.collect))
 
 
+def _prefetch_opening_prints(trade_date: str, result: dict, tdx, calendar) -> None:
+    """盘后预取明日候选（今日 review 全池）今日 + T-4..T-1 真实 opening prints。"""
+
+    try:
+        if tdx is None or not callable(getattr(tdx, "get_opening_print", None)):
+            return
+        codes = [str(c.get("code")).zfill(6)
+                 for c in (result.get("review_candidates") or [])
+                 if isinstance(c, dict) and c.get("code")]
+        if not codes:
+            return
+        from dragon_quant.review_account import opening_evidence as oe
+
+        stamp = clock.now(SHANGHAI).isoformat(timespec="seconds")
+        stored = assets_db.list_auction_opening_prints([trade_date], codes=codes)
+        missing = [
+            code for code in codes
+            if ((stored.get(trade_date) or {}).get(code) or {}).get("status") != "ok"
+        ]
+        if missing:
+            records, report = oe.fetch_opening_prints(
+                tdx, trade_date, missing, retrieved_at=stamp)
+            if records:
+                oe.store_opening_prints(trade_date, records, as_of=stamp,
+                                        diagnostics=report)
+        prior = oe.strict_prior_trade_dates(trade_date, calendar or [], 4)
+        if prior:
+            oe.backfill_history(tdx, trade_date, codes, prior,
+                                retrieved_at=stamp, max_pairs=240)
+    except Exception:
+        # 预取失败绝不阻断 prep；缺口由 auction/反馈显式 unknown 并可重试。
+        return
+
+
+def _opening_official_map(trade_date: str, rows: dict) -> dict:
+    """反馈行官方开盘价映射（优先已有 check，其次 auction_assets quote.open_px）。"""
+
+    official: dict = {}
+    for code, row in rows.items():
+        if not isinstance(row, dict):
+            continue
+        check = row.get("opening_official_open_check")
+        if isinstance(check, dict) and check.get("official_open") is not None:
+            official[str(code).zfill(6)] = check.get("official_open")
+    missing = {str(code).zfill(6) for code in rows} - set(official)
+    if missing:
+        try:
+            for asset in assets_db.list_auction_assets(trade_date):
+                if not isinstance(asset, dict):
+                    continue
+                code = str(asset.get("code") or "").zfill(6)
+                quote = asset.get("quote") if isinstance(asset.get("quote"), dict) else {}
+                value = quote.get("open_px")
+                if code in missing and isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                    official[code] = float(value)
+        except Exception:
+            pass
+    return official
+
+
+def _with_real_opening_ratios(
+    auction: dict, trade_date: str, codes: list[str], *,
+    calendar: list | None = None, calendar_authoritative: bool = False,
+) -> dict:
+    """只读存量 opening print 证据，补齐 T+1 反馈行的真实额比字段。
+
+    只补缺失键（不覆盖采集阶段用权威日历+官方开盘算好的字段）；官方开盘
+    冲突不得升级为 ok，真实 print 与虚拟盘口不混用 matched/unmatched。
+    零网络；缺证据保持 None（不伪造）。
+    """
+
+    payload = dict(auction)
+    rows = payload.get("rows_by_code")
+    if not isinstance(rows, dict):
+        return payload
+    prior: list[str] = []
+    ratios: dict = {}
+    calendar_days = calendar
+    try:
+        from dragon_quant.review_account import opening_evidence as oe
+
+        if calendar_days is None:
+            calendar_days = oe.local_trade_dates()
+        prior = oe.strict_prior_trade_dates(trade_date, calendar_days, 5)
+        official = _opening_official_map(trade_date, rows)
+        ratios = oe.ratios_for_codes(
+            trade_date, codes, prior, official_open_by_code=official,
+            calendar=calendar_days,
+            calendar_authoritative=calendar_authoritative)
+    except Exception:
+        ratios = {}
+    opening_keys = (
+        "opening_print_status", "opening_price", "opening_lots",
+        "opening_amount", "opening_amount_ratio",
+        "opening_amount_ratio_basis", "opening_amount_history_n",
+        "opening_volume_ratio_5d", "opening_volume_ratio_partial",
+        "opening_volume_history_n", "opening_official_open_check")
+    rewritten: dict = {}
+    for code, row in rows.items():
+        base = dict(row) if isinstance(row, dict) else {}
+        norm_code = str(code).zfill(6)
+        opening = ratios.get(norm_code) or {}
+        existing_check = base.get("opening_official_open_check")
+        had_mismatch = (
+            base.get("opening_print_status") == "official_open_mismatch"
+            or (isinstance(existing_check, dict)
+                and existing_check.get("status") == "mismatch"))
+        if opening:
+            for key in opening_keys:
+                if key not in base:
+                    base[key] = opening.get(key)
+        else:
+            base.setdefault("opening_amount_ratio", None)
+            base.setdefault("opening_print_status", "missing")
+        status = base.get("opening_print_status")
+        if had_mismatch or status == "official_open_mismatch":
+            # 保留冲突状态；不用虚拟盘口值冒充已验证字段。
+            base["opening_print_status"] = "official_open_mismatch"
+            base["opening_amount_ratio"] = None
+            base["opening_volume_ratio_5d"] = None
+            base["price"] = None
+            base["amount"] = None
+            base["matched"] = None
+            base["unmatched"] = None
+            base["verified"] = False
+            base["unknown_reason"] = "opening_official_open_mismatch"
+        elif (status == "ok" and base.get("opening_price") is not None
+                and base.get("verified")):
+            base["price"] = base.get("opening_price")
+            if base.get("opening_amount") is not None:
+                base["amount"] = base.get("opening_amount")
+            # 真实 print 与虚拟盘口 matched/unmatched 不混用。
+            base["matched"] = None
+            base["unmatched"] = None
+        base["opening_evidence_source"] = "opening_prints_recompute"
+        rewritten[code] = base
+    payload["rows_by_code"] = rewritten
+    payload["opening_recompute"] = {
+        "prior_trade_dates": prior,
+        "coverage": {str(code): (ratios.get(str(code).zfill(6)) or {}).get(
+            "opening_print_status") for code in codes},
+    }
+    return payload
+
+
+def _expected_prev_trade_date(assets: dict, trade_date: str) -> Optional[str]:
+    """真实严格前一交易日（T-1）的本地多证据推断（纯读资产，不触网）。
+
+    证据：dragons 窗口（含空日，只要窗口含真实交易日）/ prev_plan 已算出的
+    source_trade_date / stock_daily 行日期；取所有 ``< trade_date`` 中最大者。
+    无证据 → None（调用方不假造周几/日历）。
+    """
+
+    candidates: set[str] = set()
+    dragons = assets.get("dragons") if isinstance(assets, dict) else None
+    if isinstance(dragons, dict):
+        for day in dragons.get("window_trade_dates") or []:
+            if isinstance(day, str) and day and day < trade_date:
+                candidates.add(day)
+        for entry in dragons.get("days") or []:
+            day = entry.get("trade_date") if isinstance(entry, dict) else None
+            if isinstance(day, str) and day and day < trade_date:
+                candidates.add(day)
+    plan = assets.get("prev_plan") if isinstance(assets, dict) else None
+    if isinstance(plan, dict):
+        source = plan.get("source_trade_date")
+        if isinstance(source, str) and source and source < trade_date:
+            candidates.add(source)
+    daily = assets.get("stock_daily") if isinstance(assets, dict) else None
+    rows = daily.get("rows") if isinstance(daily, dict) else None
+    if isinstance(rows, dict):
+        for series in rows.values():
+            for row in series if isinstance(series, list) else []:
+                day = row.get("date") if isinstance(row, dict) else None
+                if isinstance(day, str) and day and day < trade_date:
+                    candidates.add(day)
+    return max(candidates) if candidates else None
+
+
 # ─── 计算编排 ──────────────────────────────────────────────────────────────
 
 def _compute_all(trade_date: str, assets: dict, *,
                  prev: dict | None = None,
-                 prev_meta: dict | None = None) -> dict:
+                 prev_meta: dict | None = None,
+                 calendar: list | None = None,
+                 calendar_authoritative: bool = False) -> dict:
     """compute 段：先按 collection_report/as_of 过滤不可用资产，再逐因子错误隔离。
 
     固定顺序（技术方案 §4.1）：原始事实装配 → 六维 review（唯一权威）→
@@ -182,6 +363,18 @@ def _compute_all(trade_date: str, assets: dict, *,
     """
     usable, degraded = _prepare_assets(assets, trade_date)
     errors: dict[str, str] = {}
+    # 严格 T-1：上一快照若并非真实前一交易日（如 11-19 缺快照而取到 11-18），
+    # 不得用于市场/主线环比，也不得充当昨日计划。
+    expected_prev = _expected_prev_trade_date(usable, trade_date)
+    prev_used = prev
+    prev_meta_used = prev_meta
+    if (expected_prev and isinstance(prev_meta, dict)
+            and prev_meta.get("trade_date")
+            and prev_meta.get("trade_date") != expected_prev):
+        prev_used = None
+        prev_meta_used = {**prev_meta,
+                          "rejected_reason": "prev_not_strict_t_minus_1",
+                          "rejected_date": prev_meta.get("trade_date")}
 
     def _guard(name: str, fn, default):
         try:
@@ -238,10 +431,12 @@ def _compute_all(trade_date: str, assets: dict, *,
         result_review: dict = {"enabled": False, "reason": "disabled"}
     else:
         review_assets = {**usable, "candidates": raw_candidates}
+        # 市场总仓位预算 = T 日 sentiment.position_pct（0–1；0/null/正数各有三态语义）。
         review_payload = _guard(
             "review",
             lambda: compute_review(review_assets, trade_date,
-                                   prev=prev, prev_meta=prev_meta),
+                                   prev=prev_used, prev_meta=prev_meta_used,
+                                   position_budget=sentiment.get("position_pct")),
             None)
         if not isinstance(review_payload, dict):
             result_review = {"enabled": True,
@@ -292,18 +487,32 @@ def _compute_all(trade_date: str, assets: dict, *,
 
     # T+1 反馈（M5）：有效 T-1 计划 = 上一快照 strategy_context（优先）
     # → 已保留的 prev_plan 资产（回退）；首日无计划 → 不写该键。
-    plan = effective_prev_plan(prev, usable.get("prev_plan"))
+    plan = effective_prev_plan(
+        prev_used, usable.get("prev_plan"),
+        expected_trade_date=expected_prev)
     positions = plan.get("positions") if isinstance(plan, dict) else None
     if isinstance(positions, list) and positions:
         feedback = None
         auction = usable.get("auction_feedback")
         if isinstance(auction, dict):
+            auction_real = _with_real_opening_ratios(
+                auction, trade_date,
+                [row.get("code") for row in positions
+                 if isinstance(row, dict) and row.get("code")],
+                calendar=calendar,
+                calendar_authoritative=calendar_authoritative)
+            plan_provenance = (
+                prev_used.get("reconstructed")
+                if isinstance(prev_used, dict)
+                and isinstance(prev_used.get("reconstructed"), dict)
+                else None)
             feedback = _guard(
                 "feedback",
                 lambda: compute_feedback(
-                    plan, auction, usable.get("t1_intraday"),
+                    plan, auction_real, usable.get("t1_intraday"),
                     usable.get("stock_daily", {}), trade_date,
-                    current_mainlines=review_mainlines),
+                    current_mainlines=review_mainlines,
+                    plan_provenance=plan_provenance),
                 None)
             if isinstance(feedback, dict):
                 result["feedback"] = feedback
@@ -340,7 +549,7 @@ def _run_collection(trade_date: str, tdx: TdxProvider, calendar: list,
         p, r = collect_all(trade_date, window_trade_dates=window,
                            window_days=WINDOW_TRADING_DAYS, tdx=tdx,
                            asset_types=["dragons"], existing=stored, now=now,
-                           services=services)
+                           services=services, calendar=calendar)
         payloads.update(p)
         report.update(r)
         to_run.discard("dragons")
@@ -364,7 +573,7 @@ def _run_collection(trade_date: str, tdx: TdxProvider, calendar: list,
         p, r = collect_all(trade_date, window_trade_dates=window,
                            window_days=WINDOW_TRADING_DAYS, tdx=tdx,
                            asset_types=targets, existing=seed, now=now,
-                           services=services)
+                           services=services, calendar=calendar)
         payloads.update(p)
         report.update(r)
     merged = merge_report_entries(stored, report, payloads, trade_date, now)
@@ -380,7 +589,8 @@ def _run_collection(trade_date: str, tdx: TdxProvider, calendar: list,
                 trade_date, window_trade_dates=window,
                 window_days=WINDOW_TRADING_DAYS, tdx=tdx,
                 asset_types=[asset_type], existing=seed, now=now,
-                services=services, review_only=True, review_codes=missing)
+                services=services, review_only=True, review_codes=missing,
+                calendar=calendar)
         except Exception as e:
             repaired = {}
             repair_report = {
@@ -422,22 +632,56 @@ def run_prep(trade_date: str, recompute: bool = False, *,
     宏观与四个采集 provider 全部取自 bundle；不传（或 bundle 为空）时保持既有
     ``TdxProvider()`` 等构造与 patch 目标。recompute 纯读本地资产，从不构造 provider。
     """
+    calendar: list | None = None
+    tdx_provider = None
+    recompute_provenance: dict | None = None
     if recompute:
         if trade_date > clock.now(SHANGHAI).strftime("%Y-%m-%d"):
             raise PrepError(f"复盘日 {trade_date} 是未来日期")
-        assets = assets_db.get_prep_assets(trade_date)
+        assets = assets_db.get_prep_assets(trade_date)  # 排除伴随证据资产
         if not assets:
-            raise PrepError(f"{trade_date} 无可重算资产（请先正常采集 prep）")
+            raise PrepError(
+                f"{trade_date} 无可重算资产（需先有完整 prep 事实资产，仅辅助证据不可重算）")
         refreshed = rebuild_dragons_for_recompute(trade_date, assets)
         if refreshed is not None and not _same_dragons_payload(
                 assets.get("dragons"), refreshed):
             assets_db.save_prep_assets(trade_date, {"dragons": refreshed})
             assets = assets_db.get_prep_assets(trade_date)
+        previous, previous_meta = assets_db.get_prep_snapshot(
+            trade_date, source="v2", with_meta=True)
+        original_created_at = None
+        original_frozen_at = None
+        prior_prov = (previous.get("reconstructed")
+                      if isinstance(previous, dict) else None)
+        if isinstance(prior_prov, dict):
+            # 反复重算：保持首次捕获的原始时间（不把上次重算时间当原始）。
+            original_created_at = prior_prov.get("original_created_at")
+            original_frozen_at = prior_prov.get("original_frozen_at")
+        else:
+            if isinstance(previous_meta, dict):
+                original_created_at = previous_meta.get("created_at")
+            context = (previous.get("strategy_context")
+                       if isinstance(previous, dict) else None)
+            if isinstance(context, dict):
+                original_frozen_at = context.get("frozen_at")
+        from dragon_quant.review_account import opening_evidence as oe
+
+        calendar = oe.local_trade_dates()
+        recompute_provenance = {
+            "at": clock.now(SHANGHAI).isoformat(timespec="seconds"),
+            "original_created_at": original_created_at,
+            "original_frozen_at": original_frozen_at,
+            "reason": "prep_recompute",
+            "source": "local_assets",
+            "retrospective": True,
+            "conditions": "zero_network_historical_replay",
+        }
     else:
         now = now or clock.now(SHANGHAI)
         today = now.strftime("%Y-%m-%d")
         bundle = _providers_from_services(services)
         tdx = bundle.tdx if bundle is not None else legacy("TdxProvider")()
+        tdx_provider = tdx
         calendar = legacy("_validate_trade_date")(trade_date, tdx, now)  # 与采集共用同一时钟
         stored = assets_db.get_prep_assets(trade_date)
         plan = legacy("plan_prep")(stored, trade_date, today, force=force)
@@ -452,6 +696,15 @@ def run_prep(trade_date: str, recompute: bool = False, *,
     # prev 注入（修复「主线永远 unknown」）：严格早于 trade_date 的最近快照，
     # 正常与 --recompute 两种模式都接线；绝不返回当日快照（禁止自己和自己比）。
     prev, prev_meta = assets_db.get_previous_prep_snapshot(trade_date, source="v2")
-    result = _compute_all(trade_date, assets, prev=prev, prev_meta=prev_meta)
+    result = _compute_all(
+        trade_date, assets, prev=prev, prev_meta=prev_meta,
+        calendar=calendar,
+        calendar_authoritative=bool(calendar) and not recompute)
+    if recompute_provenance is not None:
+        result["reconstructed"] = recompute_provenance
+    if not recompute:
+        # 未来主路径：盘后为明日完整 review 候选集预取今日及过去 4 交易日真实
+        # opening prints（best-effort，不影响其他资产/快照；失败保持缺失可重试）。
+        _prefetch_opening_prints(trade_date, result, tdx_provider, calendar)
     assets_db.save_prep_snapshot(trade_date, result, source="v2")
     return result

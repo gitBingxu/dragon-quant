@@ -39,7 +39,7 @@ COLLECT_KEYS = [
     "days_ignored", "lookback_dates", "candidate_codes", "saved_count", "saved",
     "empty", "failed", "quote", "quote_missing", "asset_read_error",
     "scored_count", "snapshot_saved_count", "snapshot_ok", "snapshot_skipped",
-    "snapshot_error", "snapshots", "strategy_context",
+    "snapshot_error", "snapshots", "opening_prints", "strategy_context",
 ]
 EMPTY_KEYS = [
     "ok", "mode", "trade_date", "source", "pool_source", "fallback_reason",
@@ -52,7 +52,7 @@ RECOMPUTE_KEYS = [
     "ok", "mode", "trade_date", "source", "asset_count", "usable_count",
     "skipped_empty", "quote_missing", "scored_count", "snapshot_saved_count",
     "snapshot_ok", "snapshot_skipped", "snapshot_error", "failed", "snapshots",
-    "strategy_context",
+    "opening_prints", "strategy_context",
 ]
 SNAPSHOT_KEYS = [
     "ok", "mode", "trade_date", "source", "from_cache", "pool_source",
@@ -60,7 +60,8 @@ SNAPSHOT_KEYS = [
     "recommended_count", "days_ignored", "lookback_dates", "candidate_codes",
     "saved_count", "saved", "empty", "failed", "quote", "quote_missing",
     "asset_read_error", "scored_count", "snapshot_saved_count", "snapshot_ok",
-    "snapshot_skipped", "snapshot_error", "snapshots", "strategy_context",
+    "snapshot_skipped", "snapshot_error", "snapshots", "opening_prints",
+    "strategy_context",
 ]
 QUOTE_KEYS = [
     "code", "name", "price", "prev_close", "open_px", "high", "low", "pct",
@@ -391,6 +392,10 @@ def test_a7_recompute_is_offline_and_reproduces_the_snapshots():
         seed_prep_pool(box)
         assert_exit(run_auction(box, ["auction", "--json"]), 0)
         snapshots_before = auction_snapshots(box)
+        original_times = {
+            row["code"]: row["created_at"] for row in sqlite_rows(
+                box.data_dir / "assets.db", "auction_snapshots", order_by="code")
+        }
         offset = len(call_records(box))
 
         result = run_auction(box, ["auction", "--recompute", DATE_ARG, "--json"])
@@ -412,12 +417,20 @@ def test_a7_recompute_is_offline_and_reproduces_the_snapshots():
         assert payload["failed"] == []
         assert_json_equal(payload["snapshots"],
                           snapshot_summaries(snapshots_before))
-        assert_json_equal(auction_snapshots(box), snapshots_before)
+        snapshots_after = auction_snapshots(box)
+        for row in snapshots_after:
+            reconstruction = row.pop("reconstructed")
+            assert reconstruction["retrospective"] is True
+            assert reconstruction["original_created_at"] == original_times[row["code"]]
+            assert reconstruction["at"] == payload["opening_prints"]["reconstructed"]["at"]
+        assert_json_equal(snapshots_after, snapshots_before)
 
         human = run_auction(box, ["auction", "--recompute", DATE_ARG])
         assert_exit(human, 0)
         assert human.stdout.splitlines()[0] == (
             "📊 2026-09-11 集合竞价强度（重算｜参与 3 只）")
+        for row in auction_snapshots(box):
+            assert row["reconstructed"]["original_created_at"] == original_times[row["code"]]
 
 
 def test_a8_recompute_rejects_a_future_date():

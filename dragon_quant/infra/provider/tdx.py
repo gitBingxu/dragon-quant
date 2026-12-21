@@ -279,6 +279,26 @@ def _bar_date(bar: KBar) -> str:
         return ""
 
 
+def _kline_request_count(days: int, end_date: str | None) -> int:
+    """请求根数：覆盖到历史 ``end_date``（不复权日 K 为最新向后 N 根）。
+
+    ``end_date`` 距今日的自然日差按 5/7 折算交易日，再加缓冲，保证历史日期窗
+    完整；``end_date`` 缺省/非法时保持原 ``days``。
+    """
+    base = max(int(days), 1)
+    if not end_date:
+        return base
+    try:
+        target = datetime.strptime(str(end_date)[:10], "%Y-%m-%d")
+    except ValueError:
+        return base
+    from dragon_quant.infra import clock
+
+    today = clock.now(_CST)
+    gap_days = max((today.date() - target.date()).days, 0)
+    return base + gap_days * 5 // 7 + 10
+
+
 def _turnover_pct(volume: float, float_shares: float) -> float:
     """单根个股 K 线换手率百分数；未知/非法 → ``0.0``（既有 KBar 未知约定）。
 
@@ -1227,10 +1247,13 @@ class TdxProvider(StockProvider):
 
     def batch_get_daily_klines(self, codes: list[str], days: int = 120,
                                end_date: str | None = None) -> dict[str, list[KBar]]:
-        """批量日 K（前复权 QFQ），逐 code 串行 0.05s；单 code 失败进缺失，不伪造 K。
+        """批量日 K（**不复权 NONE**，owner 文档口径），逐 code 串行 0.05s。
 
-        ``end_date`` 非空时丢弃晚于该日的 bar（PIT 防护）。连接层不可用直接
-        抛 RuntimeError；成功但某 code 无数据则不写入结果（由上层记 ``missing``）。
+        ``end_date`` 非空时丢弃晚于该日的 bar（PIT 防护），并按日期差把请求根数
+        扩到足以覆盖历史窗口（否则最新 N 根永远到不了历史 end_date）。
+        每根 bar 标注 ``price_basis="none"``，与旧 QFQ/未知数据显式区隔。
+        连接层不可用直接抛 RuntimeError；成功但某 code 无数据则不写入结果
+        （由上层记 ``missing``）。
         """
         t0 = time.time()
         et = _import_easytdx()
@@ -1242,17 +1265,20 @@ class TdxProvider(StockProvider):
         wanted = [str(code) for code in (codes or []) if code]
         out: dict[str, list[KBar]] = {}
         failures = 0
+        request_count = _kline_request_count(days, end_date)
         for code in wanted:
             try:
                 market, c = _resolve(code)
                 with self._lock:
                     df = client.get_stock_kline(
                         market=market, code=c, period=et.Period.DAILY,
-                        count=max(int(days), 1), adjust=et.Adjust.QFQ,
+                        count=request_count, adjust=et.Adjust.NONE,
                     )
                 records = (df.to_dict("records")
                            if df is not None and not df.empty else [])
                 bars = _convert_kbars(code, records) if records else []
+                for bar in bars:
+                    bar.price_basis = "none"
                 if end_date:
                     bars = [bar for bar in bars if _bar_date(bar) <= end_date]
                 if bars:
@@ -1373,6 +1399,111 @@ class TdxProvider(StockProvider):
                 self._logger.api("tdx", "auction", ok=False,
                                  elapsed_ms=elapsed, error=str(e))
             return []
+
+    def get_opening_print(self, code: str, trade_date: str, *,
+                          count: int = 10000,
+                          retrieved_at: str | None = None,
+                          max_pages: int = 3) -> dict:
+        """真实 09:25 opening print（指定日期逐笔成交 → 唯一开盘撮合记录）。
+
+        ``MacClient.get_transactions(market, code, count, start=0, date=YYYYMMDD)``
+        返回当日逐笔且**页间非全局时间序**；解析器只接受 09:25 分钟行。首屏
+        满页且未找到 09:25 行时按 ``start=count, 2*count...`` 有界补页（最多
+        ``max_pages`` 页）；仍满页截断且未找到时为明确 ``unknown``，不声称
+        已确认缺失。无记录/冲突/请求错误都返回显式 ``status``（不伪造开盘价，
+        不将 09:30 当开盘）。注意 TDX 逐笔在 09:25 后可能存在发布延迟；缺失
+        保持未知，调用方可稍后重试。
+        """
+
+        from dragon_quant.infra.assets import opening_prints as op
+
+        from dragon_quant.infra import clock
+
+        stamp = retrieved_at or clock.now(_CST).isoformat(timespec="seconds")
+        day = op._norm_date(trade_date)
+        if day is None:
+            return op.parse_transaction_rows(
+                [], trade_date=str(trade_date), code=str(code),
+                retrieved_at=stamp, source=op.SOURCE_TDX_TRANSACTIONS)
+        if day > clock.now(_CST).strftime("%Y-%m-%d"):
+            return op._failed_record(
+                trade_date=day, code=str(code), status="invalid_date",
+                reason="future_trade_date", retrieved_at=stamp,
+                source=op.SOURCE_TDX_TRANSACTIONS)
+        try:
+            et = _import_easytdx()
+            if et is None:
+                raise RuntimeError("easy_tdx 不可用")
+            client = self._get_client()
+            if client is None:
+                raise RuntimeError("tdx 连接不可用")
+            market, c = _resolve(str(code))
+            page_size = max(int(count), 1)
+            pages = max(int(max_pages), 1)
+            records: list[dict] = []
+            truncated = False
+            any_full_page = False
+
+            def _has_valid_opening(row) -> bool:
+                if not isinstance(row, dict):
+                    return False
+                if not op.is_opening_minute(row.get("time")):
+                    return False
+                price = row.get("price")
+                lots = row.get("vol") if "vol" in row else row.get("lots")
+                if isinstance(price, bool) or not isinstance(price, (int, float)):
+                    return False
+                if isinstance(lots, bool) or not isinstance(lots, (int, float)):
+                    return False
+                return price > 0 and lots > 0
+
+            for page in range(pages):
+                with self._lock:
+                    df = client.get_transactions(
+                        market=market, code=c, count=page_size,
+                        start=page * page_size,
+                        date=int(day.replace("-", "")),
+                    )
+                page_records = (
+                    df.to_dict("records")
+                    if df is not None and not getattr(df, "empty", True) else [])
+                records.extend(page_records)
+                full_page = len(page_records) >= page_size
+                any_full_page = any_full_page or full_page
+                if not full_page:
+                    break
+                if any(_has_valid_opening(row) for row in page_records):
+                    break
+                truncated = page == pages - 1
+            result = op.parse_transaction_rows(
+                records, trade_date=day, code=str(code), retrieved_at=stamp,
+                source=op.SOURCE_TDX_TRANSACTIONS,
+                fetched_count=len(records), requested_count=page_size)
+            if truncated and result.get("status") == "missing":
+                result = op._failed_record(
+                    trade_date=day, code=str(code), status="unknown",
+                    reason="transactions_truncated", retrieved_at=stamp,
+                    source=op.SOURCE_TDX_TRANSACTIONS,
+                    fetched_count=len(records), requested_count=page_size)
+            result["request_may_be_truncated"] = bool(truncated or any_full_page)
+            ok = result.get("status") == "ok"
+            if self._logger:
+                self._logger.api("tdx", "opening_print", ok=ok,
+                                 elapsed_ms=0.0,
+                                 note=f"{code} {day} n={len(records)} "
+                                      f"status={result.get('status')}")
+            return result
+        except Exception as exc:
+            result = op._failed_record(
+                trade_date=day, code=str(code), status="error",
+                reason=f"{type(exc).__name__}: {exc}", retrieved_at=stamp,
+                source=op.SOURCE_TDX_TRANSACTIONS,
+                fetched_count=None, requested_count=int(count))
+            if self._logger:
+                self._logger.api("tdx", "opening_print", ok=False,
+                                 elapsed_ms=0.0,
+                                 error=str(exc))
+            return result
 
     def get_auction_snapshot(self, code: str) -> dict | None:
         """当日 09:25 竞价终态：取 ``get_auction`` 的最后一根。

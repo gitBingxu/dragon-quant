@@ -126,11 +126,11 @@ def test_trader_legacy_datetime_patch_still_drives_the_gate():
 def test_build_trade_calendar_uses_the_runtime_clock():
     provider = _KlineProvider([daily_bar("2026-09-10"), daily_bar("2026-09-11")])
     with fixed(sh("2026-09-11", 10, 0)), \
-            patch("dragon_quant.infra.provider.xueqiu.XueqiuProvider",
+            patch("dragon_quant.infra.provider.tdx.TdxProvider",
                   lambda: provider):
         assert build_trade_calendar("2026-09-01", "2026-09-11") == {"2026-09-10"}
     with fixed(sh("2026-09-11", 16, 0)), \
-            patch("dragon_quant.infra.provider.xueqiu.XueqiuProvider",
+            patch("dragon_quant.infra.provider.tdx.TdxProvider",
                   lambda: provider):
         assert build_trade_calendar("2026-09-01", "2026-09-11") == {
             "2026-09-10", "2026-09-11"}
@@ -188,7 +188,7 @@ def test_collect_all_derives_today_from_the_runtime_clock():
         collect=lambda ctx: {"as_of": ctx.today, "rows": [{"probe": 1}]},
         same_day_only=True)
     services = SimpleNamespace(providers=SimpleNamespace(
-        tdx=object(), ths=object(), tencent=object(), xueqiu=object()))
+        tdx=object(), ths=object(), tencent=object()))
     with fixed(sh("2026-09-11", 10, 0)), \
             patch.dict("dragon_quant.review_account.prep.ASSET_COLLECTORS",
                        {"probe": probe}, clear=False):

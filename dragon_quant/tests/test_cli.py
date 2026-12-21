@@ -533,7 +533,8 @@ class TestCmdAuctionStorage(unittest.TestCase):
             "candidate_codes", "saved_count", "saved", "empty", "failed",
             "quote", "quote_missing", "asset_read_error", "scored_count",
             "snapshot_saved_count", "snapshot_ok", "snapshot_skipped",
-            "snapshot_error", "snapshots", "strategy_context",
+            "snapshot_error", "snapshots", "opening_prints",
+            "strategy_context",
         ])
 
     def test_human_names_from_previously_persisted_assets(self):
@@ -793,7 +794,8 @@ class TestCmdAuctionRecompute(unittest.TestCase):
             "ok", "mode", "trade_date", "source", "asset_count",
             "usable_count", "skipped_empty", "quote_missing", "scored_count",
             "snapshot_saved_count", "snapshot_ok", "snapshot_skipped",
-            "snapshot_error", "failed", "snapshots", "strategy_context",
+            "snapshot_error", "failed", "snapshots", "opening_prints",
+            "strategy_context",
         ])
 
     def test_invalid_date_human_error(self):
@@ -1052,42 +1054,73 @@ class TestCliBackfillDragons(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue())["failed"][0]["date"], None)
 
 
+def _shanghai(year, month, day, hour, minute):
+    from datetime import datetime, timedelta, timezone
+
+    return datetime(year, month, day, hour, minute,
+                    tzinfo=timezone(timedelta(hours=8)))
+
+
 class TestCliPrepDefaultDate(unittest.TestCase):
-    def test_latest_stale_errors_instead_of_falling_back(self):
-        """枚举型读路径：最新日镜像缺行 → 报错，不得静默回退上一交易日。"""
+    def test_auto_date_uses_today_and_checks_only_selected_stale(self):
+        """无 --date 默认今日；只对选定日期做源库/镜像对账。"""
         buf = io.StringIO()
         with patch("sys.argv", ["dragon-quant", "prep", "--json"]), \
-             patch("dragon_quant.infra.assets.dragons_mirror.list_dragon_trade_dates",
-                   return_value=["2026-05-18", "2026-05-19"]), \
+             patch("dragon_quant.commands.prep.clock.now",
+                   return_value=_shanghai(2026, 5, 19, 17, 0)), \
              patch("dragon_quant.infra.assets.dragons_mirror.stale_dates",
-                   return_value={"2026-05-19": 3}), \
+                   return_value={"2026-05-19": 3}) as stale, \
+             patch("dragon_quant.infra.assets.dragons_mirror.list_dragon_trade_dates") \
+                 as list_dates, \
              patch("dragon_quant.review_account.prep.run_prep") as run, \
              redirect_stdout(buf):
             with self.assertRaises(SystemExit) as cm:
                 cli.main()
         self.assertEqual(cm.exception.code, 1)
         run.assert_not_called()
+        stale.assert_called_once_with(["2026-05-19"])
+        list_dates.assert_not_called()
         self.assertIn("backfill-dragons", json.loads(buf.getvalue())["error"])
 
-    def test_empty_mirror_reports_backfill_hint(self):
-        """镜像为空但源库有行 → 报错并给出回填命令，不得说成「无龙头记录」。"""
+    def test_weekend_auto_date_rejected_with_explicit_date_hint(self):
+        """非交易日不隐式锚定上一交易日、不写旧快照，提示显式 --date。"""
         buf = io.StringIO()
         with patch("sys.argv", ["dragon-quant", "prep", "--json"]), \
-             patch("dragon_quant.infra.assets.dragons_mirror.list_dragon_trade_dates",
-                   return_value=[]), \
-             patch("dragon_quant.infra.assets.dragons_mirror.ensure_populated"), \
+             patch("dragon_quant.commands.prep.clock.now",
+                   return_value=_shanghai(2026, 5, 16, 17, 0)), \
+             patch("dragon_quant.infra.assets.dragons_mirror.stale_dates") as stale, \
+             patch("dragon_quant.review_account.prep.run_prep") as run, \
              redirect_stdout(buf):
             with self.assertRaises(SystemExit) as cm:
                 cli.main()
         self.assertEqual(cm.exception.code, 1)
-        self.assertIn("backfill-dragons", json.loads(buf.getvalue())["error"])
+        run.assert_not_called()
+        stale.assert_not_called()
+        error = json.loads(buf.getvalue())["error"]
+        self.assertIn("非交易日", error)
+        self.assertIn("--date", error)
 
-    def test_uses_mirror_latest_date(self):
+    def test_weekday_intraday_auto_date_keeps_1640_gate_before_db_touch(self):
         buf = io.StringIO()
-        result = {"version": "0.6", "sentiment": {}, "candidates": []}
         with patch("sys.argv", ["dragon-quant", "prep", "--json"]), \
-             patch("dragon_quant.infra.assets.dragons_mirror.list_dragon_trade_dates",
-                   return_value=["2026-05-18", "2026-05-19"]), \
+             patch("dragon_quant.commands.prep.clock.now",
+                   return_value=_shanghai(2026, 5, 19, 15, 0)), \
+             patch("dragon_quant.infra.assets.dragons_mirror.stale_dates") as stale, \
+             patch("dragon_quant.review_account.prep.run_prep") as run, \
+             redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main()
+        self.assertEqual(cm.exception.code, 1)
+        stale.assert_not_called()
+        run.assert_not_called()
+        self.assertIn("16:40", json.loads(buf.getvalue())["error"])
+
+    def test_weekday_trading_day_uses_today_even_without_scan(self):
+        buf = io.StringIO()
+        result = {"version": "0.8", "sentiment": {}, "candidates": []}
+        with patch("sys.argv", ["dragon-quant", "prep", "--json"]), \
+             patch("dragon_quant.commands.prep.clock.now",
+                   return_value=_shanghai(2026, 5, 19, 17, 0)), \
              patch("dragon_quant.infra.assets.dragons_mirror.stale_dates",
                    return_value={}), \
              patch("dragon_quant.review_account.prep.run_prep",
@@ -1095,7 +1128,39 @@ class TestCliPrepDefaultDate(unittest.TestCase):
              redirect_stdout(buf):
             cli.main()
         self.assertEqual(run.call_args.args[0], "2026-05-19")
-        self.assertEqual(json.loads(buf.getvalue())["version"], "0.6")
+        self.assertEqual(run.call_args.kwargs["recompute"], False)
+        self.assertEqual(json.loads(buf.getvalue())["version"], "0.8")
+
+    def test_recompute_without_date_anchors_latest_real_prep_fact_date(self):
+        buf = io.StringIO()
+        result = {"version": "0.8", "sentiment": {}, "candidates": []}
+        with patch("sys.argv", ["dragon-quant", "prep", "--recompute", "--json"]), \
+             patch("dragon_quant.infra.assets.db.latest_prep_fact_date",
+                   return_value="2026-05-19") as latest, \
+             patch("dragon_quant.infra.assets.dragons_mirror.stale_dates") as stale, \
+             patch("dragon_quant.review_account.prep.run_prep",
+                   return_value=result) as run, \
+             redirect_stdout(buf):
+            cli.main()
+        latest.assert_called_once()
+        stale.assert_not_called()
+        self.assertEqual(run.call_args.args[0], "2026-05-19")
+        self.assertEqual(run.call_args.kwargs["recompute"], True)
+
+    def test_recompute_without_date_and_no_real_assets_errors(self):
+        buf = io.StringIO()
+        with patch("sys.argv", ["dragon-quant", "prep", "--recompute", "--json"]), \
+             patch("dragon_quant.infra.assets.db.latest_prep_fact_date",
+                   return_value=None), \
+             patch("dragon_quant.review_account.prep.run_prep") as run, \
+             redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main()
+        self.assertEqual(cm.exception.code, 1)
+        run.assert_not_called()
+        error = json.loads(buf.getvalue())["error"]
+        self.assertIn("可重算", error)
+        self.assertIn("辅助证据", error)
 
 
 class TestCliFactorBuildAll(unittest.TestCase):

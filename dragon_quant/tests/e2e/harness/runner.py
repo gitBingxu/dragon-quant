@@ -30,7 +30,7 @@ else:
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 INJECTION_DIR = REPO_ROOT / "dragon_quant" / "tests" / "e2e" / "injection"
-EXPECTED_PROVIDERS = ("tdx", "ths", "xueqiu", "tencent")
+EXPECTED_PROVIDERS = ("tdx", "ths", "tencent")
 PATH_OPTIONS = ("--out", "--target-dir", "--target_dir", "--config")
 BUSINESS_DB_FILES = ("dragon.db", "assets.db", "prep.db")
 CLOCK_MODES = ("runtime",)
@@ -379,7 +379,6 @@ def _validate_preflight(
         expected_classes = {
             "TdxProvider",
             "THSProvider",
-            "XueqiuProvider",
             "TencentProvider",
         }
         if set(marker.get("fake_classes") or []) != expected_classes:
@@ -693,16 +692,27 @@ def self_check() -> int:
         else:
             print("OK runtime clock active")
 
+        # 雪球 Cookie 链路已退役：cookie-fetch 是零 I/O 的弃用墓碑——
+        # 必须退出 0、打印本地弃用提示、不写 Cookie 文件、不访问网络/浏览器。
         cookie = run_cli(
             ["data", "cookie-fetch"],
             sandbox=sandbox,
             env_override={"DQ_E2E_COOKIE_FETCH": "ok"},
         )
         cookie_file = sandbox.data_dir / "cookies" / "xueqiu"
-        if cookie.returncode != 0 or not cookie_file.is_file():
-            failures.append(f"fake playwright cookie fetch failed: {cookie.stderr[-500:]}")
+        try:
+            cookie_payload = json.loads(cookie.stdout)
+        except Exception:  # noqa: BLE001 - 非 JSON 即契约破坏
+            cookie_payload = {}
+        if (cookie.returncode != 0
+                or cookie_file.exists()
+                or cookie_payload.get("deprecated") is not True):
+            failures.append(
+                f"cookie tombstone 行为不符（退出码/文件/提示）: "
+                f"rc={cookie.returncode} file={cookie_file.exists()} "
+                f"stdout={cookie.stdout[:200]!r} {cookie.stderr[-300:]}")
         else:
-            print("OK fake playwright cookie fetch")
+            print("OK cookie tombstone (no file, no network)")
     except Exception as exc:  # noqa: BLE001 - self-check reports every failure
         failures.append(f"{type(exc).__name__}: {exc}")
     finally:

@@ -27,6 +27,8 @@ from .gates import (
     GATE_BLOCKED,
     GATE_UNKNOWN,
     REASON_DATA_INSUFFICIENT,
+    REASON_MARKET_BUDGET_UNKNOWN,
+    REASON_MARKET_BUDGET_ZERO,
     REASON_NOT_MAINLINE,
     REASON_POSITION_BELOW_MIN_UNIT,
 )
@@ -192,6 +194,152 @@ def size_position(
         basis=basis, warnings=warnings)
 
 
+def _budget_trace(status: str, *, budget_pct: float | None,
+                  pre_sum_pct: float, scale_factor: float | None,
+                  final_sum_pct: float, reason_code: str | None = None) -> dict:
+    return {
+        "gate": "GB_market_budget",
+        "evaluated": True,
+        "passed": status in ("within_limit", "scaled"),
+        "reason_code": reason_code,
+        "detail": status,
+        "budget_pct": budget_pct,
+        "pre_budget_sum_pct": pre_sum_pct,
+        "scale_factor": scale_factor,
+        "final_sum_pct": final_sum_pct,
+    }
+
+
+def allocate_budget(
+    candidates: Any, budget_fraction: float | None,
+    config: ReviewConfig = CONFIG,
+) -> dict:
+    """市场总仓位预算统一分配（就地修改 dict 列表，纯函数，无 I/O）。
+
+    ``budget_fraction`` = ``sentiment.position_pct``（0–1 为总建仓预算上限）：
+
+    * ``> 0``：原单票建议合计超过上限才按统一比例缩减；每只仍走 floor step/min，
+      余额不强行分配；未超限保持原值（factor=1.0）。
+    * ``== 0``：原本可建仓的正仓位归 0/not_qualified（reason=market_budget_zero）；
+      原本已 0/unknown 的候选保留原原因。
+    * ``None``（未知）：原本正仓位转 unknown/null（reason=market_budget_unknown）；
+      原本已 0/unknown 的候选保留原状态。
+
+    返回预算执行报告（原始合计 / 缩放因子 / 最终合计 / 状态）。
+    """
+
+    rows = candidates if isinstance(candidates, list) else []
+    step = float(config.position_step_pct)
+    min_unit = float(config.position_min_pct)
+    positive = [
+        item for item in rows
+        if isinstance(item, dict) and (_num(item.get("position_pct")) or 0.0) > 0
+    ]
+    for item in rows:
+        if isinstance(item, dict):
+            item["position_pct_pre_budget"] = item.get("position_pct")
+            item["budget_scale_factor"] = 1.0
+    pre_sum = round(sum(float(item["position_pct"]) for item in positive), 2)
+
+    budget = _num(budget_fraction)
+    if budget is None or budget < 0:
+        for item in positive:
+            item["eligibility"] = ELIGIBILITY_UNKNOWN
+            item["position_pct"] = None
+            item["reason_code"] = REASON_MARKET_BUDGET_UNKNOWN
+            item["budget_scale_factor"] = None
+            item["position_budget_pct"] = None
+            item["gate_trace"] = list(item.get("gate_trace") or []) + [
+                _budget_trace("unknown", budget_pct=None, pre_sum_pct=pre_sum,
+                              scale_factor=None, final_sum_pct=0.0,
+                              reason_code=REASON_MARKET_BUDGET_UNKNOWN)]
+        return {
+            "status": "unknown",
+            "limit_pct": None,
+            "pre_budget_sum_pct": pre_sum,
+            "scale_factor": None,
+            "final_sum_pct": 0.0,
+            "unallocated_pct": None,
+        }
+
+    budget_pct = round(budget * 100.0, 2)
+    if budget_pct <= 0:
+        for item in positive:
+            item["eligibility"] = ELIGIBILITY_NOT_QUALIFIED
+            item["position_pct"] = 0.0
+            item["reason_code"] = REASON_MARKET_BUDGET_ZERO
+            item["budget_scale_factor"] = 0.0
+            item["position_budget_pct"] = budget_pct
+            item["gate_trace"] = list(item.get("gate_trace") or []) + [
+                _budget_trace("zero", budget_pct=budget_pct, pre_sum_pct=pre_sum,
+                              scale_factor=0.0, final_sum_pct=0.0,
+                              reason_code=REASON_MARKET_BUDGET_ZERO)]
+        return {
+            "status": "zero",
+            "limit_pct": budget_pct,
+            "pre_budget_sum_pct": pre_sum,
+            "scale_factor": 0.0,
+            "final_sum_pct": 0.0,
+            "unallocated_pct": budget_pct,
+        }
+
+    if pre_sum <= budget_pct or pre_sum <= 0:
+        for item in positive:
+            item["position_budget_pct"] = budget_pct
+            item["gate_trace"] = list(item.get("gate_trace") or []) + [
+                _budget_trace("within_limit", budget_pct=budget_pct,
+                              pre_sum_pct=pre_sum, scale_factor=1.0,
+                              final_sum_pct=pre_sum)]
+        return {
+            "status": "within_limit" if pre_sum > 0 else "no_positive_positions",
+            "limit_pct": budget_pct,
+            "pre_budget_sum_pct": pre_sum,
+            "scale_factor": 1.0,
+            "final_sum_pct": pre_sum,
+            "unallocated_pct": round(budget_pct - pre_sum, 2),
+        }
+
+    factor = budget_pct / pre_sum
+    final_sum = 0.0
+    for item in positive:
+        original = float(item["position_pct"])
+        scaled = _floor_to_step(original * factor, step)
+        item["budget_scale_factor"] = round(factor, 6)
+        item["position_budget_pct"] = budget_pct
+        basis = list(item.get("position_basis") or [])
+        basis.extend([
+            {"factor": "position_pct_pre_budget", "value": original},
+            {"factor": "market_budget_pct", "value": budget_pct},
+            {"factor": "budget_pre_budget_sum_pct", "value": pre_sum},
+            {"factor": "budget_scale_factor", "value": round(factor, 6)},
+        ])
+        if scaled < min_unit:
+            item["eligibility"] = ELIGIBILITY_NOT_QUALIFIED
+            item["position_pct"] = 0.0
+            item["reason_code"] = REASON_POSITION_BELOW_MIN_UNIT
+        else:
+            item["position_pct"] = scaled
+            final_sum += scaled
+        item["position_basis"] = basis
+        item["gate_trace"] = list(item.get("gate_trace") or []) + [
+            _budget_trace("scaled", budget_pct=budget_pct,
+                          pre_sum_pct=pre_sum, scale_factor=round(factor, 6),
+                          final_sum_pct=0.0)]
+    final_sum = round(final_sum, 2)
+    for item in positive:
+        trace = item.get("gate_trace") or []
+        if trace and isinstance(trace[-1], dict) and trace[-1].get("gate") == "GB_market_budget":
+            trace[-1]["final_sum_pct"] = final_sum
+    return {
+        "status": "scaled",
+        "limit_pct": budget_pct,
+        "pre_budget_sum_pct": pre_sum,
+        "scale_factor": round(factor, 6),
+        "final_sum_pct": final_sum,
+        "unallocated_pct": round(budget_pct - final_sum, 2),
+    }
+
+
 def portfolio_summary(
     candidates: Any, config: ReviewConfig = CONFIG
 ) -> dict:
@@ -217,4 +365,4 @@ def portfolio_summary(
     }
 
 
-__all__ = ["portfolio_summary", "size_position"]
+__all__ = ["allocate_budget", "portfolio_summary", "size_position"]

@@ -5,7 +5,7 @@ Only stdlib; this module imports no application code.  It is *fixture data*:
 * :func:`dragon_db_seed` builds the ``dragon.db`` spec (``scans_v2`` /
   ``scan_stocks_v2`` / ``vpa_analysis``) that ``factor build`` migrates;
 * :func:`scenario_payload` builds ``scenario_factor.json`` — the fake
-  provider responses for the xueqiu daily-K path used by ``factor eval`` and
+  provider responses for the TDX daily-K path used by ``factor eval`` and
   the TDX finance/calendar path used by ``factor fin *`` / fin-factor build.
 
 The generated JSON file (``scenario_factor.json``) is the source of truth for
@@ -247,16 +247,8 @@ def scenario_payload() -> dict:
     calendar = sb.calendar_bars()
     return {
         "providers": {
-            "xueqiu": {
-                "get_kline": {
-                    "by_code": {
-                        **eval_bars(),
-                        "SH000001": calendar,
-                    }
-                }
-            },
             "tdx": {
-                "get_kline": {"by_code": {"SH000001": calendar}},
+                "get_kline": {"by_code": {**eval_bars(), "SH000001": calendar}},
                 "get_financial_files": [{
                     "filename": FIN_FILENAME,
                     "md5": FIN_MD5,
@@ -331,7 +323,7 @@ def _vpa_rows() -> list[dict]:
             "trade_date": TODAY,
             "code": code,
             "name": NAMES[CODES.index(code)],
-            "source": "xueqiu",
+            "source": "tdx",
             "health_score": VPA_HEALTH[code],
             "signal": "healthy",
             "summary": f"{code} summary",
@@ -344,7 +336,7 @@ def _vpa_rows() -> list[dict]:
         "trade_date": TODAY,
         "code": VPA_BACKFILLED["code"],
         "name": NAMES[CODES.index(VPA_BACKFILLED["code"])],
-        "source": "xueqiu",
+        "source": "tdx",
         "health_score": VPA_BACKFILLED["health_score"],
         "signal": "healthy",
         "summary": "cross-day backfill",

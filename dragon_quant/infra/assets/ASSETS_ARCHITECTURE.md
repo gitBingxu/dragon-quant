@@ -8,7 +8,7 @@
 ```mermaid
 flowchart TB
     subgraph Internet["互联网数据源"]
-        NET["TDX / 同花顺 / 雪球 / 腾讯 / 财联社 / 巨潮"]
+        NET["TDX / 同花顺 / 腾讯 / 财联社 / 巨潮"]
     end
 
     subgraph Modules["功能模块"]

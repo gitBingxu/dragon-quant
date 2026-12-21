@@ -113,7 +113,7 @@ class TestAnalyzeFallback(unittest.TestCase):
         # 通过 monkeypatch get_kline 返回过短数据
         import dragon_quant.infra.provider.data as data
         orig = data.get_kline
-        data.get_kline = lambda code, source="xueqiu", days=20: []
+        data.get_kline = lambda code, source="tdx", days=20: []
         try:
             rep = analyze("000001")
             self.assertTrue(rep.fallback)

@@ -382,7 +382,7 @@ def test_d3_kline_sources_and_empty_result():
 # ─── D4 minute ──────────────────────────────────────────────────────────────
 
 
-def test_d4_minute_xueqiu_and_tencent_bars():
+def test_d4_minute_tdx_and_tencent_bars():
     expected = golden("data.json")
     with sandbox("d4") as box:
         xq = run_local(box, ["data", "minute", "--code", "600010"])
@@ -433,40 +433,38 @@ def test_d6_batch_quote_prints_every_code_in_one_call():
         assert_no_business_side_effects(box)
 
 
-# ─── D7 cookie status ───────────────────────────────────────────────────────
-
-
-def test_d7_cookie_status_empty_and_present():
-    expected = golden("data.json")["cookie_status_empty"]
+# ─── D7/D8/D9 Cookie 弃用墓碑（雪球链路已退役，零 I/O） ────────────────────
+def test_d7_cookie_status_is_a_zero_io_deprecation_tombstone():
+    """cookie-status 只报本地弃用提示：不读写 Cookie 文件，也不访问网络。"""
+    expected = golden("data.json")["cookie_status"]
     with sandbox("d7-empty") as box:
         result = run_local(box, ["data", "cookie-status"])
         assert_exit(result, 0)
         assert json.loads(result.stdout) == expected
         assert transport_methods(box) == []
+        assert not (box.data_dir / "cookies" / "xueqiu").exists()
 
     with sandbox("d7") as box:
+        # 历史 Cookie 文件保留原状：既不读取，也不删除/迁移。
         cookie = box.data_dir / "cookies" / "xueqiu"
         cookie.parent.mkdir(parents=True, exist_ok=True)
         cookie.write_text("xq_a_token=synthetic; u=1", encoding="utf-8")
         result = run_local(box, ["data", "cookie-status"])
         assert_exit(result, 0)
-        assert json.loads(result.stdout) == {
-            "xueqiu": {"ok": True, "length": len("xq_a_token=synthetic; u=1")}}
+        assert json.loads(result.stdout) == expected
         assert cookie.read_text(encoding="utf-8") == "xq_a_token=synthetic; u=1"
 
 
-# ─── D8 cookie set ──────────────────────────────────────────────────────────
-
-
-def test_d8_cookie_set_writes_only_the_temporary_cookie_file():
+def test_d8_cookie_set_never_writes_or_echoes_credentials():
+    """cookie-set 不回显传入凭据、不落盘（解析节点与 --cookie 契约保留）。"""
     with sandbox("d8") as box:
-        result = run_local(
-            box, ["data", "cookie-set", "--cookie", "xq_a_token=abc; u=1"])
+        secret = "xq_a_token=abc; u=1"
+        result = run_local(box, ["data", "cookie-set", "--cookie", secret])
         assert_exit(result, 0)
-        cookie = box.data_dir / "cookies" / "xueqiu"
-        assert result.stdout == f"✅ 雪球 Cookie -> {cookie}\n"
-        assert cookie.read_text(encoding="utf-8") == "xq_a_token=abc; u=1"
-        assert box.root in cookie.resolve().parents
+        assert "已弃用" in result.stdout
+        assert "xq_a_token" not in result.stdout
+        assert "abc" not in result.stdout
+        assert not (box.data_dir / "cookies" / "xueqiu").exists()
         assert transport_methods(box) == []
 
         missing = run_local(box, ["data", "cookie-set"])
@@ -475,53 +473,34 @@ def test_d8_cookie_set_writes_only_the_temporary_cookie_file():
         assert "--cookie" in missing.stderr
 
 
-# ─── D9 cookie fetch (fake playwright) ─────────────────────────────────────
-
-
-def test_d9_cookie_fetch_success_writes_temp_cookie_via_fake_playwright():
+def test_d9_cookie_fetch_never_opens_a_browser_or_touches_network():
+    """cookie-fetch 是零 I/O 墓碑：不启动 playwright、不发请求、不写文件。"""
     with sandbox("d9-ok") as box:
         result = run_local(box, ["data", "cookie-fetch"],
                            env={"DQ_E2E_COOKIE_FETCH": "ok"})
         assert_exit(result, 0)
         assert result.stderr == ""
-        cookie = box.data_dir / "cookies" / "xueqiu"
-        assert cookie.read_text(encoding="utf-8") == (
-            "xq_a_token=e2e-synthetic-token; u=e2e-synthetic-user")
-        lines = result.stdout.splitlines()
-        assert lines[0] == f"✅ 雪球 Cookie -> {cookie}"
-        assert json.loads("\n".join(lines[1:])) == {
-            "xueqiu": {"ok": True, "length": 52}}
-        gotos = [record for record in call_records(box)
-                 if record["method"] == "page.goto"]
-        assert [record["url"] for record in gotos] == ["https://xueqiu.com/"]
-
-
-def test_d9_cookie_fetch_empty_and_error_never_write():
-    with sandbox("d9-empty") as box:
-        result = run_local(box, ["data", "cookie-fetch"],
-                           env={"DQ_E2E_COOKIE_FETCH": "empty"})
-        assert_exit(result, 0)
-        assert "⚠️ 雪球 Cookie 获取失败" in result.stdout
-        assert json_tail(result.stdout) == {
-            "xueqiu": {"ok": False, "length": 0}}
+        assert json.loads(result.stdout) == golden("data.json")["cookie_status"]
         assert not (box.data_dir / "cookies" / "xueqiu").exists()
-        assert [record["method"] for record in call_records(box)
-                if record["method"] == "context.cookies"] == ["context.cookies"]
+        methods = {record["method"] for record in call_records(box)}
+        # `DQ_E2E_COOKIE_FETCH=ok` 也不再触发 fake playwright。
+        assert not methods & {
+            "chromium.launch", "browser.new_context",
+            "page.goto", "context.cookies"}
+        assert transport_methods(box) == []
 
-    with sandbox("d9-error") as box:
-        result = run_local(box, ["data", "cookie-fetch"],
-                           env={"DQ_E2E_COOKIE_FETCH": "error"})
-        assert_exit(result, 0)
-        assert "❌ E2E fake playwright failure" in result.stderr
-        assert json.loads(result.stdout) == {
-            "xueqiu": {"ok": False, "length": 0}}
-        assert not (box.data_dir / "cookies" / "xueqiu").exists()
-        launches = [record for record in call_records(box)
-                    if record["method"] == "chromium.launch"]
-        assert len(launches) == 1
-        # The fake abort happens before any browser context exists.
-        assert not any(record["method"] == "browser.new_context"
-                       for record in call_records(box))
+
+def test_d9_cookie_fetch_ignores_failure_modes_without_io():
+    """空/失败模式同样零 I/O：不报错、不落盘、不触网。"""
+    for mode in ("empty", "error"):
+        with sandbox(f"d9-{mode}") as box:
+            result = run_local(box, ["data", "cookie-fetch"],
+                               env={"DQ_E2E_COOKIE_FETCH": mode})
+            assert_exit(result, 0)
+            assert result.stderr == ""
+            assert json.loads(result.stdout) == golden("data.json")["cookie_status"]
+            assert not (box.data_dir / "cookies" / "xueqiu").exists()
+            assert transport_methods(box) == []
 
 
 # ─── D10 group without action ───────────────────────────────────────────────

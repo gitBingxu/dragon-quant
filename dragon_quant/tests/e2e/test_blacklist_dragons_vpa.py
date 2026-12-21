@@ -255,7 +255,7 @@ def test_v1_vpa_success_renders_report_and_persists_row():
         assert row["trade_date"] == "2026-09-11"
         assert row["code"] == "600001"
         assert row["name"] == ""
-        assert row["source"] == "xueqiu"
+        assert row["source"] == "tdx"
         assert floats_close(row["health_score"], expected["health_score"], rel=0, abs_tol=1e-12)
         assert row["signal"] == expected["signal"]
         assert row["summary"] == expected["summary"]

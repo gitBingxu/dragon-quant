@@ -31,7 +31,7 @@ COLLECT_KEYS = [
     "days_ignored", "lookback_dates", "candidate_codes", "saved_count", "saved",
     "empty", "failed", "quote", "quote_missing", "asset_read_error",
     "scored_count", "snapshot_saved_count", "snapshot_ok", "snapshot_skipped",
-    "snapshot_error", "snapshots", "strategy_context",
+    "snapshot_error", "snapshots", "opening_prints", "strategy_context",
 ]
 EMPTY_KEYS = [
     "ok", "mode", "trade_date", "source", "pool_source", "fallback_reason",
@@ -44,7 +44,7 @@ RECOMPUTE_KEYS = [
     "ok", "mode", "trade_date", "source", "asset_count", "usable_count",
     "skipped_empty", "quote_missing", "scored_count", "snapshot_saved_count",
     "snapshot_ok", "snapshot_skipped", "snapshot_error", "failed", "snapshots",
-    "strategy_context",
+    "opening_prints", "strategy_context",
 ]
 SNAPSHOT_KEYS = [
     "ok", "mode", "trade_date", "source", "from_cache", "pool_source",
@@ -52,7 +52,8 @@ SNAPSHOT_KEYS = [
     "recommended_count", "days_ignored", "lookback_dates", "candidate_codes",
     "saved_count", "saved", "empty", "failed", "quote", "quote_missing",
     "asset_read_error", "scored_count", "snapshot_saved_count", "snapshot_ok",
-    "snapshot_skipped", "snapshot_error", "snapshots", "strategy_context",
+    "snapshot_skipped", "snapshot_error", "snapshots", "opening_prints",
+    "strategy_context",
 ]
 
 
@@ -389,6 +390,13 @@ class TestRecomputeContract(unittest.TestCase):
             stack.enter_context(patch(
                 "dragon_quant.infra.assets.db.list_auction_history",
                 return_value={}))
+            stack.enter_context(patch(
+                "dragon_quant.infra.assets.db.list_auction_snapshots",
+                return_value=[
+                    {"code": "600001", "created_at": "2026-10-20 09:26:00"},
+                    {"code": "600002", "created_at": "2026-10-21 10:00:00",
+                     "reconstructed": {"original_created_at": "2026-10-20 09:27:00"}},
+                ]))
             replace = stack.enter_context(patch(
                 "dragon_quant.infra.assets.db.replace_auction_snapshots",
                 return_value=2))
@@ -403,6 +411,12 @@ class TestRecomputeContract(unittest.TestCase):
         get_auction.assert_not_called()
         batch.assert_not_called()
         replace.assert_called_once()
+        written = replace.call_args.args[1]
+        self.assertEqual(written["600001"]["reconstructed"]["original_created_at"],
+                         "2026-10-20 09:26:00")
+        self.assertEqual(written["600002"]["reconstructed"]["original_created_at"],
+                         "2026-10-20 09:27:00")
+        self.assertTrue(written["600002"]["reconstructed"]["retrospective"])
         self.assertEqual(outcome.exit_code, 0)
         self.assertEqual(outcome.mode, "recompute")
         self.assertEqual(list(outcome.payload), RECOMPUTE_KEYS)

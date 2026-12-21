@@ -329,8 +329,10 @@ class _FakeProvider:
             for item in _require_list(payload, "get_sector_5min_kline")
         ]
 
-    def get_kline(self, code: str, days: int = 20):  # type: ignore[no-untyped-def]
-        payload = _respond(self.provider, "get_kline", code=code, days=days)
+    def get_kline(self, code: str, days: int = 20,
+                  fq_type: Optional[str] = None):  # type: ignore[no-untyped-def]
+        payload = _respond(self.provider, "get_kline", code=code, days=days,
+                           fq_type=fq_type)
         return [
             _build("KBar", item, _KBAR_DEFAULTS)
             for item in _require_list(payload, "get_kline")
@@ -443,6 +445,19 @@ class TdxProvider(_FakeProvider):
             for item in _require_list(payload, "get_minute_kline")
         ]
 
+    def get_5min_kline_for(self, code: str, target_ts: int,
+                           bars_before: int = 48, bars_after: int = 96,
+                           fq_type: str = "after"):  # type: ignore[no-untyped-def]
+        payload = _respond(
+            self.provider, "get_5min_kline_for",
+            code=code, target_ts=target_ts, bars_before=bars_before,
+            bars_after=bars_after, fq_type=fq_type,
+        )
+        return [
+            _build("KBar", item, _KBAR_DEFAULTS)
+            for item in _require_list(payload, "get_5min_kline_for")
+        ]
+
     def batch_get_quotes(self, codes: list[str]):  # type: ignore[no-untyped-def]
         payload = _respond(self.provider, "batch_get_quotes", codes=codes)
         return [
@@ -491,6 +506,20 @@ class TdxProvider(_FakeProvider):
         if payload is None:
             return None
         return _require_dict(payload, "get_auction_snapshot")
+
+    def get_opening_print(self, code: str, trade_date: str, *,
+                          count: int = 10000,
+                          retrieved_at: str | None = None,
+                          max_pages: int = 3) -> dict:
+        # E2E 假 provider 不制造真实 09:25 成交证据（离线无该数据）；返回显式
+        # 缺失状态，不触发 scenario 未声明方法错误。
+        return {
+            "schema_version": 1, "trade_date": trade_date, "code": code,
+            "time": None, "price": None, "lots": None, "amount": None,
+            "source": "tdx_transactions",
+            "retrieved_at": retrieved_at or f"{trade_date}T16:40:00+08:00",
+            "status": "missing", "reason": "fake_provider_no_opening_print",
+        }
 
     def get_5min_kline_for_date(self, code: str, date: str):  # type: ignore[no-untyped-def]
         payload = _respond(
@@ -587,64 +616,6 @@ class THSProvider(_FakeProvider):
         return _require_dict(payload, "get_block_top")
 
 
-class XueqiuProvider(_FakeProvider):
-    provider = "xueqiu"
-
-    @property
-    def name(self) -> str:
-        return "xueqiu"
-
-    def get_kline(self, code: str, days: int = 20,
-                  fq_type: str = "after"):  # type: ignore[no-untyped-def]
-        payload = _respond(
-            self.provider, "get_kline", code=code, days=days, fq_type=fq_type
-        )
-        return [
-            _build("KBar", item, _KBAR_DEFAULTS)
-            for item in _require_list(payload, "get_kline")
-        ]
-
-    def get_5min_kline_for(self, code: str, target_ts: int,
-                           bars_before: int = 48, bars_after: int = 96,
-                           fq_type: str = "after"):  # type: ignore[no-untyped-def]
-        payload = _respond(
-            self.provider, "get_5min_kline_for",
-            code=code, target_ts=target_ts, bars_before=bars_before,
-            bars_after=bars_after, fq_type=fq_type,
-        )
-        return [
-            _build("KBar", item, _KBAR_DEFAULTS)
-            for item in _require_list(payload, "get_5min_kline_for")
-        ]
-
-    def get_minute_kline(self, code: str):  # type: ignore[no-untyped-def]
-        payload = _respond(self.provider, "get_minute_kline", code=code)
-        return [
-            _build("KBar", item, _KBAR_DEFAULTS)
-            for item in _require_list(payload, "get_minute_kline")
-        ]
-
-    def get_macro_quotes(self, specs: list, trade_date: str) -> dict[str, dict]:
-        payload = _respond(
-            self.provider, "get_macro_quotes", specs=specs, trade_date=trade_date
-        )
-        return _require_dict(payload, "get_macro_quotes")
-
-    def get_sector_ranking(self, asc: bool = False,
-                           category: str = "hy"):  # type: ignore[no-untyped-def]
-        raise NotImplementedError("雪球不提供板块排行")
-
-    def get_sector_components(self, sector_code: str, page: int = 1,
-                              all_pages: bool = False,
-                              page_size: int = 50,
-                              category: str = "hy"):  # type: ignore[no-untyped-def]
-        raise NotImplementedError("雪球不提供板块成分股")
-
-    def get_sector_5min_kline(self, sector_code: str, bars: int = 100,
-                              category: str = "hy"):  # type: ignore[no-untyped-def]
-        raise NotImplementedError("雪球不提供板块 K 线")
-
-
 class TencentProvider(_FakeProvider):
     provider = "tencent"
 
@@ -690,7 +661,6 @@ class TencentProvider(_FakeProvider):
 PROVIDER_CLASSES = {
     "tdx": TdxProvider,
     "ths": THSProvider,
-    "xueqiu": XueqiuProvider,
     "tencent": TencentProvider,
 }
 

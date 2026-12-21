@@ -43,8 +43,8 @@ _ERR_RESULT_END = "回测快照终点（{actual}）晚于请求结束日（{expe
 _ERR_PERSIST_SNAPSHOT_END = "回测快照终点（{actual}）与结束日期（{expected}）不一致，拒绝落库"
 
 
-def _xueqiu_from_services(services):
-    """可选 M2 装配注入：取出 bundle 的雪球 provider；无注入返回 None。
+def _kline_provider_from_services(services):
+    """可选 M2 装配注入：取出 bundle 的 K 线 provider（tdx）；无注入返回 None。
 
     None 表示沿用 ``AccountSimulator`` → ``MarketData`` 的既有默认构造，
     旧调用与 ``MarketData(provider=...)`` / provider patch 行为不变。
@@ -54,7 +54,7 @@ def _xueqiu_from_services(services):
     bundle = getattr(services, "providers", None)
     if bundle is None:
         return None
-    return bundle.xueqiu
+    return bundle.tdx
 
 
 def _factor_reader_factory(required_names, versions):
@@ -142,8 +142,8 @@ def run_review_account(date_from: str,
     """运行账户级交易模拟并持久化结果。
 
     ``services`` 为可选 M2 装配注入口：传入且其 ``providers`` 非空时，K 线
-    加载使用 ``services.providers.xueqiu``；不传时保持原有 ``XueqiuProvider()``
-    构造路径。策略、成交、候选池、信号与输出不变。
+    加载使用 ``services.providers.tdx``（TDX，无 Cookie）；不传时保持原有
+    ``TdxProvider()`` 构造路径。策略、成交、候选池、信号与输出不变。
 
     ``selection`` 为 workspace 策略选择（:class:`dragon_quant.workspace.StrategySelection`）；
     省略时逐位复用内建规则（旧行为不变）。
@@ -160,7 +160,7 @@ def run_review_account(date_from: str,
                                     "strategy_name": strategy_name, "initial_cash": initial_cash})
     runtime, resolver, strategy_ref = _build_strategy_runtime(
         selection, cfg, use_worker=use_worker)
-    sim = AccountSimulator(cfg, provider=_xueqiu_from_services(services),
+    sim = AccountSimulator(cfg, provider=_kline_provider_from_services(services),
                            runtime=runtime, runtime_resolver=resolver)
     try:
         result = sim.run(date_from, date_to)
@@ -266,7 +266,7 @@ def run_incremental_review_account(base_run_id: int, *,
     closed_rows = account_store.query_review_account_closed_positions(base_run_id)
     seed = restore_incremental_seed(base, snapshots, closed_rows)
 
-    data = MarketData(provider=_xueqiu_from_services(services))
+    data = MarketData(provider=_kline_provider_from_services(services))
     date_from, date_to = resolve_incremental_window(data, cfg, base["date_to"])
     runtime, resolver, strategy_ref = _runtime_from_frozen_ref(base, cfg, use_worker=use_worker)
 

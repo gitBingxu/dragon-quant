@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import timedelta, timezone
+
+from dragon_quant.infra import clock
 from dragon_quant.review_account.auction.context import build_strategy_context
 from dragon_quant.review_account.auction.dates import _parse_auction_date, _today
 from dragon_quant.review_account.auction.scoring import evaluate_batch
@@ -81,8 +84,42 @@ def run_auction_recompute(raw_date: str, *, services=None,
     except Exception:
         history = {}
 
+    # 真实 opening print 只读存量证据（零网络；缓存命中/重算不触网）。
+    opening_by_code: dict = {}
+    opening_report: dict = {}
+    try:
+        from dragon_quant.review_account import opening_evidence as oe
+
+        codes = [asset["code"] for asset in usable]
+        local_days = oe.local_trade_dates()
+        prior = oe.strict_prior_trade_dates(trade_date, local_days, 5)
+        official = {
+            asset["code"]: getattr(asset.get("quote"), "open_px", None)
+            for asset in usable
+        }
+        opening_by_code = oe.ratios_for_codes(
+            trade_date, codes, prior, official_open_by_code=official,
+            calendar=local_days, calendar_authoritative=False)
+        opening_report = {
+            "prior_trade_dates": prior,
+            "coverage": oe.coverage_summary(opening_by_code),
+        }
+    except Exception:
+        opening_by_code = {}
+        opening_report = {"degraded": ["opening_print_recompute_failed"]}
+    # 历史重算回顾 provenance：报告与快照共享实际重算时间。
+    opening_report["reconstructed"] = {
+        "at": clock.now(timezone(timedelta(hours=8))).isoformat(
+            timespec="seconds"),
+        "reason": "auction_recompute",
+        "retrospective": True,
+        "source": "local_assets",
+        "conditions": "zero_network_historical_replay",
+    }
+
     payloads, score_failures, summaries, evaluations = evaluate_batch(
-        usable, history=history, names=names)
+        usable, history=history, names=names,
+        opening_by_code=opening_by_code)
     failed.extend(score_failures)
     if not payloads:
         return AuctionOutcome.error(
@@ -92,6 +129,20 @@ def run_auction_recompute(raw_date: str, *, services=None,
              "failed": failed, "error": "全部评分/序列化失败，快照未写入"})
 
     try:
+        previous = {
+            row["code"]: row for row in assets_db.list_auction_snapshots(
+                trade_date, source="v2", with_meta=True, readonly=True)
+        }
+        for code, analysis in payloads.items():
+            old = previous.get(code, {})
+            old_reconstruction = old.get("reconstructed")
+            original_created_at = (
+                old_reconstruction.get("original_created_at")
+                if isinstance(old_reconstruction, dict) else old.get("created_at"))
+            analysis["reconstructed"] = {
+                **opening_report["reconstructed"],
+                "original_created_at": original_created_at,
+            }
         saved = assets_db.replace_auction_snapshots(trade_date, payloads, source="v2")
     except Exception as exc:
         return AuctionOutcome.error(
@@ -114,6 +165,7 @@ def run_auction_recompute(raw_date: str, *, services=None,
         "snapshot_error": None,
         "failed": failed,
         "snapshots": [summaries[c] for c in sorted(summaries)],
+        "opening_prints": opening_report,
         "strategy_context": build_strategy_context(
             trade_date, mode="recompute", evaluations=evaluations, names=names,
             failed=failed, empty=skipped_empty),

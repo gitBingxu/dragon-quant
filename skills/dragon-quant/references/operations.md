@@ -4,7 +4,7 @@
 
 ## 单能力 vs 每日复合
 
-- **单能力**：用户点名一个能力（例如“扫一下今天真龙”），只执行该能力并在报告后结束。**不隐式**追加 `prep`、`factor build` 或其他写操作，也不自动执行“下一步建议”。
+- **单能力**：用户点名一个能力（例如“扫一下今天真龙”），只执行该能力并在报告后结束。**不隐式**追加 `prep`、`factor build` 或其他写操作，也不自动执行“下一步建议”。允许必要的同 T T0 证据读回：`auction` 后按 `references/reports.md` 跑一次 `premarket --date T --json`（只读）做冻结计划 join，不另跑 `prep`、不重采、不构建因子。
 - **每日复合**：**只有用户明确**说“每日全流程 / 每日量化入库 / 今天全套”时才启用；否则一律按单能力处理。
 - **开发任务**：用户明确要求写/改 workspace 策略或用户因子时，源码编辑、`workspace.json` 登记、因子 build、回测与（明确要求的）策略切换属于同一任务范围，连续完成，不逐文件、逐步确认；越界或用户撤回才补确认。
 - 跨时点无法在同一 session 完成的部分，只输出“下一阶段待执行”，**不自动执行**，不做后台调度；需要无人值守时按 `references/schedule.md` 生成定时配置交用户安装。
@@ -16,7 +16,7 @@
    读回**同一条扫描记录**核验原始候选与 `scan_id`。
 3. 需要「新增回测池」时另跑 `dragon-quant dragons --date D --true-only`：它经过 5 日去重，
    只能报“新增回测池 N 只”，**不能**用其数量解释“当日只有 N 只真龙”，也不是本次扫描原始名单。
-4. 用户明确要求复盘时：`dragon-quant prep --json`（当日 ≥16:40），默认一屏简报；用户要求完整报告时按 `references/reports.md` 九段模板交付。
+4. 用户明确要求复盘时：`dragon-quant prep --json`（当日 ≥16:40），默认按 `references/reports.md` 固定四段日常报告交付；用户要求完整报告时 = 同一四段骨架 + 诊断明细。
 5. 用户明确要求入库时：按下方“因子入库”执行三组 `--only` 构建与读回。
 
 ## 次日盘前 session（交易日 ≥09:25）
@@ -25,7 +25,7 @@
 2. **09:25 前**：只出无竞价版；结尾主动建议「09:25 后先运行 `auction` 采集竞价终态，再重新生成盘前预案」。
 3. **09:25 后**：先跑 `premarket` 检查竞价状态；`ready / partial` 直接生成；缺失 / 不可用时**主动建议**运行 `dragon-quant auction --json`（T1，会写 assets.db），给出确认话术；只有用户明确授权该动作后才执行；成功后重跑 `premarket`，再生成最终预案。用户拒绝或自行执行 → 无竞价版并写明「竞价缺失」。
 4. 不自动运行 `auction`、不自动加 `--force`、不用 `--force` 绕过 09:25 门禁。
-5. 默认一屏简报，完整报告按 `references/reports.md` 七段模板交付；**09:30 后运行仍读取/采集 09:25 终态**，正常生成竞价强度报告，标注实际运行时点与缓存状态。
+5. 用户要求竞价报告时按 `references/reports.md` 固定四段交付；独立盘前预案仍用 `references/premarket.md`。**09:30 后运行仍读取/采集 09:25 终态**，正常生成竞价强度报告，标注实际运行时点与缓存状态。`auction --json` 后必须对同 T 执行 T0 `premarket --date T --json` 做冻结计划 join 与血缘校验（见 `references/reports.md`）；不另跑 `prep`、不强制重采、不触发因子构建。
 6. 只有用户明确提出“竞价因子入库 / 每日量化入库”时，才继续构建 auction 组；单能力 `auction` 到报告结束。
 
 ## 十一类 workflow
@@ -61,15 +61,16 @@
 
 1. 确认“今天”还是“历史/某天”：今天当日 ≥16:40 才可；历史用 `--date D`，不受当日门禁。
 2. 执行 `prep --json`；校验 `trade_date` 与目标一致、`strategy_context.context_version`、`data_quality` 缺失项。
-3. 默认一屏简报（结果/风险/缺失/下一验证时点）；完整九段报告按需生成。
-4. `strategy_context` 缺失或版本不认识时，只输出旧摘要并说明无法给出条件化策略，不拼凑阈值/仓位。
+3. 默认按 `references/reports.md` 固定四段交付（今日市场主线 / 下一交易日建议总仓位 / 下一交易日关注股票 / 次日验证及主要风险）；完整报告 = 同一骨架 + 诊断明细。
+4. `strategy_context` 缺失或版本不认识时，保留四段，用旧摘要中的已知事实填写并说明无法给出条件化策略，不拼凑阈值/仓位。
 
 ### 5. 集合竞价
 
 1. 当日 ≥09:25 才运行；09:25 前说明数据尚未形成。
 2. 执行 `auction --json`；校验 `mode/source/pool_source/fallback_reason/from_cache/data_quality/validation_status`。
 3. **09:30 后仍可运行**：读取/采集的仍是 09:25 终态，正常生成竞价报告并标注实际运行时点与缓存状态；只有额外加入的 09:30 后行情观察才归“开盘后验证”，不得倒填为竞价事实。
-4. 默认一屏简报；完整七段报告按需生成；`empty`/`failed`/`unavailable`/`unverified` 都不等于看空。
+4. 默认按 `references/reports.md` 固定四段交付（今日条件建仓建议 / 昨日关注股预期兑现对照 / 近五个交易日龙头竞价强度榜 / 开盘确认与风险）；完整报告 = 同一骨架 + 诊断明细；`empty`/`failed`/`unavailable`/`unverified` 都不等于看空。
+5. `auction --json` 后必须跑同 T 的 T0 `premarket --date T --json`（叶子能力探测）做冻结计划 join：校验 `trade_date`、`prep_snapshot_date` 与 `premarket.prep.trade_date`、`proven_gap`、`plan_usable`；矛盾/缺口/不可用/缺快照时不宣称条件建仓；保留本次真实 `failed`/`empty`/`snapshot_error`，不拿旧缓存冒充。只读失败只降级并保留竞价事实，不另跑 `prep`、不强制重采、不触发因子构建。
 
 ### 6. 因子入库
 

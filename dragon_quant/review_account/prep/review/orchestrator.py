@@ -32,7 +32,10 @@ from .market import compute_market_state
 from .pool import derive_anchors, derive_pool_codes
 from .roles import assign_roles
 from .scoring import score_candidate
-from .sizing import portfolio_summary, size_position
+from .sizing import allocate_budget, portfolio_summary, size_position
+
+# 未传入预算（独立纯函数调用/旧调用方）→ 不做预算分配；显式 None 才是「预算未知」。
+_BUDGET_UNSET = object()
 
 # 复盘分快照版本（config 之外的算法契约版本，便于回放时区分实现代次）。
 REVIEW_VERSION = "review_v1"
@@ -224,6 +227,49 @@ def _role_blocks(
         })
         blocks.append(block)
     return blocks
+
+
+def _role_map_from_assignments(
+    mainlines: list[dict], assignments: Mapping[str, Mapping[str, Any]],
+    detail_codes: set[str],
+) -> None:
+    """用唯一一次归一角色结果重写主线 ``role_map`` 与观察标注。
+
+    ``role_map`` 与 review_candidates 的 role 来自同一份 assignments，杜绝冲突；
+    主线角色不在详细池（截断/未入池）时仅作观察留痕，不强行变成推荐。
+    """
+
+    for item in mainlines:
+        board = item.get("board_name")
+        entries = sorted(
+            (
+                (
+                    record.get("intra_board_rank") or 10**9,
+                    record.get("role") or "",
+                    code,
+                )
+                for code, record in assignments.items()
+                if record.get("role")
+                and isinstance(record.get("mainline"), dict)
+                and record["mainline"].get("board_name") == board
+            ),
+            key=lambda entry: (entry[0], entry[1], entry[2]),
+        )
+        role_map: dict[str, str] = {}
+        observations: list[dict] = []
+        for _, role, code in entries:
+            first = role_map.setdefault(role, code)
+            if code not in detail_codes:
+                observations.append({
+                    "code": code,
+                    "role": role,
+                    "in_detail_pool": False,
+                    "observed_via": "mainline_role_map",
+                    "reason": "outside_detail_pool",
+                    "is_role_map_primary": first == code,
+                })
+        item["role_map"] = role_map
+        item["role_observations"] = observations
 
 
 def _role_source_rows(
@@ -476,6 +522,10 @@ def _prev_audit(prev: dict | None, prev_meta: Mapping[str, Any] | None) -> dict:
             "snapshot_missing": "prev_snapshot_missing",
             "missing": "prev_mainlines_missing",
         }.get(status, f"prev_{status}"))
+    rejected = meta.get("rejected_reason")
+    if isinstance(rejected, str) and rejected:
+        degraded.append(rejected)
+        status = "rejected"
     return {
         "snapshot_date": snapshot_date if isinstance(snapshot_date, str) else None,
         "snapshot_version": (snapshot_version
@@ -492,6 +542,7 @@ def compute_review(
     config: ReviewConfig = CONFIG,
     prev: dict | None = None,
     prev_meta: Mapping[str, Any] | None = None,
+    position_budget: Any = _BUDGET_UNSET,
 ) -> dict:
     """资产 → ``review`` / ``review_candidates``（纯函数）。
 
@@ -501,28 +552,32 @@ def compute_review(
     """
 
     source = assets if isinstance(assets, dict) else {}
+    pool_rows = _list_of_dicts(_as_dict(source.get("ths_limit_up_pool")).get("rows"))
+    quotes = _as_dict(_as_dict(source.get("fund_flow")).get("quotes"))
+    # 归一化角色输入行只生成一次：mainline role_map 与 review 角色共用同口径。
+    role_rows = _role_source_rows(pool_rows, quotes)
     market = compute_market_state(source, prev, config)
-    mainlines = compute_mainlines(source, prev, config, prev_meta=prev_meta)
+    mainlines = compute_mainlines(
+        source, prev, config, prev_meta=prev_meta, role_rows=role_rows)
     mainlines_available = bool(mainlines)
 
     pool = derive_pool_codes(source, config)
     pool_codes: list[str] = list(pool["codes"])
     anchors = derive_anchors(source)
 
-    pool_rows = _list_of_dicts(_as_dict(source.get("ths_limit_up_pool")).get("rows"))
     pool_by_code = {
         row["code"]: row for row in pool_rows if isinstance(row.get("code"), str)
     }
-    quotes = _as_dict(_as_dict(source.get("fund_flow")).get("quotes"))
     announcement_items = _as_dict(
         _as_dict(source.get("cninfo_announcements")).get("items"))
     daily_rows = _as_dict(_as_dict(source.get("stock_daily")).get("rows"))
 
     roles = assign_roles(
-        _role_source_rows(pool_rows, quotes),
+        role_rows,
         _role_blocks(source, mainlines, config),
         config,
     )
+    _role_map_from_assignments(mainlines, roles, set(pool_codes))
     legacy_by_code = _candidate_legacy(source)
 
     degraded: list[str] = []
@@ -647,7 +702,16 @@ def compute_review(
             str(item.get("code") or ""),
         )
     )
+    budget_report = None
+    if position_budget is not _BUDGET_UNSET:
+        budget_report = allocate_budget(
+            review_candidates,
+            position_budget if position_budget is None
+            else _num(position_budget),
+            config)
     portfolio = portfolio_summary(review_candidates, config)
+    if budget_report is not None:
+        portfolio["budget"] = budget_report
 
     risk = {
         "limit_down_cnt": market.get("inputs", {}).get("limit_down_cnt"),
@@ -674,6 +738,7 @@ def compute_review(
         },
         "degraded": sorted(set(degraded)),
         "portfolio": portfolio,
+        "position_budget": budget_report,
         "review_candidates": review_candidates,
         # 上一快照审计（只增键）：无快照 / 损坏 / 无主线时给出稳定原因，
         # 避免 Agent 面对无说明的「主线未知」。

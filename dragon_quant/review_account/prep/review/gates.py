@@ -55,6 +55,9 @@ REASON_GRADE_NO_POSITION = "grade_no_position"
 REASON_CONFIDENCE_INSUFFICIENT = "confidence_insufficient"
 REASON_POSITION_BELOW_MIN_UNIT = "position_below_min_unit"
 REASON_COMPUTE_ERROR = "compute_error"
+# 市场总仓位预算闸门（sentiment.position_pct）：0 不建仓；null 不可判；正预算超限缩减。
+REASON_MARKET_BUDGET_ZERO = "market_budget_zero"
+REASON_MARKET_BUDGET_UNKNOWN = "market_budget_unknown"
 
 REASON_CODES = (
     REASON_DATA_INSUFFICIENT,
@@ -67,6 +70,8 @@ REASON_CODES = (
     REASON_CONFIDENCE_INSUFFICIENT,
     REASON_POSITION_BELOW_MIN_UNIT,
     REASON_COMPUTE_ERROR,
+    REASON_MARKET_BUDGET_ZERO,
+    REASON_MARKET_BUDGET_UNKNOWN,
 )
 
 REASON_LABELS = {
@@ -80,6 +85,8 @@ REASON_LABELS = {
     REASON_CONFIDENCE_INSUFFICIENT: "置信不足",
     REASON_POSITION_BELOW_MIN_UNIT: "低于最小单位",
     REASON_COMPUTE_ERROR: "计算异常",
+    REASON_MARKET_BUDGET_ZERO: "市场总仓位预算为零",
+    REASON_MARKET_BUDGET_UNKNOWN: "市场总仓位预算未知",
 }
 
 _RISK_LEVELS = ("none", "soft", "hard", "unknown")

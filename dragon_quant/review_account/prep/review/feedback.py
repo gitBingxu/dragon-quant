@@ -222,13 +222,19 @@ def _missing_expectation_fields(expected: Mapping[str, Any] | None) -> list[str]
 
 
 def _auction_ratio(row: Mapping[str, Any]) -> float | None:
-    """竞价额比 = 今日竞价额 / 昨日竞价额；昨日缺失用已有历史均值。
+    """真实开盘成交额比；旧快照兼容回退估算口径。
 
-    ``prev_amounts`` 是 T-1..T-5 的**定长**列表（新→旧，缺失日为 ``None``）：
-    首元素有效即「昨日」口径；否则对非空历史取均值；全部缺失 → ``None``
-    （绝不填 1.0 伪造）。
+    优先级：
+
+    1. ``opening_amount_ratio``（真实 09:25 opening print 额比；由取证/预取层
+       计算）—— 键存在但为 ``None`` 即真实比例未知，**绝不**回退旧的虚拟盘口
+       估算额去冒充；
+    2. 旧快照/旧资产无该键时的兼容路径：``amount / prev_amounts``（昨日优先，
+       昨日缺失取有效历史均值，全缺 → ``None``，绝不填 1.0）。
     """
 
+    if "opening_amount_ratio" in row:
+        return _num(row.get("opening_amount_ratio"))
     amount = _num(row.get("amount"))
     if amount is None:
         return None
@@ -275,15 +281,21 @@ def _classify(
     mainline_dropped: bool | None,
     expected: Mapping[str, Any],
     config: ReviewConfig,
-) -> tuple[str, str | None]:
-    """按 confirmed → invalidated → weakened 顺序判定，返回 (state, transition)。"""
+) -> tuple[str, str | None, str | None]:
+    """按 confirmed → invalidated → weakened 顺序判定。
+
+    返回 ``(state, transition, unknown_reason)``。量比未知（真实 opening print
+    额比缺失）时：存在独立失效条件仍可 ``invalidated``；gap 明确偏低且未失效可
+    ``weakened``；gap 达标且无独立负条件但量比未知 → ``unknown`` + 稳定原因，
+    绝不把「缺量比」默认为 weakened。
+    """
 
     rules = config.feedback_rules
     low = _num(expected.get("gap_low"))
     ratio_low = _num(expected.get("ratio_low"))
     seal_by = expected.get("seal_by")
     if low is None or ratio_low is None:
-        return "unknown", None
+        return "unknown", None, "expectations_incomplete"
 
     gap_ok = gap_pct is not None and gap_pct >= low
     ratio_ok = ratio is not None and ratio >= ratio_low
@@ -293,7 +305,7 @@ def _classify(
                     and close_pct >= float(rules.get("confirm_close_pct_min", 3.0)))
 
     if gap_ok and ratio_ok and (seal_ok or close_strong):
-        return "confirmed", None
+        return "confirmed", None, None
 
     invalidated = (
         (gap_pct is not None
@@ -306,7 +318,13 @@ def _classify(
         or bool(mainline_dropped)
     )
     if invalidated:
-        return "invalidated", None
+        return "invalidated", None, None
+
+    if ratio is None:
+        # 独立负条件不存在；gap 明确低于预期可 weakened，否则量比未知 → unknown。
+        if gap_pct is not None and not gap_ok:
+            return "weakened", None, None
+        return "unknown", None, "opening_ratio_unknown"
 
     # weakened → confirmed：回踩后重新站上前收且量能回升（§11.3，限一次）。
     recover_ratio = float(rules.get("weakened_recover_ratio_min", 1.0))
@@ -314,8 +332,8 @@ def _classify(
             and close_pct is not None and close_pct >= 0
             and ratio is not None and ratio >= recover_ratio
             and not gap_ok):
-        return "confirmed", "weakened->confirmed"
-    return "weakened", None
+        return "confirmed", "weakened->confirmed", None
+    return "weakened", None, None
 
 
 def _unknown_checks(
@@ -346,6 +364,7 @@ def compute_feedback(
     *,
     config: ReviewConfig = CONFIG,
     current_mainlines: list | None = None,
+    plan_provenance: Mapping[str, Any] | None = None,
 ) -> dict:
     """T+1 盘后反馈（纯函数）。
 
@@ -375,6 +394,14 @@ def compute_feedback(
         previous_row, current_row = _daily_slice(_daily_rows(daily, code), trade_date)
         bars = _intraday_rows(intraday_payload, code)
 
+        # 旧日 K 价格口径未知/QFQ 时，绝对开盘/收盘比较显式降级（不静默当 raw）。
+        daily_bases = [
+            str(row.get("price_basis") or "unknown")
+            for row in (previous_row, current_row) if isinstance(row, Mapping)
+        ]
+        if daily_bases and any(basis != "none" for basis in daily_bases):
+            degraded.add("daily_price_basis_unknown")
+
         prev_close = _num(previous_row.get("close")) if previous_row else None
         t1_close = _num(current_row.get("close")) if current_row else None
         close_source = "daily"
@@ -384,10 +411,28 @@ def compute_feedback(
         if close_source == "intraday_5min":
             degraded.add("t1_daily_missing")
 
+        # 日K 价基未知/QFQ 时，真实开盘价不能与旧前收混算：优先用官方前收，
+        # 否则 gap 明确未知/降级（不改变其他打分参数）。
+        daily_basis_unknown = bool(daily_bases) and any(
+            basis != "none" for basis in daily_bases)
+        official_prev = (_num(row.get("official_prev_close"))
+                         if isinstance(row, Mapping) else None)
+        if official_prev is not None and official_prev > 0:
+            gap_base = official_prev
+            if daily_basis_unknown:
+                degraded.add("daily_price_basis_unknown")
+        elif daily_basis_unknown:
+            gap_base = None
+            degraded.add("daily_price_basis_unknown")
+        else:
+            gap_base = prev_close
+
         sealed_by, broken_count = _seal_metrics(code, prev_close, bars, config)
         missing_fields = (
             _missing_expectation_fields(expected) if expected is not None else [])
         reason = _unknown_checks(row, expected, prev_close, t1_close)
+        if reason is None and gap_base is None:
+            reason = "prev_close_basis_unknown"
         if reason is None and missing_fields:
             # 冻结预期缺判定必需字段：稳定 reason_code，绝不返回空 unknown_reason。
             reason = "expectations_incomplete"
@@ -398,14 +443,15 @@ def compute_feedback(
         below_prev = False
         state = "unknown"
         transition = None
+        classify_reason = None
         mainline_dropped = _mainline_dropped(position, current_mainlines)
 
         if reason is None:
-            gap_pct = _pct(_num(row.get("price")), prev_close)
+            gap_pct = _pct(_num(row.get("price")), gap_base)
             ratio = _auction_ratio(row)
             close_pct = _pct(t1_close, prev_close)
             below_prev = t1_close < prev_close
-            state, transition = _classify(
+            state, transition, classify_reason = _classify(
                 gap_pct=gap_pct, ratio=ratio, sealed_by=sealed_by,
                 close_pct=close_pct, below_prev=below_prev,
                 broken_count=broken_count, mainline_dropped=mainline_dropped,
@@ -413,7 +459,7 @@ def compute_feedback(
 
         # 任何 unknown 都必须带稳定 reason_code（不允许空 unknown_reason）。
         if state == "unknown" and reason is None:
-            reason = "expectations_incomplete"
+            reason = classify_reason or "expectations_incomplete"
         if reason is not None:
             degraded.add(reason)
 
@@ -422,6 +468,10 @@ def compute_feedback(
             "state": state,
             "gap_pct": gap_pct,
             "auction_ratio": ratio,
+            "auction_ratio_source": (
+                "opening_amount_ratio"
+                if isinstance(row, Mapping) and "opening_amount_ratio" in row
+                else "legacy_estimated"),
             "sealed_by": sealed_by,
             "close_pct": _round(close_pct),
             "allowed_actions": list(STATE_ACTIONS.get(state, ("observe_only",))),
@@ -434,6 +484,26 @@ def compute_feedback(
                 "broken_count": broken_count,
                 "mainline_dropped": mainline_dropped,
                 "missing_expected_fields": missing_fields,
+                "daily_price_basis": {
+                    "previous": (previous_row.get("price_basis")
+                                 if isinstance(previous_row, Mapping) else None),
+                    "current": (current_row.get("price_basis")
+                                if isinstance(current_row, Mapping) else None),
+                },
+                "opening_evidence_source": (
+                    row.get("opening_evidence_source")
+                    if isinstance(row, Mapping) else None),
+                "opening_print_status": (
+                    row.get("opening_print_status")
+                    if isinstance(row, Mapping) else None),
+                "opening_official_open_check": (
+                    _as_dict(row.get("opening_official_open_check"))
+                    if isinstance(row, Mapping) and row.get(
+                        "opening_official_open_check") is not None else None),
+                "auction_ratio_source": (
+                    "opening_amount_ratio"
+                    if isinstance(row, Mapping) and "opening_amount_ratio" in row
+                    else "legacy_estimated"),
             },
         })
 
@@ -448,13 +518,18 @@ def compute_feedback(
     else:
         checkpoint = "close_only"
 
-    return {
+    result = {
         "source_plan_date": plan.get("source_trade_date"),
         "eval_date": trade_date,
         "checkpoint": checkpoint,
         "items": items,
         "degraded": sorted(degraded) if items else [],
     }
+    if isinstance(plan_provenance, Mapping):
+        # 回顾重算计划：明确 provenance，与当时实际计划语义分开。
+        result["plan_provenance"] = dict(plan_provenance)
+        result["plan_retrospective"] = True
+    return result
 
 
 # ---------------------------------------------------------------------------

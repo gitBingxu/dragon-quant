@@ -66,14 +66,17 @@ def handle(args, services):
                 print(json.dumps(to_dict(q), ensure_ascii=False))
 
     elif args.data_action == "cookie-status":
+        # 弃用墓碑：雪球链路已移除，不读文件、不访问网络。
         from dragon_quant.infra.provider.data import cookie_status
         print(json.dumps(cookie_status(), ensure_ascii=False, indent=2))
 
     elif args.data_action == "cookie-fetch":
+        # 弃用墓碑：不启动浏览器、不发网络请求、不写文件。
         from dragon_quant.infra.provider.data import fetch_cookies
         result = fetch_cookies()
         print(json.dumps(result, ensure_ascii=False, indent=2))
 
     elif args.data_action == "cookie-set":
+        # 弃用墓碑：不写文件，也不回显调用方传入的 Cookie 内容。
         from dragon_quant.infra.provider.cookie import set_xq
-        set_xq(args.cookie)
+        print(set_xq(args.cookie))

@@ -62,8 +62,9 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 | 你说 | Agent 做 |
 |------|----------|
 | 「今天有什么真龙？」 | `scan` 五维扫榜 → 汇报榜单、评分与否决原因 |
-| 「帮我复盘今天」 | `prep` → 主线、情绪温度、建仓建议一屏简报 |
-| 「竞价怎么样？」 | `auction` → 近期真龙竞价强度分级与方向判断 |
+| 「帮我复盘今天」 | `prep` → 四段日常报告：今日主线、下一交易日建议总仓位、关注股票、次日验证与风险 |
+| 「竞价怎么样？」 | `auction` → 四段：今日条件建仓建议、昨日关注股预期兑现对照、近五日龙头竞价强度榜、开盘确认与风险（随后 T0 `premarket --date T` 做计划 join） |
+| 「明天买什么 / 明日操盘策略」 | 复用本次 `prep` 或 T0 读回已存复盘快照 → 冻结预期与四态条件 |
 | 「给我盘前预案」 | `premarket`（只读）→ 盘前作战卡 |
 | 「回测一下这批龙头」 | `review` → 双口径回测统计，打开面板 |
 | 「跑 5 月账户回测」 | `review-account` → 权益、回撤、买点统计与逐笔交易 |
@@ -72,7 +73,9 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 | 「买卖点胜率如何？」 | `bs-eval` 假想回放 → `/bs` 页面数据 |
 
 安全边界：Agent 只开放**十一类白名单能力**，遵守时点门禁（如 `scan` 15:00 后才跑），写操作
-必须先经你确认，不提供投资建议。自定义策略/用户因子的完整流程见
+必须先经你确认，不提供投资建议。prep / auction 日常报告默认都是同一套固定四段骨架（完整报告 =
+同骨架 + 诊断明细），字段映射与降级口径见
+[reports 模板](skills/dragon-quant/references/reports.md)。自定义策略/用户因子的完整流程见
 [workspace 指南](skills/dragon-quant/references/workspace.md)。安装矩阵与交互协议详见
 [development 模块文档](docs/agent/development.md)。
 
@@ -154,8 +157,9 @@ dragon-quant review-account --from 20260101 --to 20260201 --strategy user:exampl
 
 ### 数据与存储
 
-行情链路 **TDX（`tmdx`，首选，个股 K 线/分时）+ 同花顺（板块）+ 腾讯（批量行情）**，`scan`
-与 `data` 命令无需 Cookie；雪球仅老链路（账户/复盘）使用。本地 SQLite 持久化
+行情链路 **TDX（`tmdx`，首选，个股 K 线/分时）+ 同花顺（板块）+ 腾讯（批量行情/收盘盘口）**，`scan`
+与 `data` 命令无需 Cookie；`data kline/minute` 与 `vpa` 默认 TDX，也可显式 `--source tencent`；
+雪球链路已整体退役（账户/复盘/VPA/Web 均已走 TDX）。TDX 个股 K 线换手率按 `vol / |float_shares| / 100` 逐根计算（指数/板块为 0），账户缓存键带口径版本（旧零换手缓存不复用、也不删除）；历史已落盘的 `stock_daily` 派生值不回溯重算。本地 SQLite 持久化
 （惰性初始化、WAL、线程安全），数据资产支持云端双向同步。
 架构见 [architecture](docs/agent/architecture.md)，同步见 [assets](docs/agent/assets.md)。
 
@@ -232,3 +236,14 @@ archived_md/         # 已落地的调研与技术方案
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## 快照质量口径（2026-12-19）
+
+- `prep`/`auction` 的市场总仓位预算（`sentiment.position_pct`）统一约束单票建议合计（0 → 无正推荐/`market_budget_zero`；null → `unknown`；正预算超限按比例缩减），`review.config_version="review_baseline_v2"`；角色 `role_map` 与 `review_candidates` 同源，严格 T-1 不跨日借计划。
+- `auction` 引入真实 09:25 opening print（`opening_*`：真实开盘价/手数/额、真实额比 `opening_amount_ratio`、真实五日成交量比 `opening_volume_ratio_5d`）与旧 `volume_ratio_5d`（虚拟末笔匹配量比）分离；`prep` T+1 反馈优先真实额比，量比未知且无独立失效时 `unknown`（`opening_ratio_unknown`）。独立证据资产 `auction_opening_prints`/`auction_prep_lineage`；历史修复工具见 `scripts/repair_opening_prints.py`、`scripts/repair_stock_daily_raw.py`（默认 dry-run，仅隔离 `DQ_DATA_DIR`）。
+- `stock_daily` 日 K 改为不复权（`price_basis="none"`），旧 QFQ/未知口径不与新 raw 混用；日K价基未知时反馈 gap 优先官方前收否则明确未知。
+- `prep` 无 `--date` 默认今日盘后（非交易日/未过 16:40 拒绝并提示显式 `--date`，不重写旧快照；`--recompute` 无日期仅锚定最近真实 prep 资产/快照日）；aux-only 日期不可重算、prep 和 auction 历史重算均写 `reconstructed` provenance 并保留原始记录时间。
+- `premarket`：`proven_gap=true` 时 `plan_usable=false`、候选最多 `observe_only`（`blocked_by=prep_not_strict_t_minus_1`）；缺足够日期证据 `strictness=unknown`；晚写/缺哈希/空 positions 血缘 fail closed（`prep_written_after_auction` / `prep_frozen_lineage_conflict`）。
+- 历史修复/写回：`scripts/repair_opening_prints.py` 支持 JSONL 证据导入与严格期望核对；`scripts/repair_stock_daily_raw.py` 支持 JSONL 离线 raw 导入与逐日缺失报告；`scripts/apply_snapshot_repair.py` 三路径显式、默认 dry-run、唯一范围+CAS/drift abort+单事务读回+幂等写回（main 执行真实写回）。

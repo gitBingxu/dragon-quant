@@ -20,7 +20,7 @@ class StockProvider(ABC):
     @property
     @abstractmethod
     def name(self) -> str:
-        """数据源名称，如 'xueqiu', 'tencent', 'ths'"""
+        """数据源名称，如 'tdx', 'tencent', 'ths'"""
         ...
 
     # ─── 板块相关 ───
@@ -65,8 +65,15 @@ class StockProvider(ABC):
     # ─── 个股相关 ───
 
     @abstractmethod
-    def get_kline(self, code: str, days: int = 20) -> list[KBar]:
-        """获取个股日 K 线"""
+    def get_kline(self, code: str, days: int = 20,
+                  fq_type: Optional[str] = None) -> list[KBar]:
+        """获取个股日 K 线。
+
+        ``fq_type`` 是可选复权口径（``normal``/``before``/``after`` = 不复权/前复权/
+        后复权）；省略时各 provider 保持自己的历史默认口径。只有支持复权的
+        provider（``tdx``）实现该关键字；调用方不得向不支持它的 provider
+        （``tencent``/``ths``）传该参数。
+        """
         ...
 
     @abstractmethod
@@ -88,7 +95,12 @@ class StockProvider(ABC):
     def get_5min_kline_for(self, code: str, target_ts: int,
                            bars_before: int = 48, bars_after: int = 96,
                            fq_type: str = "after") -> list[KBar]:
-        """获取指定日期附近的 5 分钟 K 线（复盘用）"""
+        """获取指定日期附近的 5 分钟 K 线（复盘用）。
+
+        契约：必须真实回溯到 ``target_ts`` 所在交易日，历史深度不足时返回空；
+        不得用近期 bar 重贴时间戳充数。账户成交使用 **已完成 bar 的结束**时刻
+        （09:35/11:30/13:05），实现负责对齐。
+        """
         raise NotImplementedError(f"{self.name} 不提供指定日 5 分 K")
 
     def batch_get_quotes(self, codes: list[str]) -> list[Quote]:

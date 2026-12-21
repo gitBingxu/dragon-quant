@@ -29,8 +29,15 @@ PLAN_CANDIDATE_MAX_BARS = 20
 _ROW_FIELDS = ("open", "high", "low", "close", "volume", "amount", "turnover")
 
 
+def _price_basis(bar) -> str:
+    """价格口径标记：none=不复权（当前 TDX 日 K 实测口径）；旧数据可能缺失 → unknown。"""
+
+    value = getattr(bar, "price_basis", None)
+    return value if isinstance(value, str) and value else "unknown"
+
+
 def daily_row(bar) -> Optional[dict]:
-    """KBar → 日 K 行（date/open/high/low/close/volume/amount/turnover）。"""
+    """KBar → 日 K 行（date/open/high/low/close/volume/amount/turnover/price_basis）。"""
 
     timestamp = getattr(bar, "timestamp", 0) or 0
     if not timestamp:
@@ -41,6 +48,7 @@ def daily_row(bar) -> Optional[dict]:
         return None
     row = {"date": day}
     row.update({key: getattr(bar, key, None) for key in _ROW_FIELDS})
+    row["price_basis"] = _price_basis(bar)
     return row
 
 
@@ -53,6 +61,30 @@ def convert_daily_bars(bars, trade_date: str) -> list[dict]:
     converted = [row for row in converted if row["date"] <= trade_date]
     converted.sort(key=lambda row: row["date"])
     return converted
+
+
+def price_basis_summary(rows: Mapping[str, list] | None) -> dict:
+    """整日 rows → 价格口径摘要（消费方据此对旧未知口径显式降级）。"""
+
+    bases: set[str] = set()
+    unknown_codes: list[str] = []
+    for code, series in (rows or {}).items():
+        code_bases = {
+            (row.get("price_basis") if isinstance(row, dict) else None) or "unknown"
+            for row in (series or [])
+        }
+        bases.update(code_bases)
+        if code_bases - {"none"}:
+            unknown_codes.append(str(code))
+    if not bases:
+        status = "empty"
+    elif bases == {"none"}:
+        status = "none"
+    elif "none" in bases:
+        status = "mixed"
+    else:
+        status = "unknown"
+    return {"default": status, "non_raw_codes": sorted(unknown_codes)}
 
 
 def merge_daily_rows(
@@ -75,11 +107,56 @@ def merge_daily_rows(
         converted = convert_daily_bars(bars, trade_date)
         if not converted:
             continue
+        # 一条序列内绝不混用不同价格口径（旧 QFQ/未知 vs 新不复权）：整段替换。
+        if len({row.get("price_basis") for row in converted}) > 1:
+            continue
         limit = int(per_code.get(str(code), default_limit) or 0)
         if limit <= 0:
             continue
+        old_series = [row for row in (rows or {}).get(str(code)) or []
+                      if isinstance(row, dict)]
+        if old_series and _would_drop_nonzero(old_series, converted,
+                                               trade_date, limit):
+            # 拉取不完整 raw series：不得静默丢旧非零 bar（整段保留旧序列）。
+            continue
         merged[str(code)] = converted[-limit:]
     return merged
+
+
+def _nonzero_bar(row: dict) -> bool:
+    for key in ("volume", "amount"):
+        value = row.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value > 0:
+            return True
+    return False
+
+
+def _would_drop_nonzero(
+    old_series: list[dict], converted: list[dict], trade_date: str, limit: int,
+) -> bool:
+    """新序列相对旧窗口是否丢失了旧非零 bar（截断/缺失，不是正常滚动）。"""
+
+    kept = converted[-limit:] if limit > 0 else []
+    new_dates = {row.get("date") for row in kept if row.get("date")}
+    old_in_scope = [row for row in old_series
+                    if isinstance(row.get("date"), str)
+                    and row["date"] <= trade_date]
+    missing = [row for row in old_in_scope
+               if _nonzero_bar(row) and row.get("date") not in new_dates]
+    if not missing:
+        return False
+    window_start = min(new_dates) if new_dates else None
+    # 正常滚动：缺失仅限新窗口起点之前的旧 bar 且新窗口已满。
+    for row in missing:
+        if window_start is None or row["date"] >= window_start:
+            return True
+    old_count = len([row for row in old_in_scope
+                     if row.get("date") <= trade_date])
+    if len(converted) < min(old_count, limit):
+        return True
+    return False
 
 
 __all__ = [
@@ -88,6 +165,7 @@ __all__ = [
     "POOL_MAX_BARS",
     "PLAN_CANDIDATE_MAX_BARS",
     "daily_row",
+    "price_basis_summary",
     "convert_daily_bars",
     "merge_daily_rows",
 ]

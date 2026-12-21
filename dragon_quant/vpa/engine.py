@@ -32,13 +32,13 @@ DEFAULT_CTX = {
 }
 
 
-def analyze(code: str, source: str = "xueqiu", days: int = 60,
+def analyze(code: str, source: str = "tdx", days: int = 60,
             ctx: dict | None = None, services=None) -> VPAReport:
     """对单只个股做量价分析。
 
     Args:
         code:   股票代码（如 "600519"）
-        source: 数据源 xueqiu / tencent
+        source: 数据源 tdx（默认，无 Cookie）/ tencent
         days:   拉取日K线根数
         ctx:    覆盖 DEFAULT_CTX 的参数
         services: 可选 M2 装配注入；有 providers 时 K 线经 ``data.get_kline``

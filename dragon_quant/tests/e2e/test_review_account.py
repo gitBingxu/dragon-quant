@@ -134,14 +134,14 @@ def _day_of(timestamp: int) -> str:
 
 def drop_bars(payload: dict, *, daily: set[str] = frozenset(),
               five_min: set[str] = frozenset()) -> None:
-    xueqiu = payload["providers"]["xueqiu"]
-    for code, bars in xueqiu["get_kline"]["by_code"].items():
+    tdx = payload["providers"]["tdx"]
+    for code, bars in tdx["get_kline"]["by_code"].items():
         if code == "SH000001":
             continue  # the index calendar must stay complete
-        xueqiu["get_kline"]["by_code"][code] = [
+        tdx["get_kline"]["by_code"][code] = [
             bar for bar in bars if _day_of(bar["timestamp"]) not in daily]
-    for code, bars in xueqiu["get_5min_kline_for"]["by_code"].items():
-        xueqiu["get_5min_kline_for"]["by_code"][code] = [
+    for code, bars in tdx["get_5min_kline_for"]["by_code"].items():
+        tdx["get_5min_kline_for"]["by_code"][code] = [
             bar for bar in bars if _day_of(bar["timestamp"]) not in five_min]
 
 
@@ -361,7 +361,7 @@ def test_ra4_missing_dates_exit_0_no_write():
 
 def test_ra5_missing_daily_exit_1_without_partial_rows():
     def remove_daily(payload):
-        payload["providers"]["xueqiu"]["get_kline"]["by_code"]["600001"] = []
+        payload["providers"]["tdx"]["get_kline"]["by_code"]["600001"] = []
 
     with sandbox("m1e2-ra5") as box:
         seed_account(box)

@@ -193,12 +193,15 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     bq_p.add_argument("--source", default="tencent", choices=["tencent"],
                       help="数据源 (默认 tencent)")
 
-    data_subs.add_parser("cookie-status", help="查看 Cookie 状态",
+    data_subs.add_parser("cookie-status",
+                         help="查看 Cookie 状态（已弃用：本系统不再需要 Cookie）",
                          usage="dragon-quant data cookie-status")
-    data_subs.add_parser("cookie-fetch", help="刷新 Cookie（雪球）",
+    data_subs.add_parser("cookie-fetch",
+                         help="刷新 Cookie（已弃用：不会再访问网络或写文件）",
                          usage="dragon-quant data cookie-fetch")
 
-    cs_p = data_subs.add_parser("cookie-set", help="手动设置 Cookie",
+    cs_p = data_subs.add_parser("cookie-set",
+                                help="手动设置 Cookie（已弃用：内容不会被保存或回显）",
                                 usage="dragon-quant data cookie-set --cookie COOKIE")
     cs_p.add_argument("--cookie", "-c", required=True, help="完整 Cookie 字符串")
 
@@ -321,7 +324,7 @@ Use \"dragon-quant <command> -h\" for command-specific help.
 """,
     )
     prep_p.add_argument("--date", default=None,
-                        help="复盘日 (YYYYMMDD / YYYY-MM-DD，默认最新有龙头数据的交易日)")
+                        help="复盘日 (YYYYMMDD / YYYY-MM-DD；默认今日盘后，非交易日/无当日 scan 不重写旧快照；--recompute 无日期默认最近真实复盘资产/快照日)")
     prep_mode = prep_p.add_mutually_exclusive_group()
     prep_mode.add_argument("--recompute", action="store_true",
                            help="跳过检测与采集，用已存数据资产重算快照（无资产时报错）")
@@ -903,12 +906,13 @@ Use \"dragon-quant <command> -h\" for command-specific help.
         description="执行独立的个股量价健康度分析。",
         epilog="""Examples:
   dragon-quant vpa --code 600519
-  dragon-quant vpa --code 600519 --source xueqiu --days 60
+  dragon-quant vpa --code 600519 --source tdx --days 60
   dragon-quant vpa --code 600519 --no-save
 """,
     )
     vpa_p.add_argument("--code", required=True, help="股票代码，如 600519")
-    vpa_p.add_argument("--source", default="xueqiu", choices=["xueqiu", "tencent"])
+    vpa_p.add_argument("--source", default="tdx", choices=["tdx", "tencent"],
+                       help="数据源 (默认 tdx，无 Cookie)")
     vpa_p.add_argument("--days", type=int, default=60, help="拉取日K线根数 (默认60)")
     vpa_p.add_argument("--no-save", action="store_true", help="不写入数据库")
 

@@ -71,8 +71,8 @@ dragon_quant/
 │   ├── board_height.py          # high_num 共享纯解析器（打包值解码，零依赖叶子）
 │   ├── provider/                # 数据源适配
 │   │   ├── __init__.py / main.py / base.py / bundle.py / data.py / rate_limit.py
-│   │   ├── tdx.py / ths.py / xueqiu.py / tencent.py / macro.py
-│   │   └── cookie.py
+│   │   ├── tdx.py / ths.py / tencent.py / macro.py
+│   │   └── cookie.py            # 雪球 Cookie 弃用墓碑（零 I/O，仅兼容 parser 节点）
 │   ├── storage/                 # dragon.db 唯一连接 + 通用设施
 │   │   ├── __init__.py / main.py / paths.py / identifiers.py / connection.py / schema.py
 │   │   └── _base.py / dragons_rows.py / cache.py / manager.py

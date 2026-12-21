@@ -9,7 +9,7 @@
 import io
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from dragon_quant.infra.models import SectorPerformance, StockInfo
@@ -340,3 +340,524 @@ class TestTdxAuctionSnapshotAndIntraday(unittest.TestCase):
                           side_effect=RuntimeError("transport down")):
             self.assertEqual(
                 p.get_5min_kline_for_date("600000", "2026-09-11"), [])
+
+
+# ─── 迁移适配器契约：复权映射 / 分页 / 历史 5 分钟 / 误差 ───────────────────
+
+
+class _FakeDataFrame:
+    """最小 DataFrame 替身（只需 ``empty`` 与 ``to_dict("records")``）。"""
+
+    def __init__(self, records):
+        self.records = list(records)
+
+    @property
+    def empty(self) -> bool:
+        return not self.records
+
+    def to_dict(self, orient: str):
+        assert orient == "records"
+        return list(self.records)
+
+
+class _FakeMacClient:
+    """记录调用参数并按队列返回 DataFrame 的 MacClient 替身。"""
+
+    def __init__(self, *frames):
+        self._frames = list(frames)
+        self.calls: list[dict] = []
+
+    def get_stock_kline(self, **kwargs):
+        self.calls.append(kwargs)
+        if not self._frames:
+            return _FakeDataFrame([])
+        frame = self._frames.pop(0)
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
+
+
+def _fake_et():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        Period=SimpleNamespace(DAILY="DAILY", MIN_5="MIN_5", MIN_1="MIN_1"),
+        Adjust=SimpleNamespace(NONE="NONE", QFQ="QFQ", HFQ="HFQ"),
+    )
+
+
+def _records(day: str, times, *, close: float = 10.0):
+    return [
+        {"datetime": _dt(f"{day} {hh:02d}:{mm:02d}"), "open": close,
+         "high": close, "low": close, "close": close, "vol": 10.0,
+         "amount": 1_000.0}
+        for hh, mm in times
+    ]
+
+
+class TestTdxAdjustArgumentMapping(unittest.TestCase):
+    """``fq_type`` 必须真实映射到 easy_tdx.Adjust，且错误取值不得被吞掉。"""
+
+    def _provider(self, client):
+        p = TdxProvider()
+        p._client = client
+        return p
+
+    def test_daily_adjust_mapping(self):
+        cases = {
+            ("normal", "600000"): "NONE",
+            ("before", "600000"): "QFQ",
+            ("after", "600000"): "HFQ",
+            (None, "600000"): "QFQ",          # 省略 = 历史前复权（不漂移）
+        }
+        for (fq_type, code), expected in cases.items():
+            with self.subTest(fq_type=fq_type), \
+                    patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                          return_value=_fake_et()):
+                client = _FakeMacClient(_FakeDataFrame(_records("2026-09-11", [(15, 0)])))
+                provider = self._provider(client)
+                provider.get_kline(code, days=5, fq_type=fq_type)
+                self.assertEqual(client.calls[0]["adjust"], expected)
+
+    def test_index_is_never_adjusted(self):
+        """指数（含 SH000001）没有公司行为：任何 fq_type 都落 NONE。"""
+        for fq_type in (None, "normal", "before", "after"):
+            with self.subTest(fq_type=fq_type), \
+                    patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                          return_value=_fake_et()):
+                client = _FakeMacClient(_FakeDataFrame(_records("2026-09-11", [(15, 0)])))
+                provider = self._provider(client)
+                provider.get_kline("SH000001", days=5, fq_type=fq_type)
+                self.assertEqual(client.calls[0]["adjust"], "NONE")
+                self.assertEqual(client.calls[0]["code"], "999999")
+
+    def test_explicit_prefixed_index_reaches_tdx_with_market_and_code(self):
+        """显式 SH + 000xxx（沪深300 等）必须按沪市指数拉取，不能落成深市个股。"""
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            client = _FakeMacClient(
+                _FakeDataFrame(_records("2026-09-11", [(15, 0)])))
+            provider = self._provider(client)
+            provider.get_kline("SH000300", days=5, fq_type="after")
+        call = client.calls[0]
+        self.assertEqual(call["market"], 1)          # SH
+        self.assertEqual(call["code"], "000300")
+        self.assertEqual(call["adjust"], "NONE")     # 指数恒不复权
+
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            client = _FakeMacClient(
+                _FakeDataFrame(_records("2026-09-11", [(15, 0)])))
+            provider = self._provider(client)
+            provider.get_kline("SH000001", days=5, fq_type="normal")
+        call = client.calls[0]
+        self.assertEqual((call["market"], call["code"]), (1, "999999"))
+        self.assertEqual(call["adjust"], "NONE")
+
+    def test_unknown_fq_type_is_not_swallowed(self):
+        """未知复权必须 ValueError（不能落进“异常→返回空”的兜底当成默认值）。"""
+        provider = self._provider(_FakeMacClient(_FakeDataFrame([])))
+        for bad in ("qfq", "NONE", "adjusted", ""):
+            with self.subTest(fq_type=bad):
+                with self.assertRaises(ValueError):
+                    provider.get_kline("600000", days=5, fq_type=bad)
+                with self.assertRaises(ValueError):
+                    provider.get_5min_kline_for("600000", 1789090200000,
+                                                fq_type=bad)
+
+
+class TestTdxTimestampConversion(unittest.TestCase):
+    """``_ts_ms``：naive 视为 Asia/Shanghai，等价时刻的 aware/ISO 必须同值。"""
+
+    # 2026-09-11 09:35 Asia/Shanghai == 2026-09-11T01:35Z
+    EXPECTED_MS = int(datetime(2026, 9, 11, 1, 35,
+                               tzinfo=timezone.utc).timestamp() * 1000)
+
+    def test_naive_datetime_is_interpreted_as_shanghai(self):
+        from dragon_quant.infra.provider.tdx import _ts_ms
+
+        self.assertEqual(_ts_ms(datetime(2026, 9, 11, 9, 35)),
+                         self.EXPECTED_MS)
+
+    def test_aware_datetime_is_converted_not_reinterpreted(self):
+        from dragon_quant.infra.provider.tdx import _ts_ms
+
+        self.assertEqual(_ts_ms(datetime(2026, 9, 11, 1, 35,
+                                         tzinfo=timezone.utc)),
+                         self.EXPECTED_MS)
+        self.assertEqual(
+            _ts_ms(datetime(2026, 9, 11, 9, 35,
+                            tzinfo=timezone(timedelta(hours=8)))),
+            self.EXPECTED_MS)
+
+    def test_iso_strings_of_the_same_instant_match(self):
+        from dragon_quant.infra.provider.tdx import _ts_ms
+
+        for text in ("2026-09-11T09:35:00",
+                     "2026-09-11T01:35:00+00:00",
+                     "2026-09-11T09:35:00+08:00"):
+            with self.subTest(text=text):
+                self.assertEqual(_ts_ms(text), self.EXPECTED_MS)
+
+
+class TestTdxDailyPagingBeyondOneServerPage(unittest.TestCase):
+    """日 K 请求超过单页（700）时由 SDK 分页，适配器不截断；重复 bar 去重。"""
+
+    def test_long_history_request_is_not_capped_and_is_deduped(self):
+        # 首页 700 根 + 次页 500 根；页边界重复同一根 bar。
+        records = (_records("2026-09-10", [(15, 0)]) * 700
+                   + _records("2026-09-11", [(15, 0)]) * 500)
+        client = _FakeMacClient(_FakeDataFrame(records))
+        provider = TdxProvider()
+        provider._client = client
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            bars = provider.get_kline("600000", days=1200)
+        self.assertEqual(client.calls[0]["count"], 1200)
+        self.assertEqual(len(bars), 2)          # 两根唯一时间戳，已去重
+        self.assertEqual([b.timestamp for b in bars],
+                         sorted({b.timestamp for b in bars}))
+        # 升序：返回按 timestamp 递增
+        self.assertEqual([b.timestamp for b in bars],
+                         sorted(b.timestamp for b in bars))
+
+
+class TestTdxFiveMinuteForHistoricalWindow(unittest.TestCase):
+    """``get_5min_kline_for``：真实回溯 + 结束时刻对齐 + 窗口/缺失契约。"""
+
+    TARGET = int(datetime(2026, 9, 11, 9, 30,
+                          tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+
+    def _provider(self, client):
+        p = TdxProvider()
+        p._client = client
+        return p
+
+    def test_reaches_target_day_and_keeps_verified_bar_stamps(self):
+        """TDX 默认 5 分钟时刻已是“已完成 bar”（09:35/11:30/13:05/15:00）。"""
+        records = _records("2026-09-11", [
+            (9, 35), (9, 40), (11, 30), (13, 5), (15, 0)])
+        client = _FakeMacClient(_FakeDataFrame(records))
+        provider = self._provider(client)
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            bars = provider.get_5min_kline_for("600000", self.TARGET,
+                                               fq_type="normal")
+        stamps = [datetime.fromtimestamp(b.timestamp / 1000,
+                                         timezone(timedelta(hours=8))).strftime("%H:%M")
+                  for b in bars]
+        # 与 review_account.market.bar_times 逐根一致：不再额外 +5min 偏移。
+        self.assertEqual(stamps, ["09:35", "09:40", "11:30", "13:05", "15:00"])
+        # normal → NONE（成交价不能带复权）
+        self.assertEqual(client.calls[0]["adjust"], "NONE")
+        self.assertEqual(client.calls[0]["period"], "MIN_5")
+
+    def test_bar_stamps_satisfy_the_account_intraday_contract(self):
+        """真实数据校验过的时刻空间必须能通过 ``validate_bars``。"""
+        from zoneinfo import ZoneInfo
+
+        from dragon_quant.review_account.market import bar_times, validate_bars
+
+        day = "2026-09-11"
+        expected = [datetime.fromtimestamp(ts / 1000, ZoneInfo("Asia/Shanghai"))
+                    for ts in bar_times(day)]
+        records = _records(day, [(dt.hour, dt.minute) for dt in expected])
+        provider = self._provider(_FakeMacClient(_FakeDataFrame(records)))
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            target = int(datetime(2026, 9, 11, 9, 30,
+                                  tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+            bars = provider.get_5min_kline_for("600000", target, fq_type="normal")
+        self.assertEqual(len(validate_bars(bars, day)), 48)
+
+    def test_historical_count_scales_with_age_but_stays_bounded(self):
+        provider = self._provider(_FakeMacClient(_FakeDataFrame([])))
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()), \
+                patch.object(TdxProvider, "_get_client",
+                             return_value=provider._client):
+            provider.get_5min_kline_for("600000", self.TARGET)
+        recent = provider._client.calls[-1]["count"]
+        old_target = int(datetime(2025, 1, 10, 9, 30,
+                                  tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            provider.get_5min_kline_for("600000", old_target)
+        old = provider._client.calls[-1]["count"]
+        self.assertGreater(old, recent)          # 目标越老请求越多
+        self.assertLessEqual(old, 4800)          # 但有界，绝不无界分页
+
+    def test_missing_target_day_returns_empty_instead_of_recent_bars(self):
+        """历史深度不足时必须诚实返回 []：绝不用最近 bar 重贴时间戳冒充。"""
+        records = _records("2026-09-10", [(9, 35), (9, 40)])
+        provider = self._provider(_FakeMacClient(_FakeDataFrame(records)))
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            bars = provider.get_5min_kline_for("600000", self.TARGET)
+        self.assertEqual(bars, [])
+
+    def test_window_boundaries_keep_target_day_and_exclude_other_days(self):
+        records = (_records("2026-09-11", [(9, 35), (9, 40), (15, 0)])
+                   + _records("2026-09-12", [(9, 35), (9, 40)]))
+        provider = self._provider(_FakeMacClient(_FakeDataFrame(records)))
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            bars = provider.get_5min_kline_for(
+                "600000", self.TARGET, bars_before=0, bars_after=0)
+        # 目标日全天保留（含 15:00 收盘 bar），其它交易日的 bar 丢弃。
+        stamps = [datetime.fromtimestamp(b.timestamp / 1000,
+                                         timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+                  for b in bars]
+        self.assertEqual(stamps, ["09-11 09:35", "09-11 09:40", "09-11 15:00"])
+
+    def test_transport_error_and_empty_data_return_empty(self):
+        provider = self._provider(_FakeMacClient(RuntimeError("tdx down")))
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            self.assertEqual(
+                provider.get_5min_kline_for("600000", self.TARGET), [])
+        provider = self._provider(_FakeMacClient(_FakeDataFrame([])))
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            self.assertEqual(
+                provider.get_5min_kline_for("600000", self.TARGET), [])
+        # easy_tdx 缺失同样降级为空（不抛异常）。
+        provider = self._provider(_FakeMacClient(_FakeDataFrame([])))
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=None):
+            self.assertEqual(
+                provider.get_5min_kline_for("600000", self.TARGET), [])
+
+
+class TestTdxProviderIdentityAndNoLegacyTransport(unittest.TestCase):
+    """工厂/包身份：只有 tdx/ths/tencent，雪球模块与实现都不再存在。"""
+
+    def test_factory_and_bundle_identity(self):
+        from dragon_quant.infra.provider.bundle import build_provider_bundle
+        from dragon_quant.infra.provider.main import create_providers
+
+        providers = create_providers()
+        self.assertEqual(sorted(providers), ["tdx", "tencent", "ths"])
+        self.assertEqual({type(p) for p in providers.values()},
+                         {type(providers["tdx"]), type(providers["ths"]),
+                          type(providers["tencent"])})
+        bundle = build_provider_bundle()
+        self.assertEqual(sorted(bundle.as_dict()), ["tdx", "tencent", "ths"])
+
+    def test_no_xueqiu_module_or_export_remains(self):
+        import importlib
+
+        import dragon_quant.infra.provider as pkg
+
+        self.assertFalse(hasattr(pkg, "XueqiuProvider"))
+        with self.assertRaises(ModuleNotFoundError):
+            importlib.import_module("dragon_quant.infra.provider.xueqiu")
+
+    def test_explicit_xueqiu_source_is_rejected_with_migration_guidance(self):
+        from dragon_quant.infra.provider.data import _provider_for
+
+        with self.assertRaises(ValueError) as ctx:
+            _provider_for({"tdx": object()}, "xueqiu")
+        self.assertIn("tdx", str(ctx.exception))
+        self.assertIn("退役", str(ctx.exception))
+
+    def test_build_trade_calendar_uses_explicit_index_and_marks_completed_days(self):
+        from dragon_quant.infra import clock
+        from dragon_quant.infra.market_calendar import build_trade_calendar
+
+        seen = {}
+
+        class _Provider:
+            def get_kline(self, code, days=20):
+                seen["code"] = code
+                seen["days"] = days
+                return [self._bar("2026-09-10"), self._bar("2026-09-11")]
+
+            @staticmethod
+            def _bar(day):
+                from dragon_quant.infra.models import KBar
+
+                moment = datetime.fromisoformat(f"{day}T15:00:00").replace(
+                    tzinfo=timezone(timedelta(hours=8)))
+                return KBar(int(moment.timestamp() * 1000), 1.0, 1.0, 1.0, 1.0,
+                            1.0, 0.0, 0.0, 0.0, 1.0)
+
+        before_close = datetime(2026, 9, 11, 10, 0,
+                                tzinfo=timezone(timedelta(hours=8)))
+        previous = clock.set_clock(clock.FixedClock(before_close))
+        try:
+            calendar = build_trade_calendar("2026-09-01", "2026-09-11",
+                                            provider=_Provider())
+        finally:
+            clock.set_clock(previous)
+        self.assertEqual(seen["code"], "SH000001")     # 指数，不是平安银行
+        self.assertEqual(calendar, {"2026-09-10"})     # 未收盘当日不计入
+
+        after_close = datetime(2026, 9, 11, 16, 0,
+                               tzinfo=timezone(timedelta(hours=8)))
+        previous = clock.set_clock(clock.FixedClock(after_close))
+        try:
+            calendar = build_trade_calendar("2026-09-01", "2026-09-11",
+                                            provider=_Provider())
+        finally:
+            clock.set_clock(previous)
+        self.assertEqual(calendar, {"2026-09-10", "2026-09-11"})
+
+
+# ─── 个股 K 线换手率（3496f20 迁移回归：TDX KBar turnover 恒 0） ─────────────
+
+
+class TestTdxStockTurnover(unittest.TestCase):
+    """个股 K 线换手率 % = vol(股) / |float_shares(万股)| / 100。
+
+    实测基线（tmdx 3.0.1 MAC，2026-12-19，与 quote.turnover 交叉核对）：
+      002728 日线 vol=39485268 float=50130.890625 → 7.87643%（quote 7.87642%）
+      002728 5min vol=2006700  → 0.40029%
+      000776 日线 vol=25826240 float=590404.9375 → 0.43743%
+      600519 日线 vol=3347004  float=-125008.15625 → 0.26774%（负号为字段标记）
+    """
+
+    DAY = "2026-12-18"
+
+    @staticmethod
+    def _row(vol, float_shares, *, close=8.75, amount=343673024.0,
+             ts="2026-12-18 15:00"):
+        rec = {"datetime": _dt(ts), "open": close, "high": close, "low": close,
+               "close": close, "vol": vol, "amount": amount}
+        if float_shares is not None:
+            rec["float_shares"] = float_shares
+        return rec
+
+    def _provider(self, records):
+        p = TdxProvider()
+        p._client = _FakeMacClient(_FakeDataFrame(records))
+        return p
+
+    def _daily(self, records, code="002728"):
+        # get_kline 返回 kbars[-days:]：显式请求全部记录，避免只留末根
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            p = self._provider(records)
+            return p.get_kline(code, days=len(records), fq_type="normal")
+
+    def test_daily_turnover_matches_measured_mac_samples(self):
+        bars = self._daily([self._row(39485268.0, 50130.890625)])
+        self.assertEqual(len(bars), 1)
+        self.assertAlmostEqual(bars[0].turnover, 7.87643457, places=5)
+        # OHLCV / amount 原样保留，单位不变
+        self.assertEqual(bars[0].volume, 39485268.0)
+        self.assertEqual(bars[0].close, 8.75)
+        self.assertEqual(bars[0].amount, 343673024.0)
+
+        bars = self._daily([self._row(25826240.0, 590404.9375)], code="000776")
+        self.assertAlmostEqual(bars[0].turnover, 0.43743266, places=5)
+
+    def test_five_minute_turnover_matches_measured_sample(self):
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            p = self._provider([self._row(2006700.0, 50130.890625, close=8.75)])
+            bars = p.get_5min_kline("002728", bars=1)
+        self.assertAlmostEqual(bars[0].turnover, 0.40029211, places=5)
+
+    def test_signed_float_shares_uses_magnitude_only(self):
+        # 600519：float_shares 偶发负号，幅度与相邻正记录一致
+        neg = self._daily([self._row(3347004.0, -125008.15625)], code="600519")
+        pos = self._daily([self._row(3347004.0, 125008.15625)], code="600519")
+        self.assertAlmostEqual(neg[0].turnover, 0.26774285, places=5)
+        self.assertEqual(neg[0].turnover, pos[0].turnover)
+
+    def test_each_row_uses_its_own_float_shares_no_latest_leakage(self):
+        records = [
+            self._row(3000000.0, 40000.0, ts="2026-12-17 15:00"),
+            self._row(3000000.0, 50000.0, ts="2026-12-18 15:00"),
+        ]
+        bars = self._daily(records)
+        self.assertAlmostEqual(bars[0].turnover, 3000000.0 / 40000.0 / 100.0)
+        self.assertAlmostEqual(bars[1].turnover, 3000000.0 / 50000.0 / 100.0)
+        self.assertNotAlmostEqual(bars[0].turnover, bars[1].turnover)
+        # 缺 float_shares 的行保持未知 0.0（不用相邻行/最新股本补）
+        records = [
+            {"datetime": _dt("2026-12-17 15:00"), "open": 8.75, "high": 8.75,
+             "low": 8.75, "close": 8.75, "vol": 3000000.0, "amount": 2.6e7},
+            self._row(3000000.0, 50000.0, ts="2026-12-18 15:00"),
+        ]
+        bars = self._daily(records)
+        self.assertEqual(bars[0].turnover, 0.0)
+        self.assertGreater(bars[1].turnover, 0.0)
+
+    def test_invalid_denominator_or_volume_keeps_unknown_zero(self):
+        # 每行一个不同交易日（get_kline 会按 timestamp 去重）
+        bad_records = [
+            self._row(39485268.0, None, ts="2026-12-01 15:00"),          # 缺分母
+            self._row(39485268.0, 0.0, ts="2026-12-02 15:00"),           # 零分母
+            self._row(39485268.0, float("nan"), ts="2026-12-03 15:00"),  # NaN 分母
+            self._row(39485268.0, float("inf"), ts="2026-12-04 15:00"),  # inf 分母
+            self._row(39485268.0, -0.0, ts="2026-12-07 15:00"),          # 负零
+            self._row(0.0, 50130.890625, ts="2026-12-08 15:00"),         # 零成交量
+            self._row(float("nan"), 50130.890625, ts="2026-12-09 15:00"),  # NaN 成交量
+            self._row(float("inf"), 50130.890625, ts="2026-12-10 15:00"),  # inf 成交量
+            self._row(-100.0, 50130.890625, ts="2026-12-11 15:00"),      # 负成交量
+        ]
+        bars = self._daily(bad_records)
+        self.assertEqual([b.turnover for b in bars], [0.0] * len(bad_records))
+        # 非法成交量同样落到既有 KBar 未知约定 0.0（不产生 NaN/inf）
+        self.assertTrue(all(b.turnover == 0.0 for b in bars))
+        self.assertEqual(bars[0].volume, 39485268.0)   # 成交量字段自身仍按既有规则保留
+
+    def test_index_and_board_keep_zero_turnover_with_raw_float_shares(self):
+        # 指数/板块原始记录也带 float_shares，但是无意义的极小值 → 不得套用股本公式
+        garbage = {"datetime": _dt("2026-12-18 15:00"), "open": 3619.0,
+                   "high": 3620.0, "low": 3610.0, "close": 3619.74,
+                   "vol": 423009344.0, "amount": 6.2e11,
+                   "float_shares": 2.3228810131157943e-35}
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            idx = self._provider([dict(garbage)]).get_kline(
+                "SH000001", days=1, fq_type="normal")
+            idx_daily = self._provider([dict(garbage)]).get_index_daily(
+                "SH000001", days=1)
+            board = self._provider([dict(garbage)]).get_sector_5min_kline(
+                "881167", bars=1)
+        for bars in (idx, idx_daily, board):
+            self.assertEqual(len(bars), 1)
+            self.assertEqual(bars[0].turnover, 0.0)
+
+    def test_all_public_stock_paths_share_the_same_formula(self):
+        row = self._row(39485268.0, 50130.890625)
+        expected = 39485268.0 / 50130.890625 / 100.0
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            p = self._provider([row])
+            daily = p.get_kline("002728", days=1, fq_type="normal")
+            with patch.object(p, "_client", _FakeMacClient(_FakeDataFrame([row]))):
+                five = p.get_5min_kline("002728", bars=1)
+            with patch.object(p, "_client", _FakeMacClient(_FakeDataFrame([row]))):
+                five_for = p.get_5min_kline_for(
+                    "002728", int(datetime(2026, 12, 18, 9, 30,
+                                           tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000),
+                    fq_type="normal")
+            with patch.object(p, "_client", _FakeMacClient(_FakeDataFrame([row]))):
+                minute = p.get_minute_kline("002728")
+            with patch.object(p, "_client", _FakeMacClient(_FakeDataFrame([row]))):
+                batch = p.batch_get_daily_klines(["002728"], days=1)
+            # get_5min_kline_for_date 复用 get_5min_kline
+            with patch.object(p, "get_5min_kline", return_value=five):
+                five_date = p.get_5min_kline_for_date("002728", self.DAY)
+        for label, bars in (("daily", daily), ("5min", five), ("5min_for", five_for),
+                            ("minute", minute), ("batch", batch["002728"]),
+                            ("5min_for_date", five_date)):
+            with self.subTest(path=label):
+                self.assertEqual(len(bars), 1)
+                self.assertAlmostEqual(bars[0].turnover, expected, places=9)
+        self.assertAlmostEqual(expected, 7.87643457, places=5)
+
+    def test_batch_daily_previously_100x_inflated_is_now_correct(self):
+        # 旧 _to_daily_kbars 按「手/万股」口径返回 vol/float_shares（= 100×百分数）
+        row = self._row(39485268.0, 50130.890625)
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=_fake_et()):
+            p = self._provider([row])
+            out = p.batch_get_daily_klines(["002728"], days=1)
+        bars = out["002728"]
+        self.assertAlmostEqual(bars[0].turnover, 7.87643457, places=5)
+        self.assertLess(bars[0].turnover, 100.0)     # 不是 787.6%

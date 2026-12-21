@@ -39,8 +39,8 @@ IMPL_PREFIX = "builtin.prep_review"
 #: 与 ``review_account.prep.review.config`` 的单一真源保持一致。
 #: ``test_factors_prep_review.test_config_identity_matches_single_source``
 #: 强制二者相等：调权重/阈值必须同 commit 更新这里，从而触发因子版本 bump。
-REVIEW_CONFIG_VERSION = "review_baseline_v1"
-REVIEW_CONFIG_HASH = "d464dae73323"
+REVIEW_CONFIG_VERSION = "review_baseline_v2"
+REVIEW_CONFIG_HASH = "5a259e87556e"
 
 GRADE_MAPPING = {"S": 4.0, "A": 3.0, "B": 2.0, "C": 1.0, "D": 0.0}
 ROLE_MAPPING = {

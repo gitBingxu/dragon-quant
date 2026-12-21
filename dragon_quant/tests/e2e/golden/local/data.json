@@ -163,10 +163,11 @@
       "main_net_amount": -1200000.0
     }
   ],
-  "cookie_status_empty": {
-    "xueqiu": {
-      "ok": false,
-      "length": 0
-    }
+  "cookie_status": {
+    "deprecated": true,
+    "source": "xueqiu",
+    "ok": false,
+    "length": 0,
+    "message": "⚠️ 雪球 Cookie 已弃用：本系统不再使用雪球数据源，也无需任何 Cookie。\n   K 线/分时 → TDX（tmdx，无需 Cookie）；板块 → 同花顺；行情 → 腾讯。\n   该命令仅作为兼容墓碑保留，不会读写 Cookie 文件，也不会访问网络。"
   }
 }

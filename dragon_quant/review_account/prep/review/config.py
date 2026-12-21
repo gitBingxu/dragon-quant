@@ -20,7 +20,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Tuple
 
-CONFIG_VERSION = "review_baseline_v1"
+# review_baseline_v2：市场总仓位预算统一分配 + 归一角色（语义变更，旧版不可混用）。
+CONFIG_VERSION = "review_baseline_v2"
 
 DIMENSIONS: Tuple[str, ...] = ("D1", "D2", "D3", "D4", "D5", "D6")
 

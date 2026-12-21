@@ -95,3 +95,11 @@ Python 不接外网、不做 Cookie 登录、不逆向私有 APP；外部政策 
 
 - 单元：`dragon_quant/tests/test_premarket_{snapshot,context,actions,cli}.py`。
 - E2E：`dragon_quant/tests/e2e/test_premarket.py` + `golden/premarket/context.json`；coverage-map 固定 70 节点 / 19 顶层命令。
+
+## 2026-12-19 严格 T-1 多证据与 PIT（快照质量修复）
+
+- `load_local_trade_days` 改为本地多证据并集：dragons 镜像（含 `window_trade_dates` 窗口）+ 只读 scan 日期 + auction 快照/资产日期 + 真实 prep 事实资产/快照日期（排除仅含 `auction_opening_prints`/`auction_prep_lineage` 的 aux-only 日期）+ stock_daily 有成交（`volume>0`）bar 日期（有界只读扫描）+ 本地 scan_dates；缺证据不凭「没有龙头」推断休市，也不把无效/空辅助资产当交易日。`proven_gap` 单边证明仍只在存在中间交易日证据时为 true。
+- `prep.strictness`：`proven_not_t_minus_1` / `latest_strictly_before`（本地证据无缺口覆盖 `(prep_date, T)` 内每个工作日且 prep 日期为交易日证据）/ `unknown`（缺足够日期证据，不得声称严格 T-1；`proven_gap=null` 仅表示离线未证实间隙）。`proven_gap=true` 时 `plan_usable=false`，每只候选 `action_ceiling.status=observe_only`、`blocked_by=["prep_not_strict_t_minus_1"]`，不允许条件建仓/wait。
+- `prep` 输出新增 `late_written` / `pit_status`：PIT 以目标交易日 09:25（+08:00）为信息截止；prep 快照缺 `created_at` 或写入晚于截止时默认不可用（`prep_written_after_auction`），仅当 `prep_lineage` 为 `source=auction_collect`、`trade_date=T`、`prep_trade_date`/`prep_created_at`/`prep_frozen_at` 与实际快照严格一致、非空 `prep_context_hash` 匹配当前 `strategy_context`、`captured_at ≤ T 09:25`、`prep_created_at ≤ captured_at`、且 `plan_frozen=true` 且当前 `positions` 非空时才可认证（缺哈希/时间/空 positions 一律 fail closed）。存在**可信截日前**冻结血缘但与当前快照日期/计划身份冲突时 `plan_usable=false`、`degraded` 含 `prep_frozen_lineage_conflict`。早于截止真实写入的既有路径保留；写入早于未来目标截止的新计划正常可消费；旧 late 11/18、11/24 不得凭数据修复证明当时可操作。
+- `prep.reconstructed` 暴露重建 provenance（历史 `prep --recompute` 写入 `{at,original_created_at,original_frozen_at,reason,source,retrospective,conditions}`）；`reconstructed.retrospective=true` 只表示回顾重算，`created_at` 仍为实际重算时间，不能伪造历史冻结血缘。
+- `prep_lineage` 资产为独立伴随证据，不算 prep 完整复盘资产（日历/健康投影排除）；`load_local_trade_days`/`opening_evidence.local_trade_dates` 使用同一证据集并保持只读零 DDL。

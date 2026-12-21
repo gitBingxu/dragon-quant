@@ -313,7 +313,11 @@ def build_calendar(
         asset_types = [str(item) for item in (raw.get("asset_types") or [])]
         report = _as_dict(raw.get("report")) or {}
         has_snapshot = bool(raw.get("has_snapshot"))
-        has_real_assets = any(item != "collection_report" for item in asset_types)
+        # 独立历史证据/血缘（opening prints、auction 血缘）不算「当日完整复盘资产」：
+        # opening-only 的日期仍是缺 prep（如真实 11-19）。
+        non_prep_types = {"collection_report", "auction_opening_prints",
+                          "auction_prep_lineage"}
+        has_real_assets = any(item not in non_prep_types for item in asset_types)
         has_prior_snapshot = bool(
             first_snapshot_date and first_snapshot_date < trade_date)
 
@@ -371,7 +375,7 @@ def build_calendar(
             "has_snapshot": has_snapshot,
             "has_assets": has_real_assets,
             "asset_count": sum(1 for item in asset_types
-                               if item != "collection_report"),
+                               if item not in non_prep_types),
             "expected_ok": expected_ok,
             "expected_total": expected_total,
             "expected_missing": expected_missing,

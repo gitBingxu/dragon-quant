@@ -42,7 +42,7 @@ from dragon_quant.infra.assets.stock_daily import (
 from .compute import SHANGHAI, _PLAN_FEEDBACK_KEYS, _PLAN_POSITION_KEYS, _list_of_dicts
 from .rebuild import (
     MIRROR_RETRY_DELAY, WINDOW_TRADING_DAYS, _is_mirror_stale_day,
-    build_dragons_payload, legacy,
+    _local_scan_dates, build_dragons_payload, legacy,
 )
 from .review.pool import derive_pool_codes
 
@@ -116,8 +116,7 @@ def _providers_from_services(services):
     """可选 M2 装配注入：取出 ``ProviderBundle``；无注入返回 None。
 
     None 表示沿用既有 ``TdxProvider()`` / ``THSProvider()`` /
-    ``TencentProvider()`` / ``XueqiuProvider()`` 构造路径，旧调用与
-    monkeypatch 目标保持不变。
+    ``TencentProvider()`` 构造路径，旧调用与 monkeypatch 目标保持不变。
     """
     if services is None:
         return None
@@ -140,6 +139,8 @@ class PrepContext:
     # 避免以空 codes 产出空 payload 覆盖健康存量。
     dragons_ready: bool = False
     window_trade_dates: list = field(default_factory=list)
+    #: 完整已校验交易日历（在线 TDX）；非空时作为 opening 证据的权威日历。
+    trade_calendar: list = field(default_factory=list)
     window_days: int = WINDOW_TRADING_DAYS
     # 本次采集可见的资产视图（存量 + 本次已采 payload）；供 stock_daily / 资金 /
     # 公告采集器读取池依赖，绝不回写 storage。
@@ -149,7 +150,6 @@ class PrepContext:
     review_only: bool = False
     review_codes: list = field(default_factory=list)
     tencent: Optional[object] = None
-    xueqiu: Optional[object] = None
 
 
 @dataclass
@@ -295,7 +295,7 @@ def _collect_dragons(ctx: PrepContext) -> dict:
     payload = build_dragons_payload(
         window, ctx.window_days, trade_date=ctx.trade_date,
         window_source="calendar", day_rows=day_rows, day_errors=day_errors,
-        stale=stale)
+        stale=stale, scan_dates=_local_scan_dates())
 
     errors = [f"{d['trade_date']}: {d['error']}"
               for d in payload["days"] if d.get("error")]
@@ -631,6 +631,7 @@ def _collect_stock_daily(ctx: PrepContext) -> dict:
             "missing": missing,
             "ratio": round(returned_n / requested_n, 4) if requested_n else None,
         },
+        "price_basis": _stock_daily_price_basis(rows),
         "truncated": bool(pool.get("truncated")),
         "review_codes": _dedupe_codes(
             list(existing.get("review_codes") or []) + list(ctx.review_codes or []))
@@ -654,6 +655,14 @@ def _collect_stock_daily(ctx: PrepContext) -> dict:
     _stock_daily_log.info("stock_daily pool=%d recent=%d union=%d",
                           len(pool_codes), len(recent_codes), len(fetch_codes))
     return payload
+
+
+def _stock_daily_price_basis(rows) -> dict:
+    """stock_daily 口径摘要（供消费方识别旧 QFQ/未知口径，绝不假装都是 raw）。"""
+
+    from dragon_quant.infra.assets.stock_daily import price_basis_summary
+
+    return price_basis_summary(rows)
 
 
 def _stock_daily_suspicious(payload: dict) -> Optional[str]:
@@ -777,6 +786,10 @@ def _local_auction_rows(trade_date: str) -> dict[str, dict]:
         code = asset.get("code")
         summary = _auction_item_summary(asset.get("items"))
         if isinstance(code, str) and code and summary:
+            quote = asset.get("quote") if isinstance(asset.get("quote"), dict) else {}
+            prev_close = quote.get("prev_close")
+            if isinstance(prev_close, (int, float)) and not isinstance(prev_close, bool) and prev_close > 0:
+                summary = {**summary, "official_prev_close": float(prev_close)}
             rows[code] = summary
     return rows
 
@@ -798,6 +811,63 @@ def _prior_auction_amounts(codes: list[str], ctx: PrepContext) -> dict[str, list
             history[code].append(
                 row["amount"] if row and row.get("amount") is not None else None)
     return history
+
+
+def _opening_evidence_for_feedback(ctx: PrepContext, codes: list[str]):
+    """T+1 反馈的真实 opening print 证据（有界补取 + 只读比例）；失败降级。"""
+
+    report: dict = {"prior_trade_dates": [], "fetch": None,
+                    "history_backfill": None, "coverage": {}, "degraded": []}
+    try:
+        from dragon_quant.infra.assets import db as assets_db
+        from dragon_quant.review_account import opening_evidence as oe
+
+        authoritative = bool(ctx.trade_calendar)
+        calendar_days = (list(ctx.trade_calendar) if authoritative
+                         else sorted(set(ctx.window_trade_dates or [])
+                                     | set(oe.local_trade_dates())))
+        prior = oe.strict_prior_trade_dates(ctx.trade_date, calendar_days, 5)
+        report["prior_trade_dates"] = prior
+        from dragon_quant.infra import clock
+
+        stamp = clock.now(SHANGHAI).isoformat(timespec="seconds")
+        tdx = getattr(ctx, "tdx", None)
+        if tdx is not None and callable(getattr(tdx, "get_opening_print", None)):
+            stored = assets_db.list_auction_opening_prints(
+                [ctx.trade_date], codes=codes)
+            missing = [
+                code for code in codes
+                if ((stored.get(ctx.trade_date) or {}).get(code) or {}).get("status") != "ok"
+            ]
+            if missing:
+                records, fetch_report = oe.fetch_opening_prints(
+                    tdx, ctx.trade_date, missing, retrieved_at=stamp)
+                report["fetch"] = fetch_report
+                if records:
+                    oe.store_opening_prints(
+                        ctx.trade_date, records, as_of=stamp,
+                        diagnostics=fetch_report)
+            if prior:
+                report["history_backfill"] = oe.backfill_history(
+                    tdx, ctx.trade_date, codes, prior,
+                    retrieved_at=stamp, max_pairs=60)
+        official: dict[str, Any] = {}
+        try:
+            for asset in assets_db.list_auction_assets(ctx.trade_date):
+                quote = asset.get("quote") if isinstance(asset, dict) else None
+                if isinstance(quote, dict) and asset.get("code"):
+                    official[str(asset["code"])] = quote.get("open_px")
+        except Exception:
+            official = {}
+        ratios = oe.ratios_for_codes(
+            ctx.trade_date, codes, prior, official_open_by_code=official,
+            calendar=calendar_days,
+            calendar_authoritative=authoritative)
+        report["coverage"] = oe.coverage_summary(ratios)
+        return ratios, report
+    except Exception as exc:
+        report["degraded"].append(f"{type(exc).__name__}: {exc}")
+        return {}, report
 
 
 def _collect_auction_feedback(ctx: PrepContext) -> dict:
@@ -824,18 +894,47 @@ def _collect_auction_feedback(ctx: PrepContext) -> dict:
 
     local = _local_auction_rows(ctx.trade_date)
     history = _prior_auction_amounts(codes, ctx)
+    opening_by_code, opening_report = _opening_evidence_for_feedback(
+        ctx, codes)
     rows: dict[str, dict] = {}
     sources: set[str] = set()
     for code in codes:
+        opening = opening_by_code.get(code) or {}
         summary = local.get(code)
+        opening_status = opening.get("opening_print_status")
+        mismatch = opening_status == "official_open_mismatch"
         if summary:
-            rows[code] = {
+            real_price = (opening.get("opening_price")
+                          if opening_status == "ok" else None)
+            row = {
                 **summary,
+                **{
+                    key: opening.get(key) for key in (
+                        "opening_print_status", "opening_price",
+                        "opening_lots", "opening_amount",
+                        "opening_amount_ratio", "opening_amount_ratio_basis",
+                        "opening_amount_history_n",
+                        "opening_volume_ratio_5d",
+                        "opening_volume_ratio_partial",
+                        "opening_volume_history_n",
+                        "opening_official_open_check")},
+                "price": real_price if real_price is not None else summary.get("price"),
                 "source": "auction_assets",
                 "verified": True,
                 "prev_amounts": history.get(code, []),
                 "unknown_reason": None,
             }
+            if opening_status == "ok" and real_price is not None:
+                if opening.get("opening_amount") is not None:
+                    row["amount"] = opening.get("opening_amount")
+                # 真实 print 与虚拟盘口 matched/unmatched 不混用。
+                row["matched"] = None
+                row["unmatched"] = None
+            elif mismatch:
+                row.update({"price": None, "amount": None, "matched": None,
+                            "unmatched": None, "verified": False,
+                            "unknown_reason": "opening_official_open_mismatch"})
+            rows[code] = row
             sources.add("auction_assets")
             continue
         payload["backfill"]["attempted"] += 1
@@ -847,8 +946,11 @@ def _collect_auction_feedback(ctx: PrepContext) -> dict:
         else:
             error = None
         if isinstance(snapshot, dict) and (snapshot.get("price") or 0) > 0:
-            rows[code] = {
-                "price": snapshot.get("price"),
+            real_price = (opening.get("opening_price")
+                          if opening_status == "ok"
+                          else None)
+            row = {
+                "price": real_price if real_price is not None else snapshot.get("price"),
                 "amount": snapshot.get("amount"),
                 "matched": snapshot.get("matched"),
                 "unmatched": snapshot.get("unmatched"),
@@ -856,7 +958,27 @@ def _collect_auction_feedback(ctx: PrepContext) -> dict:
                 "verified": True,
                 "prev_amounts": history.get(code, []),
                 "unknown_reason": None,
+                **{
+                    key: opening.get(key) for key in (
+                        "opening_print_status", "opening_price",
+                        "opening_lots", "opening_amount",
+                        "opening_amount_ratio", "opening_amount_ratio_basis",
+                        "opening_amount_history_n",
+                        "opening_volume_ratio_5d",
+                        "opening_volume_ratio_partial",
+                        "opening_volume_history_n",
+                        "opening_official_open_check")},
             }
+            if opening_status == "ok" and real_price is not None:
+                if opening.get("opening_amount") is not None:
+                    row["amount"] = opening.get("opening_amount")
+                row["matched"] = None
+                row["unmatched"] = None
+            elif mismatch:
+                row.update({"price": None, "amount": None, "matched": None,
+                            "unmatched": None, "verified": False,
+                            "unknown_reason": "opening_official_open_mismatch"})
+            rows[code] = row
             sources.add("tdx_same_day")
             payload["backfill"]["ok"] += 1
             continue
@@ -864,13 +986,24 @@ def _collect_auction_feedback(ctx: PrepContext) -> dict:
             "price": None, "amount": None, "matched": None, "unmatched": None,
             "source": "missing", "verified": False,
             "prev_amounts": history.get(code, []),
-            "unknown_reason": "auction_backfill_failed",
+            "unknown_reason": ("opening_official_open_mismatch" if mismatch
+                               else "auction_backfill_failed"),
+            **{
+                key: opening.get(key) for key in (
+                    "opening_print_status", "opening_price", "opening_lots",
+                    "opening_amount", "opening_amount_ratio",
+                    "opening_amount_ratio_basis", "opening_amount_history_n",
+                    "opening_volume_ratio_5d",
+                    "opening_volume_ratio_partial",
+                    "opening_volume_history_n",
+                    "opening_official_open_check")},
         }
         sources.add("missing")
         payload["backfill"]["failed"].append(
             {"code": code, "error": error or "empty_snapshot"})
 
     payload["rows_by_code"] = rows
+    payload["opening_prints"] = opening_report
     payload["sources"] = sorted(sources)
     payload["unverified_count"] = sum(
         1 for row in rows.values() if not row.get("verified"))
@@ -945,7 +1078,7 @@ def _collect_macro(ctx: PrepContext) -> dict:
 
     源对象：tdx（扩展行情日 K，主链路）、yahoo（仅美债/黄金回退）。
     日经/A50 的 priority 只有 tdx，无回退；全部失败由 collect_macro 抛 RuntimeError。
-    腾讯/雪球 provider 的宏观方法保留历史契约，但当前 MACRO_SPECS 无该源路由。
+    雪球源已退役（当前 MACRO_SPECS 无该源路由，provider 也不再提供）。
     """
     sources = {
         "tdx": ctx.tdx,
@@ -1111,7 +1244,8 @@ def _collect_all(trade_date: str, *, window_trade_dates: list,
                  now: Optional[datetime] = None,
                  services=None,
                  review_only: bool = False,
-                 review_codes: Optional[list] = None) -> tuple[dict[str, dict], dict]:
+                 review_codes: Optional[list] = None,
+                 calendar: Optional[list] = None) -> tuple[dict[str, dict], dict]:
     """采集段：只执行 ``asset_types`` 指定的 collector，逐项隔离异常。
 
     - 可采性由调用方（``plan_prep``）决定；入口对不可采/未知类型直接 ``ValueError``，
@@ -1123,8 +1257,8 @@ def _collect_all(trade_date: str, *, window_trade_dates: list,
       任何异常都不写 payload，保证「在 payloads 中 = 本次成功且 payload 与状态自洽」。
     - ``window_trade_dates`` 必填（由 ``resolve_window_dates`` 从已校验日历解析）；
       ``now`` 与 run_prep 的门禁共用同一实例（ctx.today / as_of 同源）。
-    - ``services`` 为可选 M2 装配注入口：其 ``providers`` 非空时四个 provider 全部
-      取自 bundle（不构造任何默认 provider）；省略或 bundle 为空时沿用旧构造路径。
+    - ``services`` 为可选 M2 装配注入口：其 ``providers`` 非空时三个 provider（tdx/ths/tencent）
+      全部取自 bundle（不构造任何默认 provider）；省略或 bundle 为空时沿用旧构造路径。
     - ``review_only`` / ``review_codes``：review 独立修复模式，只请求缺失代码并与
       存量 payload 按键合并；调用方不得把本次 report 并入 ``collection_report``。
     """
@@ -1141,8 +1275,8 @@ def _collect_all(trade_date: str, *, window_trade_dates: list,
         tdx=tdx or (bundle.tdx if bundle is not None else legacy("TdxProvider")()),
         ths=bundle.ths if bundle is not None else legacy("THSProvider")(),
         tencent=bundle.tencent if bundle is not None else legacy("TencentProvider")(),
-        xueqiu=bundle.xueqiu if bundle is not None else legacy("XueqiuProvider")(),
         window_trade_dates=list(window_trade_dates),
+        trade_calendar=list(calendar or []),
         window_days=window_days,
         collected=dict(seeded),
         review_only=review_only,
@@ -1203,15 +1337,19 @@ def _prepare_assets(assets: dict, trade_date: str) -> tuple[dict[str, dict], lis
     degraded 中可见（历史日 same_day_only 不采集、不写 report 时尤其重要）。
     原始 payload 仍保留在 prep_assets 中供审计，仅 compute 不消费。
     """
+    from dragon_quant.infra.assets import db as assets_db
+
     report = assets.get("collection_report")
     report = report if isinstance(report, dict) else {}
     usable: dict[str, dict] = {}
     degraded: list[str] = []
     seen: set[str] = set()
     dynamic_keys = [k for k in list(assets) + list(report)
-                    if k not in _REPORT_AUDIT_KEYS]
+                    if k not in _REPORT_AUDIT_KEYS
+                    and k not in assets_db.AUX_PREP_ASSET_TYPES]
     for asset_type in list(_collectors()) + dynamic_keys:
-        if asset_type in seen or asset_type == "collection_report":
+        if (asset_type in seen or asset_type == "collection_report"
+                or asset_type in assets_db.AUX_PREP_ASSET_TYPES):
             continue
         seen.add(asset_type)
         checked = _usable_payload(asset_type, assets.get(asset_type),
@@ -1271,6 +1409,8 @@ def _window_degradations(payload) -> list[str]:
     days = _list_of_dicts(payload.get("days"))
     if any(_is_mirror_stale_day(day) for day in days):
         marks.append("dragons_mirror_missing_day")
+    if any(day.get("status") == "missing" for day in days):
+        marks.append("dragons_scan_missing")
     if any(day.get("status") in ("empty", "error") and not _is_mirror_stale_day(day)
            for day in days):
         marks.append("dragons_partial")

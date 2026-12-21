@@ -111,8 +111,26 @@ def _actions(verdict: AuctionVerdict) -> list[dict]:
     return actions[:4]
 
 
+# 真实 opening print 可观测键（独立于旧 volume_ratio_5d / 虚拟盘口强度）。
+OPENING_RAW_DEFAULTS = {
+    "opening_print_status": "missing",
+    "opening_print_confirmable": False,
+    "opening_print_time": None,
+    "opening_price": None,
+    "opening_lots": None,
+    "opening_amount": None,
+    "opening_amount_ratio": None,
+    "opening_amount_ratio_basis": None,
+    "opening_amount_history_n": 0,
+    "opening_volume_ratio_5d": None,
+    "opening_volume_ratio_partial": None,
+    "opening_volume_history_n": 0,
+    "opening_official_open_check": None,
+}
+
+
 def evaluate(code: str, items: list[dict], quote=None, *,
-             history=None, name: str = "") -> AuctionVerdict:
+             history=None, name: str = "", opening=None) -> AuctionVerdict:
     """单只评价（纯函数）。任何异常都由调用方按股票隔离。"""
     if not items:
         verdict = _unavailable(code, "items_empty", reject_reason=R.AUCTION_ITEMS_MISSING,
@@ -153,6 +171,11 @@ def evaluate(code: str, items: list[dict], quote=None, *,
 
     feats = compute_features(norm, quote, history, code=code)
     raw = feats["raw"]
+    # 真实 opening print 字段只增不改旧字段/强度公式，缺失不降低 data_quality。
+    raw.update(OPENING_RAW_DEFAULTS)
+    if isinstance(opening, dict):
+        raw.update({key: opening.get(key) for key in OPENING_RAW_DEFAULTS
+                    if key in opening})
     flags = feats["flags"]
     quality = DataQuality(status="ok", completeness=0.0)
     for reason in feats["reasons"]:
@@ -220,6 +243,9 @@ def evaluate(code: str, items: list[dict], quote=None, *,
         "float_shares_source": raw.get("float_shares_source"),
         "quote_fields_used": list(feats["quote_fields_used"]),
         "event_density_ratio": raw.get("event_density_ratio"),
+        "opening_print_status": raw.get("opening_print_status"),
+        "opening_amount_ratio": raw.get("opening_amount_ratio"),
+        "opening_volume_ratio_5d": raw.get("opening_volume_ratio_5d"),
     }
     reference_prices = {
         "prev_close": prev_close,
@@ -305,17 +331,20 @@ def snapshot_summary(payload: dict) -> dict:
     }
 
 
-def evaluate_batch(assets: list[dict], *, history=None, names=None) -> tuple:
+def evaluate_batch(assets: list[dict], *, history=None, names=None,
+                   opening_by_code=None) -> tuple:
     """唯一批量入口：evaluate → rank → serialize。返回 4 元组。
 
     ``assets``: ``[{"code", "items", "quote"}]``；``history``:
-    ``{code: {"dates": [...], "last_matched_lots": [...]}}``。
+    ``{code: {"dates": [...], "last_matched_lots": [...]}}``；
+    ``opening_by_code``: ``{code: 真实 opening print 比例字段}``（独立证据）。
     单股异常隔离，不中断整批。
     """
     from .serialize import verdict_to_payload
 
     names = names or {}
     history = history or {}
+    opening_by_code = opening_by_code or {}
     verdicts, failures, summaries = [], [], {}
     for asset in assets:
         code = asset["code"]
@@ -323,6 +352,7 @@ def evaluate_batch(assets: list[dict], *, history=None, names=None) -> tuple:
             verdicts.append(evaluate(
                 code, asset.get("items") or [], asset.get("quote"),
                 history=history.get(code),
+                opening=opening_by_code.get(code),
                 name=names.get(code) or asset.get("name") or ""))
         except Exception as exc:                      # 单股失败隔离
             failures.append({"code": code, "stage": "score",

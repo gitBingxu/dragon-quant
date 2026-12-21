@@ -7,6 +7,7 @@ provider 装配：显式 ``services`` 优先，缺失时走 runtime factory（�
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from dragon_quant.review_account.auction.context import (
@@ -143,11 +144,162 @@ def _load_history(assets_db, trade_date: str, score_inputs, warnings) -> dict:
         return {}
 
 
+_CST = timezone(timedelta(hours=8))
+
+
+def _context_hash(context) -> str | None:
+    """strategy_context canonical JSON → sha256 前 12 位（与 premarket 同法）。"""
+
+    if not isinstance(context, dict):
+        return None
+    import hashlib
+    import json
+
+    try:
+        encoded = json.dumps(context, sort_keys=True, ensure_ascii=False,
+                             default=str).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(encoded).hexdigest()[:12]
+
+
+def _lineage_trustworthy(existing, trade_date: str) -> bool:
+    """已存血缘是否完整可信（哈希/时间/身份齐备）：可信首次血缘不可覆盖。"""
+
+    if not isinstance(existing, dict):
+        return False
+    if existing.get("source") != "auction_collect":
+        return False
+    if existing.get("trade_date") != trade_date:
+        return False
+    if not isinstance(existing.get("prep_context_hash"), str) \
+            or not existing.get("prep_context_hash"):
+        return False
+    if not isinstance(existing.get("captured_at"), str) \
+            or not existing.get("captured_at"):
+        return False
+    if not isinstance(existing.get("prep_trade_date"), str) \
+            or not existing.get("prep_trade_date"):
+        return False
+    if not isinstance(existing.get("prep_created_at"), str) \
+            or not existing.get("prep_created_at"):
+        return False
+    return True
+
+
+def _freeze_prep_lineage(trade_date: str, snapshot_date: str | None,
+                         warnings: list) -> None:
+    """采集时冻结严格 T-1 prep 血缘（伴随资产 ``auction_prep_lineage``）。
+
+    读取实际被候选池使用的快照（``snapshot_date``）；冻结真实日期/非空哈希/
+    实际写入时间与真实 captured_at；``plan_frozen`` 仅在存在真实 positions 时为
+    True。缺哈希/时间不认证。重复采集/--force 不覆盖可信首次血缘。
+    """
+
+    if not snapshot_date:
+        return
+    try:
+        from dragon_quant.infra.assets import db as assets_db
+
+        try:
+            existing_lineage = assets_db.get_prep_asset_readonly(
+                trade_date, assets_db.PREP_LINEAGE_ASSET_TYPE)
+        except Exception:
+            existing_lineage = None
+        if _lineage_trustworthy(existing_lineage, trade_date):
+            return
+        payload = None
+        meta: dict = {}
+        try:
+            payload, meta = assets_db.get_prep_snapshot(
+                snapshot_date, source="v2", with_meta=True)
+        except TypeError:
+            # 兼容仅支持旧签名的注入/测试替身：无元数据也能冻结计划血缘。
+            payload = assets_db.get_prep_snapshot(snapshot_date, source="v2")
+            meta = {}
+        if not isinstance(payload, dict):
+            return
+        if payload.get("trade_date") not in (None, snapshot_date):
+            return
+        context = payload.get("strategy_context")
+        context_hash = _context_hash(context)
+        positions = context.get("positions") if isinstance(context, dict) else None
+        has_positions = isinstance(positions, list) and len(positions) > 0
+        from dragon_quant.infra import clock
+
+        lineage = {
+            "schema_version": 1,
+            "trade_date": trade_date,
+            "prep_trade_date": snapshot_date,
+            "prep_created_at": (meta or {}).get("created_at"),
+            "prep_context_hash": context_hash,
+            "prep_frozen_at": (context or {}).get("frozen_at")
+            if isinstance(context, dict) else None,
+            "prep_available": True,
+            "prep_positions_count": len(positions) if isinstance(positions, list) else 0,
+            "plan_frozen": bool(context_hash and has_positions),
+            "captured_at": clock.now(_CST).isoformat(timespec="seconds"),
+            "source": "auction_collect",
+        }
+        assets_db.save_prep_assets(
+            trade_date, {assets_db.PREP_LINEAGE_ASSET_TYPE: lineage})
+    except Exception:
+        # 血缘是伴随证据，失败不阻断 auction 采集（缓存/回放时缺失显式可见）。
+        return
+
+
+def _collect_opening_prints(trade_date, codes, calendar_dates, quote_map,
+                            services, warnings):
+    """当前日真实 opening print 采集 + 有界历史补取 + 额比计算（失败降级）。"""
+
+    report = {"prior_trade_dates": [], "fetch": None,
+              "history_backfill": None, "coverage": {}, "degraded": []}
+    try:
+        from dragon_quant.review_account import opening_evidence as oe
+
+        prior = oe.strict_prior_trade_dates(trade_date, calendar_dates, 5)
+        report["prior_trade_dates"] = prior
+        if not prior:
+            report["degraded"].append("calendar_unavailable_for_opening_history")
+        bundle = getattr(services, "providers", None)
+        tdx = getattr(bundle, "tdx", None)
+        from dragon_quant.infra import clock
+
+        stamp = clock.now(_CST).isoformat(timespec="seconds")
+        if tdx is not None and callable(getattr(tdx, "get_opening_print", None)):
+            records, fetch_report = oe.fetch_opening_prints(
+                tdx, trade_date, codes, retrieved_at=stamp)
+            report["fetch"] = fetch_report
+            if records:
+                oe.store_opening_prints(
+                    trade_date, records, as_of=stamp,
+                    diagnostics=fetch_report)
+            if prior:
+                report["history_backfill"] = oe.backfill_history(
+                    tdx, trade_date, codes, prior, retrieved_at=stamp)
+        else:
+            degraded = ("opening_print_provider_unsupported" if tdx is not None
+                        else "opening_print_provider_missing")
+            report["fetch"] = {"supported": False, "degraded": [degraded]}
+        official = {code: getattr(quote, "open_px", None)
+                    for code, quote in (quote_map or {}).items()}
+        ratios = oe.ratios_for_codes(
+            trade_date, codes, prior, official_open_by_code=official,
+            calendar=calendar_dates, calendar_authoritative=True)
+        report["coverage"] = oe.coverage_summary(ratios)
+        return ratios, report
+    except Exception as exc:
+        warnings.append(f"⚠️ 真实开盘成交证据降级（{type(exc).__name__}: {exc}）")
+        report["degraded"].append(f"{type(exc).__name__}: {exc}")
+        return {}, report
+
+
 def _score_inputs(assets_db, trade_date, score_inputs, by_code,
-                  persisted, saved, warnings):
+                  persisted, saved, warnings, *, opening_by_code=None):
     names = _render_names(by_code, persisted, saved)
     history = _load_history(assets_db, trade_date, score_inputs, warnings)
-    return evaluate_batch(score_inputs, history=history, names=names)
+    return evaluate_batch(score_inputs, history=history, names=names,
+                          opening_by_code=opening_by_code)
 
 
 # 已存快照中至少含一个键才算「可解析」；排除 ``{}`` / 仅 code 的空壳。
@@ -211,6 +363,23 @@ def _snapshot_outcome(trade_date: str, usable: dict[str, dict],
     if not payloads:
         return None
 
+    opening_report: dict = {"mode": "snapshot", "prior_trade_dates": [],
+                            "coverage": {}, "degraded": []}
+    try:
+        from dragon_quant.review_account import opening_evidence as oe
+
+        local_days = oe.local_trade_dates()
+        prior = oe.strict_prior_trade_dates(trade_date, local_days, 5)
+        ratios = oe.ratios_for_codes(
+            trade_date, sorted(payloads), prior, calendar=local_days,
+            calendar_authoritative=False)
+        opening_report.update({
+            "prior_trade_dates": prior,
+            "coverage": oe.coverage_summary(ratios),
+        })
+    except Exception as exc:
+        opening_report["degraded"].append(f"{type(exc).__name__}: {exc}")
+
     payload = {
         "ok": not failed,
         "mode": "snapshot",
@@ -240,6 +409,7 @@ def _snapshot_outcome(trade_date: str, usable: dict[str, dict],
         "snapshot_skipped": "cache_hit",
         "snapshot_error": None,
         "snapshots": snapshots,
+        "opening_prints": opening_report,
         "strategy_context": build_strategy_context_from_snapshots(
             trade_date, payloads, failed=failed),
     }
@@ -296,6 +466,7 @@ def run_auction(*, pool: str = "prep", days=None, services=None,
     by_code: dict = {}
     recent_dates: list = []
     days_ignored = False
+    calendar_dates: list[str] = []
 
     if pool_mode == "prep":
         calendar = None
@@ -307,6 +478,7 @@ def run_auction(*, pool: str = "prep", days=None, services=None,
             warnings.append(
                 f"⚠️ T-1 交易日历不可用（{type(exc).__name__}: {exc}），回退 legacy 池")
         if calendar:
+            calendar_dates = list(calendar)
             from dragon_quant.review_account.market import (
                 candidate_dates, candidate_loader, collect_candidates_ex,
             )
@@ -324,6 +496,9 @@ def run_auction(*, pool: str = "prep", days=None, services=None,
                 ctx = {**ctx, "fallback_reason": "candidate_pool_error",
                        "degraded": [f"候选池构造失败：{type(exc).__name__}: {exc}"]}
                 warnings.append(f"⚠️ 候选池构造失败（{exc}），回退 legacy 池")
+            if ctx.get("pool_source") == "prep":
+                _freeze_prep_lineage(
+                    trade_date, ctx.get("prep_snapshot_date"), warnings)
             by_code = {c["code"]: (c.get("name") or "")
                        for c in (candidates or []) if c.get("code")}
             if ctx.get("pool_source") == "legacy":
@@ -484,8 +659,12 @@ def run_auction(*, pool: str = "prep", days=None, services=None,
             score_inputs.append({"code": code, "items": asset["items"],
                                  "quote": score_quote})
 
+    opening_by_code, opening_report = _collect_opening_prints(
+        trade_date, codes, calendar_dates, quote_map, resolved_services,
+        warnings)
     payloads, score_failures, summaries, evaluations = _score_inputs(
-        assets_db, trade_date, score_inputs, by_code, persisted, saved, warnings)
+        assets_db, trade_date, score_inputs, by_code, persisted, saved, warnings,
+        opening_by_code=opening_by_code)
     failed.extend(score_failures)
     snapshot_saved_count, snapshot_error, snapshot_skipped = 0, None, None
     if payloads:
@@ -539,6 +718,7 @@ def run_auction(*, pool: str = "prep", days=None, services=None,
         "snapshot_skipped": snapshot_skipped,
         "snapshot_error": snapshot_error,
         "snapshots": [summaries[c] for c in sorted(summaries)],
+        "opening_prints": opening_report,
         "strategy_context": strategy_context,
     }
 

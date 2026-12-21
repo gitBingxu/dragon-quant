@@ -1,6 +1,7 @@
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 from dragon_quant.infra.models import KBar
 from dragon_quant.review_account.data import historical_events
@@ -400,19 +401,169 @@ class TestMarketAndSimulator(unittest.TestCase):
             with self.assertRaises(ValueError):
                 StrategyConfig.from_dict(values)
 
-    def test_provider_intraday_unadjusted(self):
-        from dragon_quant.infra.provider.xueqiu import XueqiuProvider
-        with patch("dragon_quant.infra.provider.xueqiu._fetch", return_value={}) as fetch:
-            XueqiuProvider().get_5min_kline_for("600001", at(DAY, "09:30"), fq_type="normal")
-        self.assertIn("type=normal", fetch.call_args.args[0])
+    def test_market_data_requests_unadjusted_daily_k(self):
+        """账户日 K 必须走不复权（normal → NONE），否则成交价与涨跌停失真。"""
+        from dragon_quant.review_account.data import MarketData
 
-    def test_daily_lookback_scales(self):
-        from dragon_quant.infra.provider.xueqiu import XueqiuProvider
-        with patch(
-                "dragon_quant.infra.provider.xueqiu.time.time", return_value=1800000000), \
-                patch("dragon_quant.infra.provider.xueqiu._fetch", return_value={}) as fetch:
-            XueqiuProvider().get_kline("600001", days=500)
-        self.assertIn(f"begin={1800000000000 - 1000 * 86400000}", fetch.call_args.args[0])
+        provider = MagicMock(name="tdx")
+        provider.name = "tdx"
+        provider.get_kline.return_value = history(DAY)
+        cache = MagicMock()
+        cache.load_for_trade_date.return_value = None
+        data = MarketData(provider=provider, cache=cache)
+        data.daily("600001", "2026-05-01")
+        assert provider.get_kline.call_args.kwargs["fq_type"] == "normal"
+
+    def test_market_data_intraday_requests_unadjusted_five_min(self):
+        """账户 5 分钟 K 必须走不复权（normal → NONE），且以目标日 09:30 为锚。"""
+        from dragon_quant.review_account.data import MarketData
+
+        provider = MagicMock(name="tdx")
+        provider.name = "tdx"
+        provider.get_5min_kline_for.return_value = bars(DAY)
+        cache = MagicMock()
+        cache.load_for_trade_date.return_value = None
+        data = MarketData(provider=provider, cache=cache)
+        data.intraday("600001", DAY)
+        args, kwargs = provider.get_5min_kline_for.call_args
+        assert args == ("600001", at(DAY, "09:30"))
+        assert kwargs["fq_type"] == "normal"
+
+    def test_offline_reuses_the_same_provider_cache_without_network(self):
+        """离线模式必须复用同 provider 的已有缓存，且不调用 provider。"""
+        from dragon_quant.review_account.data import MarketData
+
+        provider = MagicMock(name="tdx")
+        provider.name = "tdx"
+        cache = MagicMock()
+        cache.load_for_trade_date.return_value = history(DAY)
+        data = MarketData(provider=provider, cache=cache, offline=True)
+        bars = data.daily("600001", "2026-05-01")
+        self.assertEqual(len(bars), len(history(DAY)))
+        provider.get_kline.assert_not_called()
+        cache.set_for_trade_date.assert_not_called()
+        # 缓存键带 provider 身份：离线读取命中的是 tdx 自己的键空间。
+        key = cache.load_for_trade_date.call_args.args[0]
+        self.assertTrue(key.startswith("kline:day:tdx:normal:"))
+
+    def test_account_cache_keys_carry_provider_identity_and_period(self):
+        """迁移后缓存键必须带 provider 身份/复权/周期，旧雪球缓存不得伪装成 tdx。"""
+        from dragon_quant.review_account.data import MarketData
+
+        provider = MagicMock(name="tdx")
+        provider.name = "tdx"
+        provider.get_kline.return_value = history(DAY)
+        provider.get_5min_kline_for.return_value = bars(DAY)
+        cache = MagicMock()
+        cache.load_for_trade_date.return_value = None
+        data = MarketData(provider=provider, cache=cache)
+        data.daily("600001", "2026-05-01")
+        data.intraday("600001", DAY)
+        daily_key = cache.load_for_trade_date.call_args_list[0].args[0]
+        bars_key = cache.load_for_trade_date.call_args_list[1].args[0]
+        assert daily_key.startswith("kline:day:tdx:normal:")
+        assert bars_key.startswith("kline:5min:tdx:normal:")
+        assert "600001" in daily_key and "600001" in bars_key
+
+    # ── TDX 换手率契约版本（3496f20 的 TDX K 线 turnover 恒 0，不能命中修正后口径）──
+
+    def test_tdx_account_cache_keys_carry_turnover_contract_version(self):
+        from dragon_quant.review_account.data import MarketData
+
+        provider = MagicMock(name="tdx")
+        provider.name = "tdx"
+        provider.get_kline.return_value = history(DAY)
+        provider.get_5min_kline_for.return_value = bars(DAY)
+        cache = MagicMock()
+        cache.load_for_trade_date.return_value = None
+        data = MarketData(provider=provider, cache=cache)
+        data.daily("600001", "2026-05-01")
+        data.intraday("600001", DAY)
+        daily_key = cache.load_for_trade_date.call_args_list[0].args[0]
+        bars_key = cache.load_for_trade_date.call_args_list[1].args[0]
+        assert daily_key.startswith("kline:day:tdx:normal:turnover-v2:600001:")
+        assert bars_key.startswith("kline:5min:tdx:normal:turnover-v2:600001")
+
+    def test_non_tdx_provider_cache_keys_stay_unversioned(self):
+        """版本段只加给 TDX；自定义/注入 fake provider 的 key 契约保持不变。"""
+        from dragon_quant.review_account.data import MarketData
+
+        for name in ("fake", "tencent"):
+            provider = MagicMock(name=name)
+            provider.name = name
+            provider.get_kline.return_value = history(DAY)
+            cache = MagicMock()
+            cache.load_for_trade_date.return_value = None
+            data = MarketData(provider=provider, cache=cache)
+            data.daily("600001", "2026-05-01")
+            key = cache.load_for_trade_date.call_args.args[0]
+            assert key.startswith(f"kline:day:{name}:normal:600001:")
+            assert "turnover-v2" not in key
+
+    def test_old_tdx_zero_turnover_cache_is_never_used_and_new_key_is_reused(self):
+        """真实磁盘缓存：旧 v1 key（零换手）不得命中；修正后的 key 可离线复用。"""
+        import tempfile
+        from pathlib import Path
+
+        from dragon_quant.infra.storage.cache import DataCache
+        from dragon_quant.review_account.data import MarketData
+
+        from dragon_quant.infra import clock as runtime_clock
+
+        pinned = runtime_clock.FixedClock(
+            datetime(2026, 9, 7, 16, 0, tzinfo=ZoneInfo("Asia/Shanghai")))
+        previous_clock = runtime_clock.set_clock(pinned)
+        self.addCleanup(runtime_clock.set_clock, previous_clock)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = DataCache(cache_dir=Path(tmp))
+            today = "2026-09-07"
+            old_key = "kline:day:tdx:normal:600001:{days}"
+            provider = MagicMock(name="tdx")
+            provider.name = "tdx"
+            provider.get_kline.return_value = history(DAY)
+            data = MarketData(provider=provider, cache=cache)
+            days = max(260, (date.fromisoformat(today) - date.fromisoformat("2026-05-01")).days + 90)
+            # 模拟 3496f20 持久化的旧 v1 行：turnover 恒 0
+            legacy = [KBar(b.timestamp, b.volume, b.open, b.high, b.low, b.close,
+                           b.chg, b.pct, 0.0, b.amount) for b in history(DAY)]
+            cache.set_for_trade_date(old_key.format(days=days), legacy, today,
+                                     namespace="account")
+            legacy_file = cache._trade_date_path(old_key.format(days=days), today,
+                                                 namespace="account")
+            assert legacy_file.exists()
+
+            # 在线：旧 key 不被读取 → 走 provider 拉取并写新 key（换手率非零）
+            loaded = data.daily("600001", "2026-05-01")
+            assert provider.get_kline.call_count == 1
+            assert all(b.turnover > 0 for b in loaded)
+            # 旧缓存文件保留原状（不迁移、不删除）
+            assert legacy_file.exists()
+
+            # 新 key 已落盘且 DataCache 仍能识别类型（registry 前缀匹配）
+            new_key = f"kline:day:tdx:normal:turnover-v2:600001:{days}"
+            assert cache._trade_date_path(new_key, today, namespace="account").exists()
+
+            # 离线（全新 cache 实例，清空内存）：只从新 key 复用，不再触网
+            fresh_cache = DataCache(cache_dir=Path(tmp))
+            offline_provider = MagicMock(name="tdx")
+            offline_provider.name = "tdx"
+            offline = MarketData(provider=offline_provider, cache=fresh_cache,
+                                 offline=True)
+            reused = offline.daily("600001", "2026-05-01")
+            offline_provider.get_kline.assert_not_called()
+            assert len(reused) == len(history(DAY))
+            assert all(b.turnover > 0 for b in reused)
+
+            # 只有旧 key 时离线不复用：诚实报数据缺失（不返回零换手旧数据）
+            only_old = Path(tmp) / "only-old"
+            old_cache = DataCache(cache_dir=only_old)
+            old_cache.set_for_trade_date(old_key.format(days=days), legacy, today,
+                                         namespace="account")
+            offline2 = MarketData(provider=MagicMock(name="tdx"),
+                                  cache=DataCache(cache_dir=only_old), offline=True)
+            offline2.provider.name = "tdx"
+            with self.assertRaises(DataCoverageError):
+                offline2.daily("600001", "2026-05-01")
 
 
 if __name__ == "__main__":

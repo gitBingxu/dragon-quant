@@ -5,6 +5,9 @@ delegates to :func:`dragon_quant.infra.provider.main.create_providers` so
 provider construction and logger attachment keep their current behavior.
 Construction is explicit: nothing in this module builds a bundle at import
 time.
+
+雪球 provider 已退役（见 :mod:`dragon_quant.infra.provider.main`）；bundle 只保留
+``tdx`` / ``ths`` / ``tencent`` 三个真实数据源。
 """
 
 from dataclasses import dataclass
@@ -14,19 +17,17 @@ from dragon_quant.infra.provider.base import StockProvider
 
 @dataclass(frozen=True)
 class ProviderBundle:
-    """The four data providers needed by a feature command."""
+    """The three data providers needed by a feature command."""
 
     tdx: StockProvider
     ths: StockProvider
-    xueqiu: StockProvider
     tencent: StockProvider
 
     def as_dict(self) -> dict[str, StockProvider]:
-        """Mapping view compatible with the historical ``create_providers()`` result."""
+        """Mapping view compatible with the factory ``create_providers()`` result."""
         return {
             "tdx": self.tdx,
             "ths": self.ths,
-            "xueqiu": self.xueqiu,
             "tencent": self.tencent,
         }
 
@@ -39,6 +40,5 @@ def build_provider_bundle(logger=None) -> ProviderBundle:
     return ProviderBundle(
         tdx=providers["tdx"],
         ths=providers["ths"],
-        xueqiu=providers["xueqiu"],
         tencent=providers["tencent"],
     )

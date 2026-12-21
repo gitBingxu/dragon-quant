@@ -69,7 +69,7 @@
 
 - **症状**：`prep --json` 没有 `strategy_context`；`context_version` 不是 `sc_v1`；`feedback_plans[]` 全为 `expectations_unavailable`。
 - **诊断**：确认快照版本与 CLI 版本是否匹配；确认是否用 `--date` 读到旧快照；确认 `data_quality.missing` 是否覆盖全部标的。
-- **处理**：版本不匹配时先说明，再由用户确认后用 `--recompute` 重算（T1，写快照）；旧快照只输出旧摘要（四行 + 逐只清单），并明确「没有结构化策略上下文，无法给出条件化明日策略」。
+- **处理**：版本不匹配时先说明，再由用户确认后用 `--recompute` 重算（T1，写快照）；旧快照保留四段报告，仅引用旧摘要中的已知事实，并明确「没有结构化策略上下文，无法给出条件化明日策略」。只问明日策略且无对应 `prep` 结果时，按 `references/outputs.md` 用既有 T0 `research query` 读回复盘快照，目标日已到时也可用 T0 `premarket --date T --json`；不传未来日期、不重跑 `prep`。
 - **停止条件**：`strategy_context` 缺失且无法重算时停止，**不拼凑**阈值、仓位或动作。
 
 ## 11. 未知异常与 issue 信息模板

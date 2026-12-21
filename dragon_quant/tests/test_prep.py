@@ -528,7 +528,7 @@ class TestRunPrepIntegration(unittest.TestCase):
 
 
 class TestPrepServicesInjection(unittest.TestCase):
-    """M2C：可选 Services 注入四个 provider；未传保持既有构造与 patch 目标。"""
+    """M2C：可选 Services 注入三个 provider；未传保持既有构造与 patch 目标。"""
 
     day = "2026-10-19"
 
@@ -539,8 +539,7 @@ class TestPrepServicesInjection(unittest.TestCase):
         from types import SimpleNamespace
         bundle = SimpleNamespace(tdx=MagicMock(name="bundle.tdx"),
                                  ths=MagicMock(name="bundle.ths"),
-                                 tencent=MagicMock(name="bundle.tencent"),
-                                 xueqiu=MagicMock(name="bundle.xueqiu"))
+                                 tencent=MagicMock(name="bundle.tencent"))
         return SimpleNamespace(providers=bundle), bundle
 
     def _collect_with(self, services):
@@ -555,7 +554,6 @@ class TestPrepServicesInjection(unittest.TestCase):
         with patch.object(prep, "TdxProvider") as tdx_cls, \
              patch.object(prep, "THSProvider") as ths_cls, \
              patch.object(prep, "TencentProvider") as tencent_cls, \
-             patch.object(prep, "XueqiuProvider") as xueqiu_cls, \
              patch.dict(prep.ASSET_COLLECTORS, clear=True):
             prep.ASSET_COLLECTORS.update({
                 "probe": prep.CollectorSpec(probe, same_day_only=False),
@@ -564,18 +562,16 @@ class TestPrepServicesInjection(unittest.TestCase):
                               asset_types=["probe"], now=self._now(),
                               services=services)
         return captured["ctx"], {
-            "tdx": tdx_cls, "ths": ths_cls,
-            "tencent": tencent_cls, "xueqiu": xueqiu_cls,
+            "tdx": tdx_cls, "ths": ths_cls, "tencent": tencent_cls,
         }
 
-    def test_injected_bundle_provides_all_four_providers(self):
+    def test_injected_bundle_provides_all_three_providers(self):
         services, bundle = self._services()
         ctx, classes = self._collect_with(services)
 
         self.assertIs(ctx.tdx, bundle.tdx)
         self.assertIs(ctx.ths, bundle.ths)
         self.assertIs(ctx.tencent, bundle.tencent)
-        self.assertIs(ctx.xueqiu, bundle.xueqiu)
         for cls in classes.values():
             cls.assert_not_called()
 
@@ -630,7 +626,7 @@ class TestPrepServicesInjection(unittest.TestCase):
         services, bundle = self._services()
         ctx = prep.PrepContext(trade_date=self.day, today=self.day,
                                tdx=bundle.tdx, ths=bundle.ths,
-                               tencent=bundle.tencent, xueqiu=bundle.xueqiu,
+                               tencent=bundle.tencent,
                                window_trade_dates=[self.day])
 
         with patch.object(prep, "collect_macro", return_value={}) as collect, \
@@ -652,7 +648,7 @@ class TestPrepServicesInjection(unittest.TestCase):
 
         tdx_cls.assert_not_called()
         ths_cls.assert_not_called()
-        for name in ("tdx", "ths", "tencent", "xueqiu"):
+        for name in ("tdx", "ths", "tencent"):
             with self.subTest(provider=name):
                 self.assertEqual(getattr(bundle, name).method_calls, [])
 
@@ -895,11 +891,11 @@ class TestValidateTradeDate(unittest.TestCase):
 
 class TestCollectMacroSources(unittest.TestCase):
     def test_only_tdx_and_yahoo_injected(self):
-        """腾讯/雪球不再参与宏观采集（当前规格无该源路由）。"""
+        """腾讯/雪球不参与宏观采集（当前规格无该源路由；雪球源已退役）。"""
         from dragon_quant.review_account import prep
         ctx = prep.PrepContext(trade_date="2026-10-21", today="2026-10-21",
                                tdx=MagicMock(), ths=MagicMock(),
-                               tencent=MagicMock(), xueqiu=MagicMock(),
+                               tencent=MagicMock(),
                                window_trade_dates=["2026-10-21"], window_days=3)
         with patch.object(prep, "collect_macro", return_value={}) as cm, \
              patch.object(prep, "YahooMacroSource") as yahoo_cls:

@@ -101,6 +101,7 @@ def _daily_row(date: str, *, open_=10.0, close=10.0, high=None, low=None,
         "volume": volume,
         "amount": 1e7,
         "turnover": 1.0,
+        "price_basis": "none",
     }
 
 

@@ -127,7 +127,7 @@ class TestThreeDimensionScan(unittest.TestCase):
             "dragon_quant.infra.market_calendar.build_trade_calendar",
             return_value={"2026-09-11"}))
 
-        self.tdx, self.ths, self.xq, self.tx = Mock(), Mock(), Mock(), Mock()
+        self.tdx, self.ths, self.tx = Mock(), Mock(), Mock()
         self.tdx.get_kline.return_value = []
         self.tdx.get_minute_kline.return_value = []
         self.tdx.batch_get_quotes.return_value = []
@@ -137,13 +137,11 @@ class TestThreeDimensionScan(unittest.TestCase):
         self.ths.get_sector_components.return_value = []
         self.ths.get_sector_5min_kline_history.return_value = []
         self.ths.get_sector_1min_kline.return_value = _min_bars(100, [0, 1])
-        self.xq.get_kline.return_value = _min_bars(10, [0, 1, 2, 3, 4, 10])
-        self.xq.get_minute_kline.return_value = _min_bars(10, [0, 10])
         self.tx.batch_get_quotes.side_effect = lambda codes: [_quote(c, 10, 11) for c in codes]
         self.stack.enter_context(patch.object(
             orch, "create_providers",
             return_value={"tdx": self.tdx, "ths": self.ths,
-                          "xueqiu": self.xq, "tencent": self.tx}))
+                          "tencent": self.tx}))
         limiter = Mock()
         limiter.submit.side_effect = lambda provider, fn: fn()
         self.stack.enter_context(patch.object(orch, "RateLimiter", return_value=limiter))

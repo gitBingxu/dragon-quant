@@ -18,6 +18,7 @@ class KBar:
     pct: float              # 涨跌幅 %
     turnover: float         # 换手率 %
     amount: float           # 成交额
+    price_basis: str = "unknown"  # 价格口径：none(不复权) / qfq / unknown
 
 
 @dataclass

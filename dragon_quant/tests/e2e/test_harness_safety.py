@@ -282,7 +282,7 @@ def test_preflight_proves_every_required_seam(sandbox):
     marker = payload["injection"]
     assert marker["clock_mode"] == "runtime"
     assert marker["clock_impl"] == "runtime.clock"
-    assert marker["providers"] == ["tdx", "ths", "xueqiu", "tencent"]
+    assert marker["providers"] == ["tdx", "ths", "tencent"]
     assert marker["fake_assets_backend"] is True
     assert marker["fake_playwright"] is True
     assert Path(marker["fake_playwright_path"]).resolve() == expected_init
@@ -360,13 +360,13 @@ def test_c7_fake_providers_are_active(sandbox):
     code = (
         "from dragon_quant.infra.provider.main import create_providers\n"
         "providers = create_providers()\n"
-        "for name in ('tdx', 'ths', 'xueqiu', 'tencent'):\n"
+        "for name in ('tdx', 'ths', 'tencent'):\n"
         "    cls = type(providers[name])\n"
         "    print(f'{name}:{cls.__module__}:{cls.__name__}')\n"
     )
     result = runner().run_python(code, sandbox=sandbox)
     assert result.returncode == 0, result.stderr
-    for name in ("tdx", "ths", "xueqiu", "tencent"):
+    for name in ("tdx", "ths", "tencent"):
         assert f"{name}:fake_providers:" in result.stdout
 
 

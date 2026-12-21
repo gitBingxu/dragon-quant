@@ -4,7 +4,7 @@
   "trade_date": "2026-09-11",
   "note": "BS 回放 E2E：双口径/半仓腿/partial/日K兜底/pending/no_signal/cannot_evaluate。",
   "providers": {
-    "xueqiu": {
+    "tdx": {
       "get_kline": {
         "by_code": {
           "SH000001": [

@@ -12,7 +12,6 @@ from dragon_quant.infra.provider.main import (
     TdxProvider,
     TencentProvider,
     THSProvider,
-    XueqiuProvider,
     build_provider_bundle,
     create_providers,
 )
@@ -22,7 +21,6 @@ __all__ = [
     "THSProvider",
     "TdxProvider",
     "TencentProvider",
-    "XueqiuProvider",
     "ProviderBundle",
     "build_provider_bundle",
     "create_providers",

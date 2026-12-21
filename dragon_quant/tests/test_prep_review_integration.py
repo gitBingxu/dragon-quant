@@ -202,7 +202,7 @@ def _patched_assets_db(tmp: str):
 
 def _services(tdx):
     return SimpleNamespace(providers=SimpleNamespace(
-        tdx=tdx, ths=None, tencent=None, xueqiu=None))
+        tdx=tdx, ths=None, tencent=None))
 
 
 def _recording_registry(calls: list[tuple]):
@@ -234,10 +234,16 @@ def _run(day: str, calls: list[tuple], tdx: FakeTdx, *, force: bool = False,
 def _expected_candidates(assets: dict, day: str = DAY) -> list[dict]:
     """0.8 期望值：同一份 review 结果的兼容投影（不是第二套算法）。"""
     from dragon_quant.review_account.candidate_view import project_candidates
-    from dragon_quant.review_account.prep import compute_candidates, compute_review
+    from dragon_quant.review_account.prep import (
+        compute_candidates, compute_review, compute_sentiment,
+    )
+    from dragon_quant.review_account.prep.service import _prepare_assets
 
+    usable, _degraded = _prepare_assets(assets, day)
+    budget = compute_sentiment(usable).get("position_pct")
     raw = compute_candidates(assets, day)
-    review = compute_review({**assets, "candidates": raw}, day)
+    review = compute_review({**assets, "candidates": raw}, day,
+                            position_budget=budget)
     return project_candidates(review["review_candidates"], raw, day)
 
 
@@ -596,9 +602,11 @@ def _feedback_assets() -> dict:
 def _two_day_rows(prev_close: float, t1_close: float) -> list[dict]:
     return [
         {"date": PREV_DAY, "open": 9.9, "high": prev_close, "low": 9.8,
-         "close": prev_close, "volume": 10000, "amount": 1e7, "turnover": 1.5},
+         "close": prev_close, "volume": 10000, "amount": 1e7, "turnover": 1.5,
+         "price_basis": "none"},
         {"date": DAY, "open": 10.2, "high": t1_close, "low": 10.0,
-         "close": t1_close, "volume": 12000, "amount": 1.2e7, "turnover": 1.8},
+         "close": t1_close, "volume": 12000, "amount": 1.2e7, "turnover": 1.8,
+         "price_basis": "none"},
     ]
 
 
@@ -663,7 +671,10 @@ def test_feedback_uses_prev_plan_codes_and_backfills_same_day_auction():
 
         assert out["feedback"]["source_plan_date"] == PREV_DAY
         states = {item["code"]: item["state"] for item in out["feedback"]["items"]}
-        assert states == {"600001": "confirmed", "600777": "confirmed"}
+        # 无真实 09:25 opening print 额比 → 不以虚拟盘口估算额确认：unknown。
+        assert states == {"600001": "unknown", "600777": "unknown"}
+        assert {item["unknown_reason"] for item in out["feedback"]["items"]} == {
+            "opening_ratio_unknown"}
         assert out["plan_review"]["plan_date"] == PREV_DAY
         assert out["candidates"] == expected_candidates
 
@@ -692,8 +703,9 @@ def test_auction_backfill_failure_is_unknown_not_confirmed():
         assert items["600777"]["state"] == "unknown"
         assert items["600777"]["unknown_reason"] == "auction_backfill_failed"
         assert items["600777"]["allowed_actions"] == ["observe_only"]
-        # 本地命中的 600001 不受补采失败影响。
-        assert items["600001"]["state"] == "confirmed"
+        # 本地命中的 600001 不受补采失败影响；但缺真实 opening print 额比仍 unknown。
+        assert items["600001"]["state"] == "unknown"
+        assert items["600001"]["unknown_reason"] == "opening_ratio_unknown"
 
 
 def test_historical_day_never_backfills_same_day_auction():

@@ -21,7 +21,7 @@ from dragon_quant.infra.clock import Clock, FixedClock, SystemClock
 from dragon_quant.infra.provider.bundle import ProviderBundle, build_provider_bundle
 from dragon_quant.infra.storage import paths
 
-_PROVIDER_NAMES = ("tdx", "ths", "xueqiu", "tencent")
+_PROVIDER_NAMES = ("tdx", "ths", "tencent")
 
 
 def _fake_mapping() -> dict[str, MagicMock]:
@@ -40,7 +40,6 @@ class TestProviderBundle(unittest.TestCase):
         factory.assert_called_once_with(logger=None)
         self.assertIs(bundle.tdx, fakes["tdx"])
         self.assertIs(bundle.ths, fakes["ths"])
-        self.assertIs(bundle.xueqiu, fakes["xueqiu"])
         self.assertIs(bundle.tencent, fakes["tencent"])
         self.assertEqual(bundle.as_dict(), fakes)
 

@@ -84,7 +84,7 @@ class RateLimiter:
     用法:
         limiter = RateLimiter(max_workers=8)
         limiter.submit("ths", fn, arg1, arg2)
-        limiter.submit("xueqiu", fn2, arg1)  # 同时执行
+        limiter.submit("tdx", fn2, arg1)  # 同时执行
         limiter.wait_all()
     """
 

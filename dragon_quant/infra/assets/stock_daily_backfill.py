@@ -249,6 +249,7 @@ def backfill_stock_daily(args, services) -> dict:
             warnings=[], window=window_view)
 
     raw_fetched = raw_fetched if isinstance(raw_fetched, dict) else {}
+    from dragon_quant.infra.assets.stock_daily import price_basis_summary
     converted = {
         code: convert_daily_bars(raw_fetched.get(code), target_date)
         for code in detected
@@ -289,6 +290,7 @@ def backfill_stock_daily(args, services) -> dict:
         if isinstance(existing, dict):
             payload = dict(existing)
             payload["rows"] = merged_rows
+            payload["price_basis"] = price_basis_summary(merged_rows)
             payload["backfill"] = audit
         else:
             payload = {
@@ -298,6 +300,7 @@ def backfill_stock_daily(args, services) -> dict:
                 "returned_codes": fetched,
                 "missing_codes": skipped,
                 "rows": merged_rows,
+                "price_basis": price_basis_summary(merged_rows),
                 "coverage": {
                     "requested": len(detected),
                     "returned": len(fetched),

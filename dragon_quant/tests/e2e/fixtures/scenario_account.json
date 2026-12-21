@@ -4,7 +4,7 @@
   "trade_date": "2026-09-11",
   "note": "M1E2 review-account/buy/sell scenario; equivalent to the unit-test FakeData used by the 99495.199 golden.",
   "providers": {
-    "xueqiu": {
+    "tdx": {
       "get_kline": {
         "by_code": {
           "SH000001": [

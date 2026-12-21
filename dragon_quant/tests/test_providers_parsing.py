@@ -1,67 +1,85 @@
 """
 tests for provider pure functions:
-  xueqiu:     _symbol, _parse_kline
+  tdx:        _resolve / _is_index / _adjust_name
   tencent:    _gtimg_codes, _parse_gtimg_quote
 """
 import unittest
-from unittest.mock import patch
-from dragon_quant.infra.provider.xueqiu import XueqiuProvider
-from dragon_quant.infra.provider.xueqiu import _symbol, _parse_kline
+from dragon_quant.infra.provider.tdx import _adjust_name, _is_index, _resolve
 from dragon_quant.infra.provider.tencent import _gtimg_codes, _parse_gtimg_quote
 
 
-class TestXueqiuSymbol(unittest.TestCase):
+class TestTdxSymbolResolution(unittest.TestCase):
+    """指数别名与个股代码必须可区分（``SH000001`` 是指数，``000001`` 是平安银行）。"""
 
-    def test_shanghai(self):
-        self.assertEqual(_symbol("600519"), "SH600519")
+    def test_explicit_index_alias(self):
+        self.assertEqual(_resolve("SH000001"), (1, "999999"))
 
-    def test_shenzhen(self):
-        self.assertEqual(_symbol("000001"), "SZ000001")
+    def test_bare_code_stays_a_stock(self):
+        self.assertEqual(_resolve("000001"), (0, "000001"))
 
-    def test_explicit_market_and_stock_symbols_are_distinct(self):
-        with patch("dragon_quant.infra.provider.xueqiu._fetch", return_value={}) as fetch:
-            provider = XueqiuProvider()
-            provider.get_minute_kline("SH000001")
-            provider.get_minute_kline("000001")
-        self.assertIn("symbol=SH000001&", fetch.call_args_list[0].args[0])
-        self.assertIn("symbol=SZ000001&", fetch.call_args_list[1].args[0])
-
-    def test_small_board(self):
-        self.assertEqual(_symbol("002031"), "SZ002031")
-
-    def test_star_board(self):
-        self.assertEqual(_symbol("688981"), "SH688981")
+    def test_is_index_detects_index_families(self):
+        self.assertTrue(_is_index("SH000001"))
+        self.assertTrue(_is_index("999999"))
+        self.assertTrue(_is_index("399001"))
+        self.assertTrue(_is_index("881167"))
+        self.assertFalse(_is_index("000001"))    # 平安银行（个股）
+        self.assertFalse(_is_index("600519"))
 
 
-class TestXueqiuParseKline(unittest.TestCase):
+class TestTdxExplicitMarketPrefix(unittest.TestCase):
+    """显式市场前缀必须优先于数字启发式（迁移前雪球 ``_symbol`` 保留前缀）。"""
 
-    def test_valid(self):
-        items = [[1700000000000, 1000000, 10.0, 11.0, 9.5, 10.5, 0.5, 5.0, 3.2, 10000000]]
-        result = _parse_kline(items)
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0].timestamp, 1700000000000)
-        self.assertEqual(result[0].pct, 5.0)
-        self.assertEqual(result[0].turnover, 3.2)
+    def test_explicit_shanghai_index_codes(self):
+        # 上证的 000xxx 是**指数**（沪深300/上证50/中证500 等），不是深市个股。
+        self.assertEqual(_resolve("SH000300"), (1, "000300"))
+        self.assertEqual(_resolve("SH000016"), (1, "000016"))
+        self.assertEqual(_resolve("SH000905"), (1, "000905"))
 
-    def test_invalid_skipped(self):
-        items = [[1700000000000, 1000000, 10.0, "bad", 9.5, 10.5, 0.5, 5.0, 3.2, 10000000]]
-        result = _parse_kline(items)
-        self.assertEqual(len(result), 0)
+    def test_index_alias_is_preserved(self):
+        self.assertEqual(_resolve("SH000001"), (1, "999999"))
 
-    def test_short_item_skipped(self):
-        items = [[1700000000000, 1000000, 10.0]]  # 只有3个元素
-        result = _parse_kline(items)
-        self.assertEqual(len(result), 0)
+    def test_explicit_prefixed_stocks_and_sz_index(self):
+        self.assertEqual(_resolve("SH600519"), (1, "600519"))
+        self.assertEqual(_resolve("SZ000001"), (0, "000001"))
+        self.assertEqual(_resolve("SZ399001"), (0, "399001"))
+        self.assertEqual(_resolve("BJ830799"), (2, "830799"))
 
-    def test_multiple_items(self):
-        items = [
-            [1700000000000, 1e6, 10, 11, 9, 10.5, 0.5, 5.0, 3, 1e7],
-            [1700100000000, 2e6, 11, 12, 10, 11.5, 0.5, 4.5, 4, 2e7],
-        ]
-        result = _parse_kline(items)
-        self.assertEqual(len(result), 2)
-        self.assertEqual(result[0].timestamp, 1700000000000)
-        self.assertEqual(result[1].timestamp, 1700100000000)
+    def test_bare_codes_keep_digit_heuristics(self):
+        self.assertEqual(_resolve("000001"), (0, "000001"))   # 平安银行
+        self.assertEqual(_resolve("600519"), (1, "600519"))
+        self.assertEqual(_resolve("300750"), (0, "300750"))
+        self.assertEqual(_resolve("830799"), (2, "830799"))
+        # 裸 000300 仍是数字启发式的深市代码（只认显式前缀改写市场）
+        self.assertEqual(_resolve("000300"), (0, "000300"))
+
+    def test_is_index_recognizes_explicit_shanghai_000_indexes(self):
+        for code in ("SH000001", "SH000300", "SH000016", "SH000905",
+                     "SZ399001", "399001", "881167"):
+            with self.subTest(code=code):
+                self.assertTrue(_is_index(code))
+
+    def test_is_index_rejects_stocks_and_bare_ambiguous_codes(self):
+        for code in ("000001", "SZ000001", "600519", "300750", "688981",
+                     "BJ830799", "830799"):
+            with self.subTest(code=code):
+                self.assertFalse(_is_index(code))
+
+
+class TestTdxAdjustMapping(unittest.TestCase):
+    """对外 fq_type（normal/before/after）→ easy_tdx.Adjust 属性名。"""
+
+    def test_explicit_modes(self):
+        self.assertEqual(_adjust_name("normal"), "NONE")
+        self.assertEqual(_adjust_name("before"), "QFQ")
+        self.assertEqual(_adjust_name("after"), "HFQ")
+
+    def test_omitted_keeps_historical_qfq(self):
+        self.assertEqual(_adjust_name(None), "QFQ")
+
+    def test_unknown_mode_is_rejected(self):
+        for bad in ("", "qfq", "NONE", "adjusted", "normal "[:-1] + "x"):
+            with self.assertRaises(ValueError):
+                _adjust_name(bad)
 
 
 class TestGtimgCodes(unittest.TestCase):

@@ -171,6 +171,7 @@ def _prev_reasons(
 def compute_mainlines(
     assets: dict, prev: dict | None = None, config: ReviewConfig = CONFIG,
     *, prev_meta: Mapping[str, Any] | None = None,
+    role_rows: list[dict] | None = None,
 ) -> list[dict]:
     """主线排名 + 五态 + 角色映射（纯函数）。
 
@@ -207,7 +208,10 @@ def compute_mainlines(
         item["evidence"] = _evidence(item)
 
     top_blocks = [item for item in ranked if item["is_mainline"]]
-    assignments = assign_roles(pool_rows, top_blocks, config) if top_blocks else {}
+    # 主编排可传入归一化行（高度/首封/成交额/市值）使 role_map 与 review 角色同源；
+    # 独立调用保持原默认（未归一 pool_rows）。
+    role_source = role_rows if role_rows is not None else pool_rows
+    assignments = assign_roles(role_source, top_blocks, config) if top_blocks else {}
     for item in top_blocks:
         entries = sorted(
             (

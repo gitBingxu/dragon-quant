@@ -21,35 +21,47 @@ def handle(args, services):
 
     as_json = getattr(args, "json", False)
     auto_date = not args.date
+    recompute = bool(getattr(args, "recompute", False))
     if args.date:
         trade_date = _normalize_cli_date(args.date)
-    else:
-        # 读源切 assets.db.dragons 镜像（AC5）；最新日源库有行而镜像缺行时直接报错，
-        # **不得**静默回退到上一交易日（池会静默换日且变小）。
-        dates = dragons_mirror.list_dragon_trade_dates(source="v2")
-        if not dates:
-            # 镜像为空但源库有行 = 尚未回填（事实错误不能报成「无龙头记录」）
-            try:
-                dragons_mirror.ensure_populated()
-            except dragons_mirror.DragonsMirrorEmpty as exc:
-                _emit_prep_error({"error": str(exc)}, as_json)
-            except Exception as exc:   # 源库不可用/schema 异常：统一错误通道，不抛栈
-                _emit_prep_error(
-                    {"error": f"龙头镜像检查失败：{type(exc).__name__}: {exc}"}, as_json)
+    elif recompute:
+        # 无日期 --recompute：仅锚定最近真实 prep 资产/快照日（本地只读、零网络、
+        # 零辅助资产误选）；不写库。
+        from dragon_quant.infra.assets.main import db as assets_db
+
+        trade_date = assets_db.latest_prep_fact_date()
+        if not trade_date:
             _emit_prep_error(
-                {"error": "无 v2 龙头记录，无法确定复盘日"
-                          f"（assets.db.dragons 为空；请运行 {dragons_mirror.BACKFILL_HINT}）"},
+                {"error": "无可重算的真实 prep 资产或快照日"
+                          "（仅 auction_opening_prints/auction_prep_lineage 等"
+                          "辅助证据不算复盘资产）"}, as_json)
+    else:
+        # 交易日盘后默认今日；周末/非交易日不隐式锚定上一交易日、不覆盖旧快照。
+        now = clock.now(SHANGHAI)
+        today = now.strftime("%Y-%m-%d")
+        if now.weekday() >= 5:
+            _emit_prep_error(
+                {"error": f"{today} 非交易日（周末），默认不重写历史快照；"
+                          "请用 --date 显式指定历史复盘日"}, as_json)
+        if (now.hour, now.minute) < (16, 40):
+            # 与 run_prep 盘后门禁同义；提前拒绝避免盘中先触碰本地库。
+            _emit_prep_error(
+                {"error": f"{today} 盘后数据尚未就绪，请 16:40 后运行 prep"},
                 as_json)
-        trade_date = dates[-1]
+        trade_date = today
+        # 只对选定日期做「源库有行而镜像缺行」对账，不静默回退上一交易日。
         try:
             stale = dragons_mirror.stale_dates([trade_date])
         except Exception as exc:
             _emit_prep_error(
                 {"error": f"龙头镜像对账失败：{type(exc).__name__}: {exc}"}, as_json)
         if stale:
+            count = stale.get(trade_date)
+            detail = (f"assets.db.dragons 为空而源库有 {count} 行"
+                      if count else "源库有龙头记录而镜像缺行（assets.db.dragons）")
             _emit_prep_error(
-                {"error": f"最新交易日 {trade_date} 源库有龙头记录而镜像缺行"
-                          "（assets.db.dragons），请运行 assets backfill-dragons；"
+                {"error": f"复盘日 {trade_date} {detail}（源库有龙头记录而镜像缺行），"
+                          "请运行 assets backfill-dragons；"
                           "已拒绝静默回退到上一交易日"}, as_json)
 
     try:
@@ -58,7 +70,11 @@ def handle(args, services):
                           on_plan=lambda plan: _prep_plan_hint(plan, trade_date, auto_date),
                           services=services)
     except PrepError as e:
-        _emit_prep_error({"error": str(e)}, as_json)
+        message = str(e)
+        if auto_date and not recompute and "非交易日" in message:
+            message = (f"{message}（默认仅交易日盘后可用；"
+                       "请用 --date 显式指定历史复盘日）")
+        _emit_prep_error({"error": message}, as_json)
     except Exception as e:  # 与其它命令一致：错误而非抛栈
         _emit_prep_error({"error": f"{type(e).__name__}: {e}"}, as_json)
     if as_json:
@@ -120,7 +136,7 @@ def _prep_plan_hint(plan, trade_date=None, auto_date=False):
         # 仅工作日追加补救提示：周末/节假日锚定日必然早于今天，且当日无法补 scan，
         # 提示「先运行 scan」会形成「怎么弄都没用」的循环（节假日残留由假设语气覆盖）。
         if auto_date and trade_date < now.strftime("%Y-%m-%d") and now.weekday() < 5:
-            msg += "（已锚定最新有龙头数据的交易日；若今日为交易日，16:40 后先运行 scan 再 prep 即可复盘今日）"
+            msg += "（显式历史复盘日；若今日为交易日，16:40 后先运行 scan 再 prep 即可复盘今日）"
     print(msg, file=sys.stderr)
 
 

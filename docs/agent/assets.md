@@ -68,3 +68,9 @@ python -m dragon_quant assets backfill-stock-daily --codes 600001,000002
 | 表 | 用途 | 关键点 |
 |----|------|--------|
 | `dragons`（assets.db） | dragons_v2 全量镜像 | 列 schema 与 `dragons_v2` **完全一致**（含 `id`/`source`）；`UNIQUE(trade_date, code)` + 3 索引；权威仍是 dragon.db，存储门面**锁外 best-effort 双写**（失败只警告、可 `assets backfill-dragons` 自愈），供 prep / review-account / buy / sell / auction 的候选池读取；`volatile=True` 纳入 `infra/assets/sync`（`dragons:mirror`，date 分区，第 15 表） |
+
+## 2026-12-19 独立证据资产与同步
+
+- `prep_assets` 新增独立 `asset_type="auction_opening_prints"`（真实 09:25 opening print 证据）与 `"auction_prep_lineage"`（auction 采集时冻结的严格 T-1 prep 血缘）。二者属于 `prep:*` 通用分片同步范围，随既有 `assets push/pull` 导出/恢复（`export_prep_assets`/`restore_prep_assets` 按 (trade_date, asset_type) 透传），无需新表/schema/云适配。`AUX_PREP_ASSET_TYPES` 仅作伴随证据：`get_prep_assets(include_aux=False)` 默认排除、`list_prep_asset_dates` 排除 aux-only 日期（`prep --recompute` 无日期锚定也据此不误选）。
+- 唯一写入口：`db.merge_auction_opening_prints`（单事务 per-code merge，已有效记录不被失败/冲突覆盖；有效记录冲突保留已确认值并把摘要写入 payload `conflicts`）；只读批量 `get_auction_opening_prints` / `list_auction_opening_prints` / `get_prep_asset_readonly`（`mode=ro` 零 DDL，供 premarket/auction 只读路径）。历史修复脚本 `scripts/repair_opening_prints.py`、`scripts/repair_stock_daily_raw.py` 默认 dry-run 且默认拒绝默认真实数据目录，仅在隔离 `DQ_DATA_DIR` 显式 `--apply` 写入指定日期范围，支持已采 JSON/JSONL 证据离线导入；终审写回使用 `scripts/apply_snapshot_repair.py`（三路径显式、默认 dry-run、严格范围/CAS/drift abort、单事务读回校验与幂等）。
+- 日历/健康投影（`web_ui` `prep_view`）将 `auction_opening_prints`/`auction_prep_lineage` 视为非 prep 资产，不把 opening-only 日期误计为完整复盘（真实 11-19 仍缺 prep）；`_prepare_assets` 同样不把辅助资产 `as_of` 当复盘事实可用性错误。

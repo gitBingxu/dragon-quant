@@ -19,7 +19,7 @@ import os
 import sys
 from pathlib import Path
 
-EXPECTED_PROVIDERS = ("tdx", "ths", "xueqiu", "tencent")
+EXPECTED_PROVIDERS = ("tdx", "ths", "tencent")
 INJECTION_DIR = Path(__file__).resolve().parent
 
 

@@ -214,51 +214,125 @@ class TestSkillContent(unittest.TestCase):
 
 
 class TestReports(unittest.TestCase):
-    """prep 九段 / auction 七段报告骨架与缺失回退措辞。"""
+    """prep / auction 唯一默认四段骨架、条件化字段映射与缺失回退措辞。"""
 
     def _reports(self) -> str:
         return (ROOT / "references" / "reports.md").read_text(encoding="utf-8")
 
-    def test_prep_report_template(self):
+    def test_prep_daily_report_four_sections(self):
         text = self._reports()
         headings = (
             "# 复盘报告",
-            "## 1. 复盘日与数据质量",
-            "## 2. 市场环境与流动性",
-            "## 3. 情绪与风格",
-            "## 4. 主线题材",
-            "## 5. 龙头与核心角色",
-            "## 6. 当日计划与实际对照",
-            "## 7. 明日条件计划",
-            "## 8. 待验证条件与风险",
-            "## 9. 声明",
+            "## 1. 今日市场主线",
+            "## 2. 下一交易日建议总仓位",
+            "## 3. 下一交易日关注股票",
+            "## 4. 次日验证及主要风险",
         )
         positions = [text.index(heading) for heading in headings]
-        self.assertEqual(positions, sorted(positions), "prep 九段顺序被改变")
+        self.assertEqual(positions, sorted(positions), "prep 四段顺序被改变")
         for token in ("事实", "解读", "待验证", "不在本次数据范围",
                       "不建议新建仓", "不是清仓", "observe_only",
                       "strategy_context", "position_pct", "不构成投资建议"):
             self.assertIn(token, text)
 
-    def test_auction_report_template(self):
+    def test_prep_mainline_position_and_expectation_mapping(self):
+        text = self._reports()
+        for token in (
+            "is_mainline=true", "watchlist=true", "mainline_unavailable",
+            "该主线未识别出角色", "unknown_reason", "保持 rank 原顺序",
+            "sentiment.position_pct", "市场总仓位预算上限", "position_budget",
+            "market_budget_zero", "market_budget_unknown",
+            "eligibility=eligible", "position_pct>0",
+            "feedback_plans[].expected", "expectations_unavailable",
+            "只观察", "无可准备建仓", "无法给出", "not_qualified",
+            "sum_exceeds_100", "不能同时按此建仓", "在结论处提醒", "reason_code",
+            "role=leader", "全量 `positions[]`", "诊断明细",
+            "不推算具体日历日期",
+        ):
+            self.assertIn(token, text, token)
+
+    def test_auction_daily_report_four_sections(self):
         text = self._reports()
         headings = (
             "# 竞价报告",
-            "## 1. 快照时点与口径",
-            "## 2. 大盘温度",
-            "## 3. 板块方向",
-            "## 4. 个股竞价结构",
-            "## 5. 风险",
-            "## 6. 开盘后验证",
-            "## 7. 待验证与声明",
+            "## 1. 今日条件建仓建议",
+            "## 2. 昨日关注股预期兑现对照",
+            "## 3. 近五个交易日龙头竞价强度榜",
+            "## 4. 开盘确认与风险",
         )
         positions = [text.index(heading) for heading in headings]
-        self.assertEqual(positions, sorted(positions), "auction 七段顺序被改变")
+        self.assertEqual(positions, sorted(positions), "auction 四段顺序被改变")
         for token in ("09:15–09:20", "09:20–09:25", "09:25", "09:30",
                       "匹配量", "不是实际成交量", "不在本次数据范围",
                       "from_cache", "unverified", "开盘后验证",
-                      "不得倒填"):
-            self.assertIn(token, text)
+                      "不得倒填", "实际运行时点", "09:25 终态", "09:30 后"):
+            self.assertIn(token, text, token)
+
+    def test_auction_conditional_build_and_expectation_rules(self):
+        text = self._reports()
+        for token in (
+            'action_ceiling.status="wait"', "eligibility=eligible",
+            "position_pct>0", 'data_quality.status="ok"',
+            "竞价符合预期", "今日暂无条件建仓候选", "无法判断",
+            "不完整判定", "风险否决", "低于预期", "高于预期区间",
+            "追价警戒", "含端点", "开盘后待确认", "official_open_gap_pct",
+            "volume_ratio_5d", "百分点", "倍数", "不得用部分历史量比替代",
+            "confirmed", "不能在 09:25 宣布达成", "整日四态",
+            "不发明打分或顺序买入规则", "no_new_position", "observe_only",
+            'gates.account.status="unknown"', "requires", "after_verification",
+            "只给「等待验证」", "低于预期、缺数据、未获准建仓",
+            "昨日有而今日缺的代码保留", "完整逐只",
+            'status="vetoed"', "仅有缺盘口等", "直接比较",
+            "五日匹配量比", "竞价额比", "两者口径不同", "初判",
+        ):
+            self.assertIn(token, text, token)
+
+    def test_auction_five_day_board_uses_union_and_degrades(self):
+        text = self._reports()
+        for token in (
+            "T-5..T-1", "dragon_source.dates", "window_days",
+            "lookback_dates", "有记录日", "严格交易日",
+            "legacy.in_candidates=true", "raw-only", "is_true_dragon",
+            "role=leader", "review_candidates",
+            "research query --dataset dragons", "分页", "缺日",
+            "覆盖 M/N", "子集显示序", "前五名",
+            "不能写成强弱末位", "缺分不填零", "无原始池血缘",
+            "--force", "--pool", "倒填 09:25", "保留榜标题",
+        ):
+            self.assertIn(token, text, token)
+
+    def test_auction_premarket_join_and_lineage_gates(self):
+        text = self._reports()
+        for token in (
+            "premarket --date T --json", "premarket.prep.result",
+            "candidates[].prep.expectations", "candidates[].auction",
+            "action_ceiling", "failed", "empty", "snapshot_error",
+            "不能用旧缓存冒充本次结果", "prep_snapshot_date",
+            "premarket.prep.trade_date", "proven_gap=true",
+            "plan_usable=false", "proven_gap=null", "不能声称已证实",
+            "不另跑 `prep`", "不强制重采", "不触发因子构建",
+            "快照保存失败、两侧该股证据不一致",
+        ):
+            self.assertIn(token, text, token)
+
+    def test_single_skeleton_no_legacy_multi_section_templates(self):
+        text = self._reports()
+        for token in ("唯一默认骨架", "固定四段", "不维护第二套段数模板",
+                      "诊断明细"):
+            self.assertIn(token, text, token)
+        paths = [SKILL] + sorted((ROOT / "references").glob("*.md"))
+        blob = "\n".join(path.read_text(encoding="utf-8") for path in paths)
+        for word in ("九段", "七段", "六段", "一屏简报"):
+            self.assertNotIn(word, blob, word)
+
+    def test_daily_templates_use_chinese_business_labels(self):
+        templates = re.findall(r"```markdown\n(.*?)\n```", self._reports(), re.DOTALL)
+        self.assertEqual(len(templates), 2)
+        for template in templates:
+            self.assertIn("| 股票 |", template)
+            for field in ("context_version", "gap_low", "ratio_low",
+                          "official_open_gap_pct", "volume_ratio_5d", "action_ceiling"):
+                self.assertNotIn(field, template)
 
     def test_auction_after_open_still_0925(self):
         text = self._reports()
@@ -330,31 +404,30 @@ def _strategy_output_section() -> str:
 
 
 class TestSkillTomorrowStrategy(unittest.TestCase):
-    """明日操盘策略：只消费 strategy_context，固定六段与四态动作映射。"""
+    """明日操盘策略：单一四段骨架 + T0 来源路由 + 四态动作映射。"""
 
     def test_skill_routes_tomorrow_strategy_to_prep_context(self):
         text = SKILL.read_text(encoding="utf-8")
         for token in ("明天买什么", "明日操盘策略", "复盘策略", "strategy_context",
                       "feedback_plans", "唯一动作依据", "observe_only",
-                      "references/outputs.md"):
-            self.assertIn(token, text)
+                      "references/outputs.md", "prep 固定四段",
+                      "premarket --date T --json", "research query",
+                      "不得**为了拿上下文而运行会写库的 `prep`",
+                      "尚未发生的 T+1", "T0"):
+            self.assertIn(token, text, token)
 
-    def test_outputs_fixed_six_sections(self):
+    def test_outputs_single_four_section_skeleton(self):
         section = _strategy_output_section()
-        headings = (
-            "**1. 复盘日与数据质量**",
-            "**2. 市场情绪锚与风险锚**",
-            "**3. 主线板块、主线龙头与角色**",
-            "**4. 全部详细标的（`positions[]`）**",
-            "**5. 正反馈 / 负反馈与动作（`feedback_plans[]`）**",
-            "**6. 组合提示与声明**",
-        )
-        positions = [section.index(heading) for heading in headings]
-        self.assertEqual(positions, sorted(positions), "六段顺序被改变")
-        for token in ("复盘日与数据质量", "市场情绪锚", "风险锚", "主线板块",
-                      "全部详细标的", "正反馈", "负反馈", "组合提示", "待验证",
-                      "逐只覆盖全部", "下一交易日"):
-            self.assertIn(token, section)
+        for token in ("references/reports.md", "固定四段", "诊断明细",
+                      "不另设第二套段数模板", "premarket --date T --json",
+                      "research query", "T0", "不得当已发生证据",
+                      "prep.result", "--dataset prep_snapshots --from D --to D",
+                      "--fields trade_date,result", "premarket 不接受未来日期"):
+            self.assertIn(token, section, token)
+        for legacy in ("**1. 复盘日与数据质量**",
+                       "**5. 正反馈 / 负反馈与动作（`feedback_plans[]`）**",
+                       "固定按下面六段", "必须逐只覆盖全部"):
+            self.assertNotIn(legacy, section)
 
     def test_outputs_feedback_state_action_mapping(self):
         section = _strategy_output_section()
@@ -372,10 +445,19 @@ class TestSkillTomorrowStrategy(unittest.TestCase):
 
     def test_outputs_position_semantics(self):
         section = _strategy_output_section()
-        for token in ("单票建议仓位", "市场参考仓位", "不建议新建仓", "不是清仓",
-                      "不可相加", "sum_exceeds_100", "不做归一",
+        for token in ("单票建议仓位", "市场总仓位预算上限", "不建议新建仓", "不是清仓",
+                      "不可相加", "position_budget", "market_budget_zero",
+                      "market_budget_unknown", "position_pct_pre_budget",
                       "优先买哪只", "reason_code", "eligibility"):
             self.assertIn(token, section)
+
+    def test_outputs_pool_source_and_expectations_locations(self):
+        text = (ROOT / "references" / "outputs.md").read_text(encoding="utf-8")
+        for token in ("全详细池", "position_pct=0/null",
+                      "feedback_plans[].expected",
+                      "review_candidates[].expectations"):
+            self.assertIn(token, text, token)
+        self.assertNotIn("候选来自严格 T-1 的复盘推荐", text)
 
     def test_outputs_strategy_does_not_copy_thresholds(self):
         section = _strategy_output_section()
@@ -394,7 +476,8 @@ class TestSkillTomorrowStrategy(unittest.TestCase):
     def test_playbooks_strategy_context_fallback(self):
         text = (ROOT / "references" / "playbooks.md").read_text(encoding="utf-8")
         for token in ("strategy_context", "sc_v1", "旧摘要", "不拼凑",
-                      "expectations_unavailable"):
+                      "expectations_unavailable", "premarket --date",
+                      "research query"):
             self.assertIn(token, text)
 
 

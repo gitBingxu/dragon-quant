@@ -151,6 +151,7 @@ def test_context_market_and_portfolio_match_review() -> None:
         {key: item[key] for key in
          ("board_name", "state", "mainline_score", "role_map", "evidence",
           "unknown_reason")}
+        | {"role_observations": []}
         for item in review["mainlines"]
     ]
 

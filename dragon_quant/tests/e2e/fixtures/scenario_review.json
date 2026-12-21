@@ -4,10 +4,10 @@
   "trade_date": "2026-09-11",
   "note": "M1B review scenario; one successful, one no-entry, one error.",
   "providers": {
-    "xueqiu": {
+    "tdx": {
       "get_kline": {
         "by_code": {
-          "000001": [
+          "SH000001": [
             {
               "timestamp": 1782889200000,
               "volume": 1000000.0,

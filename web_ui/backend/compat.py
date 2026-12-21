@@ -331,11 +331,16 @@ def build_benchmark_series(provider, code: str, dates: list[str],
         return []
 
     from datetime import datetime
+    from zoneinfo import ZoneInfo
 
     days = max(60, len(dates) + 30)
     klines = provider.get_kline(code, days=days, fq_type="normal")
+    # TDX 日 K 的时间戳是当日 00:00 Asia/Shanghai，基准序列的 ``trade_date`` 是
+    # A 股日历日。必须显式用 Asia/Shanghai 反解日期：宿主机为 UTC 时用本地时区反解
+    # 会把周一 00:00 算成周日，整条基准曲线归零（不成报错，只是静默变空）。
+    shanghai = ZoneInfo("Asia/Shanghai")
     close_by_date = {
-        datetime.fromtimestamp(k.timestamp / 1000).strftime("%Y-%m-%d"): k.close
+        datetime.fromtimestamp(k.timestamp / 1000, shanghai).strftime("%Y-%m-%d"): k.close
         for k in klines
     }
     first_close = None

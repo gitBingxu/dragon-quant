@@ -1576,7 +1576,7 @@ def test_assets_router_never_references_providers():
     source = (Path(__file__).resolve().parents[2]
               / "web_ui" / "backend" / "routers" / "assets.py").read_text(
         encoding="utf-8")
-    for token in ("kline_provider", "infra.provider", "XueqiuProvider",
+    for token in ("kline_provider", "infra.provider",
                   "TdxProvider", "requests", "urllib"):
         assert token not in source, f"assets router 不应出现 {token!r}"
 
@@ -2325,3 +2325,148 @@ def test_bs_rebuild_spawn_failure_is_500_and_status_failed():
     assert status["last_run"]["output_tail"] == (
         "spawn_failed: OSError: blocked by sandbox"
     )
+
+
+# ─── 账户基准：显式前缀指数 + Asia/Shanghai 日历日（迁移回归） ──────────────
+
+
+class _BenchmarkDataFrame:
+    """最小 DataFrame 替身（只需 ``empty`` 与 ``to_dict("records")``）。"""
+
+    def __init__(self, records) -> None:
+        self.records = list(records)
+
+    @property
+    def empty(self) -> bool:
+        return not self.records
+
+    def to_dict(self, orient: str):
+        assert orient == "records"
+        return list(self.records)
+
+
+class _BenchmarkClient:
+    """记录调用参数的 TDX 客户端替身（不打网络）。"""
+
+    def __init__(self, records) -> None:
+        self._records = list(records)
+        self.calls: list[dict] = []
+
+    def get_stock_kline(self, **kwargs):
+        self.calls.append(kwargs)
+        return _BenchmarkDataFrame(self._records)
+
+
+def _benchmark_et():
+    return SimpleNamespace(
+        Period=SimpleNamespace(DAILY="DAILY", MIN_5="MIN_5", MIN_1="MIN_1"),
+        Adjust=SimpleNamespace(NONE="NONE", QFQ="QFQ", HFQ="HFQ"),
+    )
+
+
+def _midnight_cst_records():
+    """TDX 日 K 的真实时间戳语义：当日 00:00 Asia/Shanghai。"""
+    rows = []
+    for day, close in (("2026-09-11", 10.0), ("2026-09-14", 11.0)):
+        rows.append({"datetime": datetime.fromisoformat(f"{day}T00:00:00"),
+                     "open": close, "high": close, "low": close,
+                     "close": close, "vol": 1.0, "amount": 1.0})
+    return rows
+
+
+class _BenchmarkAccount:
+    def get_review_account_run(self, run_id):
+        return {"initial_cash": 100_000.0, "base_equity": None}
+
+    def query_review_account_snapshots(self, run_id):
+        return [{"trade_date": "2026-09-11"}, {"trade_date": "2026-09-14"}]
+
+
+def test_account_benchmark_resolves_explicitly_prefixed_index_code(monkeypatch):
+    """``code=SH000300`` 必须按沪市指数取数并给出序列（迁移前会静默空序列）。"""
+    import dragon_quant.infra.provider.tdx as tdx_module
+    from web_ui.backend import compat as web_compat
+
+    provider = deps.benchmark_provider()          # 默认 seam：真实 TdxProvider
+    client = _BenchmarkClient(_midnight_cst_records())
+    provider._client = client
+    monkeypatch.setattr(tdx_module, "_import_easytdx", _benchmark_et)
+
+    payload = web_compat.account_benchmark(
+        _BenchmarkAccount(), provider, {"run_id": "1", "code": "SH000300"})
+
+    assert payload["code"] == "SH000300"
+    assert [row["trade_date"] for row in payload["data"]] == [
+        "2026-09-11", "2026-09-14"]
+    assert [row["close"] for row in payload["data"]] == [10.0, 11.0]
+    call = client.calls[0]
+    assert (call["market"], call["code"]) == (1, "000300")
+    assert call["adjust"] == "NONE"                # 指数恒不复权
+    assert call["period"] == "DAILY"
+
+
+def test_benchmark_series_uses_asia_shanghai_dates_for_midnight_bars():
+    """日 K 时间戳是当日 00:00 Asia/Shanghai；日期必须按上海时区取。"""
+    from web_ui.backend import compat as web_compat
+
+    class _Provider:
+        @staticmethod
+        def get_kline(code, days=20, fq_type=None):
+            from dragon_quant.infra.models import KBar
+
+            cst = ZoneInfo("Asia/Shanghai")
+            return [
+                KBar(int(datetime.fromisoformat(f"{d}T00:00:00")
+                         .replace(tzinfo=cst).timestamp() * 1000),
+                     1.0, close, close, close, close, 0.0, 0.0, 0.0, 1.0)
+                for d, close in (("2026-09-11", 10.0), ("2026-09-14", 11.0))
+            ]
+
+    rows = web_compat.build_benchmark_series(
+        _Provider(), "SH000001", ["2026-09-11", "2026-09-14"], 100_000.0)
+    assert [row["trade_date"] for row in rows] == ["2026-09-11", "2026-09-14"]
+    assert rows[1]["cumulative_return"] == pytest.approx(10.0)
+
+
+def test_benchmark_series_dates_are_host_timezone_independent():
+    """在 TZ=UTC 宿主机上也必须得到上海日历日（不依赖进程本地时区）。"""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = r"""
+import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from dragon_quant.infra.models import KBar
+from web_ui.backend import compat
+
+cst = ZoneInfo("Asia/Shanghai")
+bars = [
+    KBar(int(datetime.fromisoformat(d + "T00:00:00").replace(tzinfo=cst).timestamp() * 1000),
+         1.0, 10.0, 10.0, 10.0, close, 0.0, 0.0, 0.0, 1.0)
+    for d, close in (("2026-09-11", 10.0), ("2026-09-14", 11.0))
+]
+
+class P:
+    @staticmethod
+    def get_kline(code, days=20, fq_type=None):
+        return bars
+
+rows = compat.build_benchmark_series(
+    P(), "SH000001", ["2026-09-11", "2026-09-14"], 100000.0)
+print(json.dumps({"dates": [r["trade_date"] for r in rows],
+                  "closes": [r["close"] for r in rows]}))
+"""
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["TZ"] = "UTC"
+    env.pop("DQ_DATA_DIR", None)          # 纯日期换算，不触碰任何存储
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=str(repo_root), env=env,
+        capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload == {"dates": ["2026-09-11", "2026-09-14"],
+                       "closes": [10.0, 11.0]}

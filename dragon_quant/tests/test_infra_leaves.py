@@ -138,7 +138,7 @@ def test_model_fields_and_defaults_are_unchanged():
 
     assert [f.name for f in fields(models.KBar)] == [
         "timestamp", "volume", "open", "high", "low", "close", "chg", "pct",
-        "turnover", "amount",
+        "turnover", "amount", "price_basis",
     ]
     assert [f.name for f in fields(models.StockInfo)] == [
         "code", "name", "exchange", "sector_code", "sector_name", "pct",

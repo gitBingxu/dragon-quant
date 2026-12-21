@@ -204,8 +204,7 @@ def test_registry_rebinding_on_the_facade_drives_planning_and_collection():
     with patch.object(prep, "ASSET_COLLECTORS", {"probe": probe}), \
             patch.object(prep, "TdxProvider"), \
             patch.object(prep, "THSProvider"), \
-            patch.object(prep, "TencentProvider"), \
-            patch.object(prep, "XueqiuProvider"):
+            patch.object(prep, "TencentProvider"):
         plan = prep.plan_prep({}, DAY, DAY, force=True)
         payloads, report = prep._collect_all(
             DAY, window_trade_dates=[DAY], asset_types=["probe"], now=_now())
@@ -236,8 +235,7 @@ def test_provider_patches_on_the_facade_reach_the_collectors():
         prep.ASSET_COLLECTORS["probe"] = collectors.CollectorSpec(probe, False)
         with patch.object(prep, "TdxProvider") as tdx_cls, \
                 patch.object(prep, "THSProvider") as ths_cls, \
-                patch.object(prep, "TencentProvider") as tencent_cls, \
-                patch.object(prep, "XueqiuProvider") as xueqiu_cls:
+                patch.object(prep, "TencentProvider") as tencent_cls:
             collectors._collect_all(
                 DAY, window_trade_dates=[DAY], asset_types=["probe"], now=_now())
 
@@ -245,8 +243,7 @@ def test_provider_patches_on_the_facade_reach_the_collectors():
     assert ctx.tdx is tdx_cls.return_value
     assert ctx.ths is ths_cls.return_value
     assert ctx.tencent is tencent_cls.return_value
-    assert ctx.xueqiu is xueqiu_cls.return_value
-    for cls in (tdx_cls, ths_cls, tencent_cls, xueqiu_cls):
+    for cls in (tdx_cls, ths_cls, tencent_cls):
         cls.assert_called_once_with()
 
 

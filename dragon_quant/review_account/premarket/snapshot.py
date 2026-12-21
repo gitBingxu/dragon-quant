@@ -60,6 +60,7 @@ def _base_prep() -> dict:
         "schema_supported": False,
         "review_available": False,
         "review_config": None,
+        "reconstructed": None,
         "result": None,
     }
 
@@ -127,6 +128,9 @@ def load_prep(before_date: str) -> dict:
     review_available, review_config = _prep_review_fields(result)
     envelope["review_available"] = review_available
     envelope["review_config"] = review_config
+    reconstructed = result.get("reconstructed")
+    envelope["reconstructed"] = (
+        dict(reconstructed) if isinstance(reconstructed, Mapping) else None)
     return envelope
 
 
@@ -154,6 +158,8 @@ def _base_auction(trade_date: str) -> dict:
         },
         "cache": {"status": "unknown", "reason": "not_persisted_in_snapshot"},
         "positions": [],
+        # 采集时冻结的严格 T-1 prep 血缘（伴随资产；缺失 = 无当时冻结证据）。
+        "prep_lineage": None,
         # loader-only：context 读取后剔除，不进入最终 JSON 契约。
         "weekend": False,
     }
@@ -223,6 +229,12 @@ def load_auction(trade_date: str, *, now, planned_codes=None) -> dict:
         rows = []
 
     rows = [row for row in rows if isinstance(row, Mapping)]
+    try:
+        lineage = assets_db.get_prep_asset_readonly(trade_date, "auction_prep_lineage")
+        if isinstance(lineage, Mapping):
+            envelope["prep_lineage"] = dict(lineage)
+    except Exception:
+        envelope["prep_lineage"] = None
     envelope["row_count"] = len(rows)
     envelope["created_at"] = _created_range(rows)
     envelope["config"] = _auction_config(rows)
@@ -277,18 +289,38 @@ def load_auction(trade_date: str, *, now, planned_codes=None) -> dict:
 
 
 def load_local_trade_days() -> list[str]:
-    """本地 ``assets.db.dragons`` 镜像交易日（``proven_gap`` 单边证据）。
+    """本地多证据交易日（``proven_gap`` 单边证明，只读零 DDL）。
 
-    只读、零 DDL；镜像不可读 / 缺表时返回 ``[]``（离线无法证明 gap）。
+    证据：dragons 镜像 + 本地 scan 日期 + auction 快照/资产日期 + prep 快照
+    日期 + stock_daily bar 日期。任一证据可证实中间交易日（如 11-19）；
+    无证据仅返回空（不凭「没有龙头」推断休市）。
     """
 
-    from dragon_quant.infra.assets import dragons_mirror
-
+    days: set[str] = set()
     try:
-        return dragons_mirror.list_dragon_trade_dates(source="v2",
-                                                      readonly=True)
+        from dragon_quant.review_account.opening_evidence import local_trade_dates
+
+        days.update(local_trade_dates())
+    except Exception:
+        pass
+    try:
+        from dragon_quant.infra.assets import dragons_mirror
+
+        for day in dragons_mirror.list_dragon_trade_dates(
+                source="v2", readonly=True) or []:
+            if isinstance(day, str) and day:
+                days.add(day)
     except sqlite3.Error:
-        return []
+        pass
+    try:
+        from dragon_quant.scan.storage.research_reads import scan_dates
+
+        for day in scan_dates() or []:
+            if isinstance(day, str) and day:
+                days.add(day)
+    except Exception:
+        pass
+    return sorted(days)
 
 
 __all__ = [

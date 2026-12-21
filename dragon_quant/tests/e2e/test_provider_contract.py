@@ -40,14 +40,13 @@ NOW = "2026-09-11T15:30:00+08:00"
 CONCRETE = (
     ("tdx", "TdxProvider"),
     ("ths", "THSProvider"),
-    ("xueqiu", "XueqiuProvider"),
     ("tencent", "TencentProvider"),
 )
 
 #: Methods the real provider does *not* implement (inherits the
 #: ``NotImplementedError`` default).  The fake must preserve that behavior.
 NOT_IMPLEMENTED = {
-    "tdx": ("get_5min_kline_for", "get_limit_up_pool", "get_block_top"),
+    "tdx": ("get_limit_up_pool", "get_block_top"),
     "ths": (
         "get_kline",
         "get_5min_kline",
@@ -61,23 +60,6 @@ NOT_IMPLEMENTED = {
         "get_fg_boards",
         "get_announcements",
         "get_macro_quotes",
-        "get_auction_snapshot",
-        "get_5min_kline_for_date",
-    ),
-    "xueqiu": (
-        "get_sector_ranking",
-        "get_sector_components",
-        "get_sector_5min_kline",
-        "get_sector_1min_kline",
-        "get_sector_5min_kline_history",
-        "batch_get_quotes",
-        "batch_get_daily_klines",
-        "get_index_daily",
-        "get_market_breadth_rows",
-        "get_fg_boards",
-        "get_limit_up_pool",
-        "get_block_top",
-        "get_announcements",
         "get_auction_snapshot",
         "get_5min_kline_for_date",
     ),
@@ -376,7 +358,6 @@ print(json.dumps(report, ensure_ascii=False, sort_keys=True))
         "tdx.get_auction": ("list", "dict"),
         "tdx.get_financial_file": ("bytes", None),
         "ths.get_limit_up_pool": ("dict", "dict"),
-        "xueqiu.get_kline": ("list", "KBar"),
         "tencent.batch_get_quotes": ("list", "Quote"),
     }
     for key, (kind, item_type) in expected.items():

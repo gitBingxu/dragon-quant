@@ -2,6 +2,7 @@
   "candidates": [
     {
       "announcements": [],
+      "budget_scale_factor": 1.0,
       "code": "600005",
       "composite_score": 70.3,
       "concepts": [
@@ -34,7 +35,9 @@
       "is_true_dragon": null,
       "main_net_amount": 30000000.0,
       "name": "龙头E",
+      "position_budget_pct": 50.0,
       "position_pct": 4.0,
+      "position_pct_pre_budget": 4.0,
       "rank": 1,
       "review_eligible": true,
       "review_pool": true,
@@ -51,6 +54,7 @@
           "url": "u"
         }
       ],
+      "budget_scale_factor": 1.0,
       "code": "600004",
       "composite_score": 54.4,
       "concepts": [
@@ -87,7 +91,9 @@
       "is_true_dragon": null,
       "main_net_amount": -1000000.0,
       "name": "银行D",
+      "position_budget_pct": null,
       "position_pct": 0.0,
+      "position_pct_pre_budget": 0.0,
       "rank": 2,
       "review_eligible": false,
       "review_pool": true,
@@ -97,6 +103,7 @@
     },
     {
       "announcements": [],
+      "budget_scale_factor": 1.0,
       "code": "600001",
       "composite_score": 47.0,
       "concepts": [
@@ -129,7 +136,9 @@
       "is_true_dragon": null,
       "main_net_amount": 12345600.0,
       "name": "龙头A",
+      "position_budget_pct": null,
       "position_pct": 0.0,
+      "position_pct_pre_budget": 0.0,
       "rank": 3,
       "review_eligible": false,
       "review_pool": true,
@@ -139,6 +148,7 @@
     },
     {
       "announcements": [],
+      "budget_scale_factor": 1.0,
       "code": "600003",
       "composite_score": 42.3,
       "concepts": [
@@ -171,7 +181,9 @@
       "is_true_dragon": null,
       "main_net_amount": 2000000.0,
       "name": "补涨C",
+      "position_budget_pct": null,
       "position_pct": 0.0,
+      "position_pct_pre_budget": 0.0,
       "rank": 4,
       "review_eligible": false,
       "review_pool": true,
@@ -188,6 +200,7 @@
           "url": "u"
         }
       ],
+      "budget_scale_factor": 1.0,
       "code": "600002",
       "composite_score": 35.1,
       "concepts": [
@@ -224,7 +237,9 @@
       "is_true_dragon": null,
       "main_net_amount": -5000000.0,
       "name": "跟风B",
+      "position_budget_pct": null,
       "position_pct": 0.0,
+      "position_pct_pre_budget": 0.0,
       "rank": 5,
       "review_eligible": false,
       "review_pool": true,
@@ -419,8 +434,8 @@
         "limit_down_cnt": 3
       }
     },
-    "config_hash": "d464dae73323",
-    "config_version": "review_baseline_v1",
+    "config_hash": "5a259e87556e",
+    "config_version": "review_baseline_v2",
     "degraded": [],
     "enabled": true,
     "mainlines": [
@@ -445,8 +460,9 @@
         "partial": true,
         "rank": 1,
         "role_map": {
-          "follower": "600005"
+          "leader": "600005"
         },
+        "role_observations": [],
         "state": "unknown",
         "sub_scores": {
           "C": null,
@@ -477,6 +493,7 @@
         "partial": true,
         "rank": 2,
         "role_map": {},
+        "role_observations": [],
         "state": "unknown",
         "sub_scores": {
           "C": null,
@@ -507,8 +524,9 @@
         "partial": true,
         "rank": 3,
         "role_map": {
-          "follower": "600004"
+          "leader": "600004"
         },
+        "role_observations": [],
         "state": "unknown",
         "sub_scores": {
           "C": null,
@@ -568,8 +586,24 @@
       "truncated": false
     },
     "portfolio": {
+      "budget": {
+        "final_sum_pct": 4.0,
+        "limit_pct": 50.0,
+        "pre_budget_sum_pct": 4.0,
+        "scale_factor": 1.0,
+        "status": "within_limit",
+        "unallocated_pct": 46.0
+      },
       "sum_pct": 4.0,
       "warning": null
+    },
+    "position_budget": {
+      "final_sum_pct": 4.0,
+      "limit_pct": 50.0,
+      "pre_budget_sum_pct": 4.0,
+      "scale_factor": 1.0,
+      "status": "within_limit",
+      "unallocated_pct": 46.0
     },
     "prev": {
       "degraded": [
@@ -583,6 +617,7 @@
   },
   "review_candidates": [
     {
+      "budget_scale_factor": 1.0,
       "code": "600005",
       "confidence": 1.0,
       "contributions": [
@@ -871,6 +906,17 @@
           "gate": "G7_confidence",
           "passed": true,
           "reason_code": null
+        },
+        {
+          "budget_pct": 50.0,
+          "detail": "within_limit",
+          "evaluated": true,
+          "final_sum_pct": 4.0,
+          "gate": "GB_market_budget",
+          "passed": true,
+          "pre_budget_sum_pct": 4.0,
+          "reason_code": null,
+          "scale_factor": 1.0
         }
       ],
       "legacy": {
@@ -919,7 +965,9 @@
           "value": 15.0
         }
       ],
+      "position_budget_pct": 50.0,
       "position_pct": 4.0,
+      "position_pct_pre_budget": 4.0,
       "reason_code": null,
       "review_grade": "B",
       "review_score": 70.3,
@@ -959,6 +1007,7 @@
       "weight_profile": "leader"
     },
     {
+      "budget_scale_factor": 1.0,
       "code": "600004",
       "confidence": 1.0,
       "contributions": [
@@ -1263,6 +1312,7 @@
       "name": "银行D",
       "position_basis": [],
       "position_pct": 0.0,
+      "position_pct_pre_budget": 0.0,
       "reason_code": "hard_risk",
       "review_grade": "C",
       "review_score": 54.4,
@@ -1302,6 +1352,7 @@
       "weight_profile": "leader"
     },
     {
+      "budget_scale_factor": 1.0,
       "code": "600001",
       "confidence": 0.55,
       "contributions": [
@@ -1542,6 +1593,7 @@
       "name": "龙头A",
       "position_basis": [],
       "position_pct": 0.0,
+      "position_pct_pre_budget": 0.0,
       "reason_code": "illiquid",
       "review_grade": "D",
       "review_score": 47.0,
@@ -1579,6 +1631,7 @@
       "weight_profile": "diagnostic_non_mainline"
     },
     {
+      "budget_scale_factor": 1.0,
       "code": "600003",
       "confidence": 0.55,
       "contributions": [
@@ -1819,6 +1872,7 @@
       "name": "补涨C",
       "position_basis": [],
       "position_pct": 0.0,
+      "position_pct_pre_budget": 0.0,
       "reason_code": "illiquid",
       "review_grade": "D",
       "review_score": 42.3,
@@ -1856,6 +1910,7 @@
       "weight_profile": "diagnostic_non_mainline"
     },
     {
+      "budget_scale_factor": 1.0,
       "code": "600002",
       "confidence": 0.55,
       "contributions": [
@@ -2096,6 +2151,7 @@
       "name": "跟风B",
       "position_basis": [],
       "position_pct": 0.0,
+      "position_pct_pre_budget": 0.0,
       "reason_code": "illiquid",
       "review_grade": "D",
       "review_score": 35.1,
@@ -2195,7 +2251,9 @@
         "grade_no_position",
         "confidence_insufficient",
         "position_below_min_unit",
-        "compute_error"
+        "compute_error",
+        "market_budget_zero",
+        "market_budget_unknown"
       ],
       "role": [
         "leader",
@@ -2218,6 +2276,7 @@
           "execute_plan",
           "execute_partial"
         ],
+        "budget_scale_factor": 1.0,
         "code": "600005",
         "conditions": [
           {
@@ -2275,6 +2334,7 @@
           "seal_by": "10:00"
         },
         "position_pct": 4.0,
+        "position_pct_pre_budget": 4.0,
         "role": "leader",
         "unknown_reason": null
       },
@@ -2283,6 +2343,7 @@
           "execute_plan",
           "execute_partial"
         ],
+        "budget_scale_factor": 1.0,
         "code": "600004",
         "conditions": [
           {
@@ -2340,6 +2401,7 @@
           "seal_by": "10:00"
         },
         "position_pct": 0.0,
+        "position_pct_pre_budget": 0.0,
         "role": "leader",
         "unknown_reason": null
       },
@@ -2347,10 +2409,12 @@
         "allowed_actions": [
           "observe_only"
         ],
+        "budget_scale_factor": 1.0,
         "code": "600001",
         "conditions": [],
         "expected": null,
         "position_pct": 0.0,
+        "position_pct_pre_budget": 0.0,
         "role": null,
         "unknown_reason": "expectations_unavailable"
       },
@@ -2358,10 +2422,12 @@
         "allowed_actions": [
           "observe_only"
         ],
+        "budget_scale_factor": 1.0,
         "code": "600003",
         "conditions": [],
         "expected": null,
         "position_pct": 0.0,
+        "position_pct_pre_budget": 0.0,
         "role": null,
         "unknown_reason": "expectations_unavailable"
       },
@@ -2369,10 +2435,12 @@
         "allowed_actions": [
           "observe_only"
         ],
+        "budget_scale_factor": 1.0,
         "code": "600002",
         "conditions": [],
         "expected": null,
         "position_pct": 0.0,
+        "position_pct_pre_budget": 0.0,
         "role": null,
         "unknown_reason": "expectations_unavailable"
       }
@@ -2388,8 +2456,9 @@
         ],
         "mainline_score": 89.6,
         "role_map": {
-          "follower": "600005"
+          "leader": "600005"
         },
+        "role_observations": [],
         "state": "unknown",
         "unknown_reason": "prev_snapshot_missing"
       },
@@ -2402,6 +2471,7 @@
         ],
         "mainline_score": 79.2,
         "role_map": {},
+        "role_observations": [],
         "state": "unknown",
         "unknown_reason": "prev_snapshot_missing"
       },
@@ -2414,8 +2484,9 @@
         ],
         "mainline_score": 40.5,
         "role_map": {
-          "follower": "600004"
+          "leader": "600004"
         },
+        "role_observations": [],
         "state": "unknown",
         "unknown_reason": "prev_snapshot_missing"
       }
@@ -2440,11 +2511,28 @@
       "unknown_reason": null
     },
     "portfolio": {
+      "budget": {
+        "final_sum_pct": 4.0,
+        "limit_pct": 50.0,
+        "pre_budget_sum_pct": 4.0,
+        "scale_factor": 1.0,
+        "status": "within_limit",
+        "unallocated_pct": 46.0
+      },
       "sum_pct": 4.0,
       "warning": null
     },
+    "position_budget": {
+      "final_sum_pct": 4.0,
+      "limit_pct": 50.0,
+      "pre_budget_sum_pct": 4.0,
+      "scale_factor": 1.0,
+      "status": "within_limit",
+      "unallocated_pct": 46.0
+    },
     "positions": [
       {
+        "budget_scale_factor": 1.0,
         "code": "600005",
         "confidence": 1.0,
         "contributions": [
@@ -2726,6 +2814,17 @@
             "gate": "G7_confidence",
             "passed": true,
             "reason_code": null
+          },
+          {
+            "budget_pct": 50.0,
+            "detail": "within_limit",
+            "evaluated": true,
+            "final_sum_pct": 4.0,
+            "gate": "GB_market_budget",
+            "passed": true,
+            "pre_budget_sum_pct": 4.0,
+            "reason_code": null,
+            "scale_factor": 1.0
           }
         ],
         "mainline": {
@@ -2769,7 +2868,9 @@
             "value": 15.0
           }
         ],
+        "position_budget_pct": 50.0,
         "position_pct": 4.0,
+        "position_pct_pre_budget": 4.0,
         "reason_code": null,
         "review_grade": "B",
         "review_score": 70.3,
@@ -2778,6 +2879,7 @@
         "weight_profile": "leader"
       },
       {
+        "budget_scale_factor": 1.0,
         "code": "600004",
         "confidence": 1.0,
         "contributions": [
@@ -3069,7 +3171,9 @@
         "missing_dims": [],
         "name": "银行D",
         "position_basis": [],
+        "position_budget_pct": null,
         "position_pct": 0.0,
+        "position_pct_pre_budget": 0.0,
         "reason_code": "hard_risk",
         "review_grade": "C",
         "review_score": 54.4,
@@ -3078,6 +3182,7 @@
         "weight_profile": "leader"
       },
       {
+        "budget_scale_factor": 1.0,
         "code": "600001",
         "confidence": 0.55,
         "contributions": [
@@ -3310,7 +3415,9 @@
         ],
         "name": "龙头A",
         "position_basis": [],
+        "position_budget_pct": null,
         "position_pct": 0.0,
+        "position_pct_pre_budget": 0.0,
         "reason_code": "illiquid",
         "review_grade": "D",
         "review_score": 47.0,
@@ -3319,6 +3426,7 @@
         "weight_profile": "diagnostic_non_mainline"
       },
       {
+        "budget_scale_factor": 1.0,
         "code": "600003",
         "confidence": 0.55,
         "contributions": [
@@ -3551,7 +3659,9 @@
         ],
         "name": "补涨C",
         "position_basis": [],
+        "position_budget_pct": null,
         "position_pct": 0.0,
+        "position_pct_pre_budget": 0.0,
         "reason_code": "illiquid",
         "review_grade": "D",
         "review_score": 42.3,
@@ -3560,6 +3670,7 @@
         "weight_profile": "diagnostic_non_mainline"
       },
       {
+        "budget_scale_factor": 1.0,
         "code": "600002",
         "confidence": 0.55,
         "contributions": [
@@ -3792,7 +3903,9 @@
         ],
         "name": "跟风B",
         "position_basis": [],
+        "position_budget_pct": null,
         "position_pct": 0.0,
+        "position_pct_pre_budget": 0.0,
         "reason_code": "illiquid",
         "review_grade": "D",
         "review_score": 35.1,

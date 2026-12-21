@@ -5,8 +5,8 @@
 ## 工作流
 
 1. `dragon-quant premarket [--date D] --json`。T0：不写库、不触网、不重算、不新增表。
-2. 先读闸门：`data_quality.status / plan_usable / auction_usable / degraded`；`prep.strictness` 与 `prep.proven_gap`；`auction.state`。
-3. **信息截止** `info_cutoff` = 本次运行；三个时点分开：`prep.frozen_at`（T-1 决策）、`prep.created_at`（快照写入）、`auction.as_of`（09:25 语义时点）；`auction.positions[].created_at` 是快照写入时间，`evidence.last_time` 才是盘口末笔。
+2. 先读闸门：`data_quality.status / plan_usable / auction_usable / degraded`；`prep.strictness`（`latest_strictly_before` / `proven_not_t_minus_1` / `unknown`；`unknown` 不得声称严格 T-1）与 `prep.proven_gap`；`prep.pit_status / prep.late_written / prep.reconstructed`；`auction.state`。`proven_gap=true`、`plan_usable=false` 或晚写/血缘冲突（`prep_written_after_auction` / `prep_frozen_lineage_conflict`）时每只候选最多 `observe_only`，`blocked_by` 给出原因，不得条件建仓。
+3. **信息截止** `info_cutoff` = 本次运行；三个时点分开：`prep.frozen_at`（T-1 决策）、`prep.created_at`（快照写入）、`auction.as_of`（09:25 语义时点）；`auction.positions[].created_at` 是快照写入时间，`evidence.last_time` 才是盘口末笔。PIT 以目标交易日 09:25 为截止：晚于该时点写入的 prep 快照默认只可回顾，仅当 `prep_lineage` 为 `source=auction_collect`、日期/写入时间/frozen 时间一致、非空 hash 匹配、`captured_at ≤ 09:25`、`prep_created_at ≤ captured_at` 且真实 positions 非空时才能认证；历史重建快照 `reconstructed.retrospective=true` 与其 `created_at` 均为重算事实，不得冒充当时冻结血缘。
 4. 09:25 前只出无竞价版，写「竞价尚未形成」；结尾主动建议 09:25 后先运行 `auction` 采集竞价终态，再重生成。09:25 后先跑 `premarket` 检查 `auction.state`：`ready / partial` 直接生成；缺失 / 不可用则按下方「09:25 竞价流程」主动建议运行 `auction`（T1，需用户授权该动作），成功后重跑 `premarket`；**不得倒填**。
 5. 外部证据按 `references/evidence.md` 采集；缺失只降低情景覆盖。
 6. 默认一屏结论；用户要求完整报告时按下方八段模板输出，事实 / 工作假设 / 行动分栏，每段末尾写「待验证/证伪」。

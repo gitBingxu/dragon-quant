@@ -50,7 +50,7 @@ def _market_data(services):
 
     provider = None
     if services is not None and getattr(services, "providers", None) is not None:
-        provider = services.providers.xueqiu
+        provider = services.providers.tdx
     return MarketData(provider=provider)
 
 

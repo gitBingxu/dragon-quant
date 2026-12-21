@@ -1,31 +1,44 @@
 """
-交易日历工具 — 日 K 线推导交易日（雪球 / TDX 指数双来源）
+交易日历工具 — 日 K 线推导交易日（TDX 指数，无 Cookie）
 
 不依赖任何外部假期表：
-- ``build_trade_calendar``：用平安银行（000001）日 K（雪球）；
+- ``build_trade_calendar``：用上证指数（``SH000001`` → TDX ``999999``）日 K；
 - ``tdx_trade_dates``：用上证指数（SH000001）日 K（TDX，无 Cookie），供 prep 日期门禁
   与 auction 的 T-1 快照选择共用。
+
+指数日 K 恒为不复权（指数没有公司行为）；``SH000001`` 必须显式书写，裸 ``000001``
+仍然是平安银行（个股），不能拿来做日历锚。
 """
 
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from dragon_quant.infra import clock
 
+# A 股日界固定 Asia/Shanghai（中国无夏令时；不用宿主机本地时区，避免 CI 漂移）。
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+# 日历锚：上证指数（不是平安银行 000001）。
+CALENDAR_INDEX = "SH000001"
+
 
 def build_trade_calendar(from_date: str, to_date: str, *,
-                         days: Optional[int] = None) -> set[str]:
-    """用平安银行日K提取 [from_date, to_date] 内的交易日集合。
+                         days: Optional[int] = None,
+                         provider=None) -> set[str]:
+    """用上证指数日K提取 [from_date, to_date] 内的交易日集合。
 
-    平安银行（000001）是全市场最不容易停牌的标的之一，
-    其日K线天然覆盖所有交易日，不会遗漏。
+    上证指数（``SH000001``）覆盖全市场所有交易日，且指数不停牌，不会遗漏；
+    走 TDX（``tmdx`` / ``easy_tdx``），不需要任何 Cookie。
 
     ``days`` 是向后兼容的可选参数：调用方需要覆盖更长历史（如 review 全量
     重算）时显式给出拉取根数；缺省保持历史公式，scan / prep 等既有调用不变。
+    ``provider`` 是可选注入 seam（默认新建 ``TdxProvider``）；注入 fake 时不触网。
     """
-    from dragon_quant.infra.provider.xueqiu import XueqiuProvider
+    if provider is None:
+        from dragon_quant.infra.provider.tdx import TdxProvider
 
-    provider = XueqiuProvider()
+        provider = TdxProvider()
     if days is None:
         try:
             start = datetime.strptime(from_date, "%Y-%m-%d")
@@ -33,31 +46,28 @@ def build_trade_calendar(from_date: str, to_date: str, *,
             days = max((end - start).days + 30, 90)
         except ValueError:
             days = 90
-    klines = provider.get_kline("000001", days=days)
+    klines = provider.get_kline(CALENDAR_INDEX, days=days)
 
     dates: set[str] = set()
-    now = clock.now()
+    now = clock.now(SHANGHAI)
     today = now.strftime("%Y-%m-%d")
     market_closed = (now.hour, now.minute) >= (15, 5)
     for k in klines:
-        d = datetime.fromtimestamp(k.timestamp / 1000).strftime("%Y-%m-%d")
+        d = datetime.fromtimestamp(k.timestamp / 1000, SHANGHAI).strftime("%Y-%m-%d")
         if from_date <= d <= to_date and (d < today or (d == today and market_closed)):
             dates.add(d)
     return dates
 
 
 def tdx_trade_dates(tdx, days: int = 120) -> list[str]:
-    """TDX 指数日 K → 升序交易日列表（不依赖雪球 Cookie）。
+    """TDX 指数日 K → 升序交易日列表（不依赖 Cookie）。
 
     数据源失败/为空时抛中性 ``ValueError``（不依赖 review_account.prep，避免依赖倒置）；
     prep 的日期门禁负责把它包装为既有 ``PrepError``，保持「非交易日 vs 日历源失败」区分。
     """
-    from zoneinfo import ZoneInfo
-
-    bars = tdx.get_kline("SH000001", days=days)
-    shanghai = ZoneInfo("Asia/Shanghai")
+    bars = tdx.get_kline(CALENDAR_INDEX, days=days)
     dates = sorted({
-        datetime.fromtimestamp(b.timestamp / 1000, shanghai).strftime("%Y-%m-%d")
+        datetime.fromtimestamp(b.timestamp / 1000, SHANGHAI).strftime("%Y-%m-%d")
         for b in (bars or [])
     })
     if not dates:
@@ -84,7 +94,7 @@ def is_limit_up(kline: dict) -> bool:
 def kbar_to_dict(kbar) -> dict:
     """将 KBar dataclass 转为 dict，用于统一处理。"""
     return {
-        "date": datetime.fromtimestamp(kbar.timestamp / 1000).strftime("%Y-%m-%d"),
+        "date": datetime.fromtimestamp(kbar.timestamp / 1000, SHANGHAI).strftime("%Y-%m-%d"),
         "open": kbar.open,
         "close": kbar.close,
         "high": kbar.high,

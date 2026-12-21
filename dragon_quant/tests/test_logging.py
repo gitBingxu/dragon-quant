@@ -33,8 +33,8 @@ class TestScanLogger(unittest.TestCase):
         self.assertEqual(entries[0].data["up"], 10)
 
     def test_api(self):
-        self.logger.api("xueqiu", "kline", ok=True, elapsed_ms=350, code="600519")
-        entries = self.logger.query(category="api:xueqiu:kline")
+        self.logger.api("tdx", "kline", ok=True, elapsed_ms=350, code="600519")
+        entries = self.logger.query(category="api:tdx:kline")
         self.assertEqual(len(entries), 1)
         self.assertTrue(entries[0].data["ok"])
 
@@ -53,12 +53,12 @@ class TestScanLogger(unittest.TestCase):
         self.assertEqual(errors[0].data["exception"], "TimeoutError")
 
     def test_api_stats(self):
-        self.logger.api("xueqiu", "kline", ok=True, elapsed_ms=100)
-        self.logger.api("xueqiu", "kline", ok=True, elapsed_ms=200)
+        self.logger.api("tdx", "kline", ok=True, elapsed_ms=100)
+        self.logger.api("tdx", "kline", ok=True, elapsed_ms=200)
         self.logger.api("ths", "ranking", ok=False, elapsed_ms=500, error="403")
         stats = self.logger.api_stats()
         self.assertIn("by_provider", stats)
-        self.assertIn("xueqiu", stats["by_provider"])
+        self.assertIn("tdx", stats["by_provider"])
         self.assertIn("ths", stats["by_provider"])
 
     def test_query_filter_by_code(self):

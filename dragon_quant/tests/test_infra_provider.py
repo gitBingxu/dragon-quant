@@ -23,25 +23,23 @@ def test_provider_facade_exports_the_public_contract():
         TdxProvider,
         TencentProvider,
         THSProvider,
-        XueqiuProvider,
         build_provider_bundle,
         create_providers,
     )
 
     providers = create_providers()
-    assert set(providers) == {"tdx", "ths", "xueqiu", "tencent"}
+    # 雪球 provider 已退役：工厂/注入只产出 tdx / ths / tencent。
+    assert set(providers) == {"tdx", "ths", "tencent"}
     assert isinstance(providers["tdx"], TdxProvider)
     assert isinstance(providers["ths"], THSProvider)
-    assert isinstance(providers["xueqiu"], XueqiuProvider)
     assert isinstance(providers["tencent"], TencentProvider)
     assert all(isinstance(provider, StockProvider) for provider in providers.values())
 
     bundle = build_provider_bundle()
     assert isinstance(bundle, ProviderBundle)
-    assert set(bundle.as_dict()) == {"tdx", "ths", "xueqiu", "tencent"}
+    assert set(bundle.as_dict()) == {"tdx", "ths", "tencent"}
     assert isinstance(bundle.tdx, TdxProvider)
     assert isinstance(bundle.ths, THSProvider)
-    assert isinstance(bundle.xueqiu, XueqiuProvider)
     assert isinstance(bundle.tencent, TencentProvider)
     assert ProviderBundle.__module__ == "dragon_quant.infra.provider.bundle"
 
@@ -77,23 +75,21 @@ def test_data_and_rate_limit_are_moved():
 
 
 def test_data_facade_defaults_to_tdx_and_rejects_unknown_source():
-    """data 门面：个股 K 线默认走 TDX（无 Cookie），未知 source 显式报错不静默落雪球。"""
+    """data 门面：个股 K 线默认走 TDX（无 Cookie），未知/退役 source 显式报错。"""
     from unittest.mock import Mock, patch
 
     import pytest
 
     import dragon_quant.infra.provider.data as data_mod
 
-    tdx, ths, xq, tx = Mock(), Mock(), Mock(), Mock()
-    providers = {"tdx": tdx, "ths": ths, "xueqiu": xq, "tencent": tx}
+    tdx, ths, tx = Mock(), Mock(), Mock()
+    providers = {"tdx": tdx, "ths": ths, "tencent": tx}
     with patch.object(data_mod, "create_providers", return_value=providers), \
          patch.object(data_mod, "_providers", None):
         data_mod.get_kline("600172", days=5)
         data_mod.get_minute_kline("600172")
     tdx.get_kline.assert_called_once_with("600172", days=5)
     tdx.get_minute_kline.assert_called_once_with("600172")
-    xq.get_kline.assert_not_called()
-    xq.get_minute_kline.assert_not_called()
 
     with patch.object(data_mod, "create_providers", return_value=providers), \
          patch.object(data_mod, "_providers", None):

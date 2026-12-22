@@ -59,9 +59,14 @@ def _data_providers(args: Any) -> bool:
 
 
 def _review_account_providers(args: Any) -> bool:
-    """Only a real backtest reads market data; ``--ui-only``/missing dates do not."""
+    """Only a real backtest reads market data; ``--ui-only``/missing dates do not.
+
+    ``--market-cache-only`` 只读命名缓存，不构造任何 provider（零触网）。
+    """
     return (
         not getattr(args, "ui_only", False)
+        and not getattr(args, "market_cache_only", False)
+        and getattr(args, "market_cache", None) != ""
         and bool(getattr(args, "date_from", None))
         and bool(getattr(args, "date_to", None))
     )

@@ -12,7 +12,7 @@ from typing import Optional
 from dragon_quant.workspace import snapshots
 from dragon_quant.workspace.catalog import (
     StrategyDescriptor,
-    builtin_descriptor,
+    builtin_descriptors,
     find_descriptor,
     list_descriptors,
 )
@@ -23,6 +23,7 @@ from dragon_quant.workspace.config import (
     create_workspace_config,
     load_workspace,
     resolve_workspace_path,
+    retired_strategy_message,
     workspace_file,
     write_active_workspace,
     write_workspace,
@@ -184,7 +185,8 @@ def check_workspace(path: Optional[str] = None) -> dict:
     config = _load_config_or_none(path)
     if config is None:
         return {"ok": True, "workspace": None, "current": BUILTIN_STRATEGY_ID,
-                "strategies": [builtin_descriptor().to_dict()], "errors": []}
+                "strategies": [desc.to_dict() for desc in builtin_descriptors()],
+                "errors": []}
     results, errors = [], []
     for desc in list_descriptors(config):
         entry = desc.to_dict()
@@ -282,10 +284,18 @@ def _effective_parameters(descriptor: StrategyDescriptor,
     return effective
 
 
+def _reject_retired(strategy_id: str) -> None:
+    """显式退役内建 ID：先于配置加载拒绝（与 workspace 是否初始化无关）。"""
+    message = retired_strategy_message(strategy_id)
+    if message:
+        raise WorkspaceError(message)
+
+
 def validate_strategy(strategy_id: str, path: Optional[str] = None) -> dict:
     """对单个策略做完整校验（用户策略会导入并构造实例）。"""
     if not strategy_id:
         raise WorkspaceError("必须指定策略 ID")
+    _reject_retired(strategy_id)
     config = _load_config_or_none(path)
     descriptor = find_descriptor(config, strategy_id)
     if descriptor.source == "builtin":
@@ -298,6 +308,7 @@ def select_strategy(path: Optional[str], strategy_id: str,
                     parameters: Optional[dict] = None,
                     expected_revision: Optional[int] = None) -> dict:
     """持久切换 workspace 的策略选择（CAS + 登记活动 workspace）。"""
+    _reject_retired(strategy_id)
     config = _load_config_or_none(path)
     if config is None:
         raise WorkspaceError(
@@ -328,6 +339,8 @@ def resolve_selection(explicit_workspace: Optional[str] = None,
 
     参数优先级：descriptor 默认 < workspace 保存值 < 本次显式参数。
     """
+    if explicit_strategy_id:
+        _reject_retired(explicit_strategy_id)
     config = _load_config_or_none(explicit_workspace)
     strategy_id = (explicit_strategy_id
                    or (config.selected_strategy_id if config else BUILTIN_STRATEGY_ID))
@@ -337,6 +350,8 @@ def resolve_selection(explicit_workspace: Optional[str] = None,
     if descriptor.source == "user":
         parameters = merge_parameters(descriptor, saved, explicit_parameters)
     else:
+        # 唯一内建策略：默认参数由 StrategyConfig 单一携带（require_rising_ma5=True）；
+        # 这里只收 workspace 保存值 < 本次显式参数（都作为覆盖项）。
         parameters = {**saved, **(explicit_parameters or {})}
     return StrategySelection(
         strategy_id=strategy_id,

@@ -23,7 +23,11 @@ from dragon_quant.strategy_sdk import (
     StrategyIntent,
     validate_intent,
 )
-from dragon_quant.workspace.config import BUILTIN_STRATEGY_ID
+from dragon_quant.workspace.config import (
+    BUILTIN_STRATEGY_ID,
+    LEGACY_BUILTIN_STRATEGY_ID,
+    LEGACY_BUILTIN_STRATEGY_IDS,
+)
 from dragon_quant.workspace.loader import coerce_intent, create_strategy
 
 STRATEGY_SOURCE_BUILTIN = "builtin"
@@ -65,13 +69,16 @@ class BuiltinStrategyRuntime:
     """
 
     source = STRATEGY_SOURCE_BUILTIN
-    strategy_id = BUILTIN_STRATEGY_ID
 
     def __init__(self, *, parameters: Optional[dict] = None,
                  strategy_ref: Optional[dict] = None,
                  controls: Optional[StrategyConfig] = None):
         self.parameters = dict(parameters or {})
         self.strategy_ref = dict(strategy_ref or {})
+        # 内建身份来自冻结引用（唯一内建 builtin:bs_optimized，或历史冻结的退役旧 ID），
+        # 规则体仍是同一 Adapter。
+        self.strategy_id = str(self.strategy_ref.get("strategy_id")
+                               or BUILTIN_STRATEGY_ID)
         self.controls = controls
         self.last_note: Optional[str] = None
         self.last_note_code: Optional[str] = None
@@ -474,13 +481,39 @@ def build_builtin_runtime(cfg: StrategyConfig, *, parameters=None,
     ref = dict(strategy_ref or {"schema_version": 1,
                                 "strategy_id": BUILTIN_STRATEGY_ID})
     controls = None
-    if params:
+    if ref.get("strategy_id") == LEGACY_BUILTIN_STRATEGY_ID:
+        # 早期内建引用可能只冻结覆盖项。历史基准配置已知时尊重该配置；
+        # 由当前策略解析旧仓时则使用旧默认，显式冻结的参数优先。
+        legacy_values = cfg.to_json_dict()
+        if cfg.strategy_name not in LEGACY_BUILTIN_STRATEGY_IDS:
+            legacy_values.update(strategy_name=LEGACY_BUILTIN_STRATEGY_ID,
+                                 require_rising_ma5=False)
+        controls = StrategyConfig.from_dict({**legacy_values, **params})
+    elif params:
         try:
             controls = StrategyConfig.from_dict({**cfg.to_json_dict(), **params})
         except (TypeError, ValueError):
             controls = None
     return BuiltinStrategyRuntime(parameters=params, strategy_ref=ref,
                                   controls=controls)
+
+
+def build_legacy_builtin_runtime(cfg: StrategyConfig) -> BuiltinStrategyRuntime:
+    """无归属旧仓（legacy）的退出运行时：历史身份 + 旧默认（require_rising_ma5=False）。
+
+    无 ``strategy_ref`` 的历史持仓仍走旧退出规则，不冒用当前唯一内建 profile
+    的新身份或新默认参数。
+    """
+    legacy_cfg = StrategyConfig.from_dict({
+        **cfg.to_json_dict(),
+        "strategy_name": LEGACY_BUILTIN_STRATEGY_ID,
+        "require_rising_ma5": False,
+    })
+    return BuiltinStrategyRuntime(
+        parameters={},
+        strategy_ref={"schema_version": 1,
+                      "strategy_id": LEGACY_BUILTIN_STRATEGY_ID},
+        controls=legacy_cfg)
 
 
 def build_user_runtime(selection, controls: StrategyConfig, *,
@@ -565,13 +598,17 @@ class FrozenRuntimeProvider:
     def _verify_ref(ref: dict) -> None:
         """引用自洽性：params 必须与其 params_hash 一致（缓存前校验，防伪造复用）。"""
         strategy_id = str(ref.get("strategy_id") or "<unknown>")
-        if not strategy_id.startswith("user:"):
-            return
         from dragon_quant.workspace import snapshots
 
         params = dict(ref.get("params") or {})
         expected = snapshots.params_hash(params)
-        if not ref.get("params_hash") or ref["params_hash"] != expected:
+        if strategy_id.startswith("user:"):
+            if not ref.get("params_hash") or ref["params_hash"] != expected:
+                raise FrozenReferenceError(
+                    strategy_id, "params 与 params_hash 不一致（拒绝伪造引用）")
+            return
+        # 内建：冻结参数必须与 params_hash 自洽（缺失 params_hash 的旧引用保持兼容）。
+        if ref.get("params_hash") and ref["params_hash"] != expected:
             raise FrozenReferenceError(
                 strategy_id, "params 与 params_hash 不一致（拒绝伪造引用）")
 

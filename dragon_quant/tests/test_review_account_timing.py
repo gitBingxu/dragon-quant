@@ -20,41 +20,50 @@ from dragon_quant.review_account.strategy.main import (
 )
 
 
+def _legacy_cfg(**overrides):
+    """夹具按旧买点口径（平盘 MA5）：显式固定 require_rising_ma5=False。
+
+    当前唯一内建默认（require_rising_ma5=True）由 test_bs_optimized_strategy 覆盖。
+    """
+    overrides.setdefault("require_rising_ma5", False)
+    return StrategyConfig(**overrides)
+
+
 class TestVetoAndSentiment(unittest.TestCase):
     def test_entry_veto_default_passthrough(self):
-        self.assertIsNone(entry_veto(StrategyConfig(), CAND, row()))
+        self.assertIsNone(entry_veto(_legacy_cfg(), CAND, row()))
 
     def test_entry_veto_mounted_raises_buyrejected(self):
         with patch("dragon_quant.review_account.strategy.buy.entry_veto", return_value="竞价弱"):
             with self.assertRaises(BuyRejected) as cm:
-                evaluate_buy(CAND, row(), StrategyConfig(), row()["prev_row"])
+                evaluate_buy(CAND, row(), _legacy_cfg(), row()["prev_row"])
             self.assertEqual(cm.exception.code, "vetoed")
 
     def test_sentiment_ban(self):
-        cfg = StrategyConfig(sentiment_ban_enabled=True)
+        cfg = _legacy_cfg(sentiment_ban_enabled=True)
         with self.assertRaises(BuyRejected) as cm:
             evaluate_buy(CAND, row(), cfg, row()["prev_row"], sentiment_pct=0.0)
         self.assertEqual(cm.exception.code, "sentiment_ban")
         # 未开启禁买时，sentiment_pct=0 不生效
-        self.assertIsNotNone(evaluate_buy(CAND, row(), StrategyConfig(), row()["prev_row"], sentiment_pct=0.0))
+        self.assertIsNotNone(evaluate_buy(CAND, row(), _legacy_cfg(), row()["prev_row"], sentiment_pct=0.0))
         # None 不生效
         self.assertIsNotNone(evaluate_buy(CAND, row(), cfg, row()["prev_row"], sentiment_pct=None))
 
     def test_explain_surfaces_reject_reason_and_full_signal(self):
-        cfg = StrategyConfig(sentiment_ban_enabled=True)
+        cfg = _legacy_cfg(sentiment_ban_enabled=True)
         d = explain_buy_candidate(CAND, row(), cfg, row()["prev_row"], sentiment_pct=0.0)
         self.assertFalse(d["passed"])
         self.assertEqual(d["reason_code"], "sentiment_ban")
         self.assertIsNone(d["full_signal"])
         # 正常买点返回 full_signal
-        d2 = explain_buy_candidate(CAND, row(), StrategyConfig(), row()["prev_row"])
+        d2 = explain_buy_candidate(CAND, row(), _legacy_cfg(), row()["prev_row"])
         self.assertTrue(d2["passed"])
         self.assertEqual(d2["full_signal"]["code"], "buy_open_ma5_pullback")
 
 
 class TestBuyQuantityScale(unittest.TestCase):
     def test_budget_scale(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         full = buy_quantity(100000, 100000, 10, cfg)
         self.assertEqual(buy_quantity(100000, 100000, 10, cfg, budget_scale=1.0), full)
         self.assertLess(buy_quantity(100000, 100000, 10, cfg, budget_scale=0.5), full)
@@ -64,10 +73,10 @@ class TestBuyQuantityScale(unittest.TestCase):
 class TestSellRuleTogglesAndTimeStop(unittest.TestCase):
     def test_hard_time_stop_default_off(self):
         # 默认关：hold_days=99 不退出（与既有 test_half_only_once_and_no_max_hold_exit 一致）
-        self.assertEqual(evaluate_sell(position(), row(phase="late"), 99, StrategyConfig()), [])
+        self.assertEqual(evaluate_sell(position(), row(phase="late"), 99, _legacy_cfg()), [])
 
     def test_hard_time_stop_when_enabled(self):
-        cfg = StrategyConfig(sell_rule_toggles={"hard_time_stop": True})
+        cfg = _legacy_cfg(sell_rule_toggles={"hard_time_stop": True})
         r = row(phase="late")
         r["limit_up"] = 11.0
         r["bar_close"] = 10.0
@@ -77,7 +86,7 @@ class TestSellRuleTogglesAndTimeStop(unittest.TestCase):
         self.assertEqual(evaluate_sell(position(), r, 5, cfg), [])
 
     def test_soft_time_stop(self):
-        cfg = StrategyConfig(soft_time_stop_days=3, sell_rule_toggles={"soft_time_stop": True})
+        cfg = _legacy_cfg(soft_time_stop_days=3, sell_rule_toggles={"soft_time_stop": True})
         p = position(highest_return=0)  # trailing 未激活
         r = row(phase="late")
         r["bar_close"] = 10.0  # 未脱离成本区
@@ -87,7 +96,7 @@ class TestSellRuleTogglesAndTimeStop(unittest.TestCase):
         self.assertEqual(evaluate_sell(p, r, 3, cfg), [])
 
     def test_toggle_off_existing_rule(self):
-        cfg = StrategyConfig(sell_rule_toggles={"hard_stop": False})
+        cfg = _legacy_cfg(sell_rule_toggles={"hard_stop": False})
         r = row()
         r["bar_low"] = 9.6  # 否则触发 first_day_stop_loss
         self.assertEqual(evaluate_sell(position(), r, 1, cfg), [])
@@ -96,7 +105,7 @@ class TestSellRuleTogglesAndTimeStop(unittest.TestCase):
 class TestTieredTrailing(unittest.TestCase):
     def test_tiered_drawdown_thresholds(self):
         from dragon_quant.review_account.strategy.main import _tiered_drawdown
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         self.assertEqual(_tiered_drawdown(10, cfg, 3.5), 3.5)  # tier1 基准
         self.assertEqual(_tiered_drawdown(16, cfg, 3.5), 5.0)  # tier2
         self.assertEqual(_tiered_drawdown(26, cfg, 3.5), 8.0)  # tier3
@@ -108,9 +117,9 @@ class TestTieredTrailing(unittest.TestCase):
         r["bar_close"] = 11.52  # 回撤 4%
         r["bar_low"] = 11.5     # 高于成本线，避免保本规则干扰
         # 单值模式：回撤 4% >= 3.5% 触发
-        self.assertEqual(evaluate_sell(p, r, 2, StrategyConfig())[0]["code"], "trailing_take_profit")
+        self.assertEqual(evaluate_sell(p, r, 2, _legacy_cfg())[0]["code"], "trailing_take_profit")
         # 分级模式：20% 浮盈 → tier2 drawdown=5%，回撤 4% 不触发
-        cfg = StrategyConfig(tiered_trailing_enabled=True)
+        cfg = _legacy_cfg(tiered_trailing_enabled=True)
         self.assertEqual(evaluate_sell(p, r, 2, cfg), [])
 
 
@@ -135,62 +144,62 @@ class TestDragonComeback(unittest.TestCase):
         return evaluate_buy(CAND, r, cfg, r["prev_row"], hist)
 
     def test_dragon_comeback_fires(self):
-        cfg = StrategyConfig(dragon_comeback_enabled=True)
+        cfg = _legacy_cfg(dragon_comeback_enabled=True)
         sig = self._buy(cfg, _dragon_hist())
         self.assertIsNotNone(sig)
         self.assertEqual(sig["code"], "buy_dragon_comeback")
 
     def test_dragon_comeback_enabled_by_default(self):
-        self.assertTrue(StrategyConfig().dragon_comeback_enabled)
-        sig = self._buy(StrategyConfig(), _dragon_hist())
+        self.assertTrue(_legacy_cfg().dragon_comeback_enabled)
+        sig = self._buy(_legacy_cfg(), _dragon_hist())
         self.assertIsNotNone(sig)
         self.assertEqual(sig["code"], "buy_dragon_comeback")
 
     def test_dragon_comeback_can_be_disabled(self):
-        self.assertIsNone(self._buy(StrategyConfig(dragon_comeback_enabled=False), _dragon_hist()))
+        self.assertIsNone(self._buy(_legacy_cfg(dragon_comeback_enabled=False), _dragon_hist()))
 
     def test_dragon_comeback_rejects_unshrinking_volume(self):
         hist = _dragon_hist()
         hist[17]["volume"] = 150  # 回调未缩量
-        cfg = StrategyConfig(dragon_comeback_enabled=True)
+        cfg = _legacy_cfg(dragon_comeback_enabled=True)
         self.assertIsNone(self._buy(cfg, hist))
 
     def test_dragon_comeback_rejects_break_ma20(self):
         hist = _dragon_hist()
         for r in hist[17:]:  # 回调段跌破 MA20
             r["ma20"] = 8.5
-        cfg = StrategyConfig(dragon_comeback_enabled=True)
+        cfg = _legacy_cfg(dragon_comeback_enabled=True)
         self.assertIsNone(self._buy(cfg, hist))
 
     def test_dragon_comeback_rejects_wave_too_big(self):
         hist = _dragon_hist()
         hist[16]["close"] = 14.0  # 一波涨幅 ~103% ≥ 100，动能耗尽
-        cfg = StrategyConfig(dragon_comeback_enabled=True)
+        cfg = _legacy_cfg(dragon_comeback_enabled=True)
         self.assertIsNone(self._buy(cfg, hist))
 
     def test_dragon_comeback_rejects_pullback_rebound(self):
         hist = _dragon_hist()
         hist[17]["pct"] = 4.0  # 回调期出现大阳反抽
-        cfg = StrategyConfig(dragon_comeback_enabled=True)
+        cfg = _legacy_cfg(dragon_comeback_enabled=True)
         self.assertIsNone(self._buy(cfg, hist))
 
 
 class TestRiskGovernor(unittest.TestCase):
     def test_default_off(self):
-        delevel, allow, fired = risk_governor(StrategyConfig(), AccountState(100000), 100000)
+        delevel, allow, fired = risk_governor(_legacy_cfg(), AccountState(100000), 100000)
         self.assertEqual(delevel, 1.0)
         self.assertTrue(allow)
         self.assertEqual(fired, [])
 
     def test_daily_loss_circuit_breaker(self):
-        cfg = StrategyConfig(max_daily_loss_pct=2)
+        cfg = _legacy_cfg(max_daily_loss_pct=2)
         delevel, allow, fired = risk_governor(cfg, AccountState(100000, realized_today=-3000), 100000)
         self.assertFalse(allow)
         self.assertIn("daily_loss_circuit_breaker", fired)
         self.assertEqual(delevel, 1.0)
 
     def test_drawdown_delevel(self):
-        cfg = StrategyConfig(drawdown_delevel_pct=1)
+        cfg = _legacy_cfg(drawdown_delevel_pct=1)
         s = AccountState(88000)
         s.peak_equity = 100000
         delevel, _, fired = risk_governor(cfg, s, 88000)  # -12% → ×0.5
@@ -198,7 +207,7 @@ class TestRiskGovernor(unittest.TestCase):
         self.assertIn("drawdown_delevel", fired)
 
     def test_streak_delevel(self):
-        cfg = StrategyConfig(streak_delevel_enabled=True)
+        cfg = _legacy_cfg(streak_delevel_enabled=True)
         delevel, _, _ = risk_governor(cfg, AccountState(100000, consecutive_losses=4), 100000)
         self.assertEqual(delevel, 0.5)
         _, allow, _ = risk_governor(cfg, AccountState(100000, consecutive_losses=6), 100000)
@@ -224,7 +233,7 @@ class TestEvaluationInfra(unittest.TestCase):
         with patch(
                 "dragon_quant.review_account.simulator.candidate_loader",
                 return_value=MagicMock(return_value=[CAND])):
-            r = plateau_scan(DAY, DAY, data, StrategyConfig(), "max_position_pct", [25, 50, 100])
+            r = plateau_scan(DAY, DAY, data, _legacy_cfg(), "max_position_pct", [25, 50, 100])
         self.assertIn("grid", r)
         self.assertEqual(r["trial_count"], 3)
 
@@ -234,36 +243,36 @@ class TestEvaluationInfra(unittest.TestCase):
         with patch(
                 "dragon_quant.review_account.simulator.candidate_loader",
                 return_value=MagicMock(return_value=[CAND])):
-            r = ablation(DAY, DAY, data, StrategyConfig(), ["hard_stop", "trailing"])
+            r = ablation(DAY, DAY, data, _legacy_cfg(), ["hard_stop", "trailing"])
         self.assertIn("baseline", r)
         self.assertEqual(set(r["marginal"]), {"hard_stop", "trailing"})
 
 
 class TestLoadMarketSentiment(unittest.TestCase):
     def test_non_v2_returns_none(self):
-        self.assertIsNone(load_market_sentiment(["2026-09-04", DAY], DAY, StrategyConfig(source="v1")))
+        self.assertIsNone(load_market_sentiment(["2026-09-04", DAY], DAY, _legacy_cfg(source="v1")))
 
     def test_missing_snapshot_returns_none(self):
         with patch("dragon_quant.infra.assets.db.get_prep_snapshot", return_value=None):
-            self.assertIsNone(load_market_sentiment(["2026-09-04", DAY], DAY, StrategyConfig()))
+            self.assertIsNone(load_market_sentiment(["2026-09-04", DAY], DAY, _legacy_cfg()))
 
     def test_hit_returns_clamped_pct(self):
         with patch("dragon_quant.infra.assets.db.get_prep_snapshot",
                    return_value={"sentiment": {"position_pct": 0.8}}):
-            self.assertEqual(load_market_sentiment(["2026-09-04", DAY], DAY, StrategyConfig()), 0.8)
+            self.assertEqual(load_market_sentiment(["2026-09-04", DAY], DAY, _legacy_cfg()), 0.8)
         with patch("dragon_quant.infra.assets.db.get_prep_snapshot",
                    return_value={"sentiment": {"position_pct": 1.5}}):
-            self.assertEqual(load_market_sentiment(["2026-09-04", DAY], DAY, StrategyConfig()), 1.0)
+            self.assertEqual(load_market_sentiment(["2026-09-04", DAY], DAY, _legacy_cfg()), 1.0)
 
     def test_invalid_pct_returns_none(self):
         with patch("dragon_quant.infra.assets.db.get_prep_snapshot",
                    return_value={"sentiment": {"position_pct": "not-a-number"}}):
-            self.assertIsNone(load_market_sentiment(["2026-09-04", DAY], DAY, StrategyConfig()))
+            self.assertIsNone(load_market_sentiment(["2026-09-04", DAY], DAY, _legacy_cfg()))
 
 
 class TestEngineFiredGate(unittest.TestCase):
     def test_engine_surfaces_fired_gate(self):
-        cfg = StrategyConfig(max_daily_loss_pct=2)
+        cfg = _legacy_cfg(max_daily_loss_pct=2)
         state = AccountState(100000, realized_today=-3000, trade_date=DAY)  # trade_date=当日，避免日切换归零
         result = TradingEngine(cfg, state).step(MarketEvent(at(DAY, "09:30"), "open", {"600001": row()}, [CAND]))
         self.assertIn("fired_gate", result)
@@ -273,7 +282,7 @@ class TestEngineFiredGate(unittest.TestCase):
 class TestWalkForward(unittest.TestCase):
     def test_insufficient_data(self):
         from dragon_quant.review_account.evaluation import walk_forward
-        r = walk_forward(DAY, "2026-09-11", FakeData(), StrategyConfig())
+        r = walk_forward(DAY, "2026-09-11", FakeData(), _legacy_cfg())
         self.assertEqual(r["status"], "insufficient_data")
 
     def test_split_windows(self):
@@ -316,18 +325,18 @@ class TestFirstDayStopRedesign(unittest.TestCase):
 
     @staticmethod
     def _on(**kw) -> StrategyConfig:
-        return StrategyConfig(sell_rule_toggles={"first_day_stop": True}, **kw)
+        return _legacy_cfg(sell_rule_toggles={"first_day_stop": True}, **kw)
 
     # ── 1. 默认关：旧基线逐笔不变 ──
     def test_default_off_keeps_legacy_first_day_stop_loss(self):
         r = row()
         r["bar_low"] = 9.6
-        self.assertEqual(evaluate_sell(position(), r, 1, StrategyConfig())[0]["code"],
+        self.assertEqual(evaluate_sell(position(), r, 1, _legacy_cfg())[0]["code"],
                          "first_day_stop_loss")
-        explicit_off = StrategyConfig(sell_rule_toggles={"first_day_stop": False})
+        explicit_off = _legacy_cfg(sell_rule_toggles={"first_day_stop": False})
         self.assertEqual(evaluate_sell(position(), r, 1, explicit_off)[0]["code"],
                          "first_day_stop_loss")
-        self.assertFalse(StrategyConfig().first_day_stop_enabled())
+        self.assertFalse(_legacy_cfg().first_day_stop_enabled())
 
     # ── 2. 开启后盘中破线 → 减半 ──
     def test_enabled_triggers_half_on_intraday_breach(self):
@@ -424,7 +433,7 @@ class TestFirstDayStopRedesign(unittest.TestCase):
 
     # ── 10. 消融：首日规则与硬止损都关 → 首日无止损 ──
     def test_both_off_means_no_first_day_stop(self):
-        cfg = StrategyConfig(sell_rule_toggles={"hard_stop": False})
+        cfg = _legacy_cfg(sell_rule_toggles={"hard_stop": False})
         r = row()
         r["bar_low"] = 9.0
         self.assertEqual(evaluate_sell(position(), r, 1, cfg), [])
@@ -459,14 +468,14 @@ class TestFirstDayStopRedesign(unittest.TestCase):
 
     # ── 15. 消融语义：首日规则不接管后续交易日 ──
     def test_first_day_rule_does_not_handle_later_days(self):
-        cfg = StrategyConfig(sell_rule_toggles={"first_day_stop": True, "hard_stop": False})
+        cfg = _legacy_cfg(sell_rule_toggles={"first_day_stop": True, "hard_stop": False})
         r = row()
         r["bar_low"] = 9.4
         self.assertEqual(evaluate_sell(position(), r, 2, cfg), [])
 
     # ── 16. 风险口径：默认关逐分不变，开启后 = (half+tail)/2 ──
     def test_risk_distance_switch(self):
-        base = StrategyConfig(max_position_pct=100, risk_per_trade_pct=1)
+        base = _legacy_cfg(max_position_pct=100, risk_per_trade_pct=1)
         self.assertEqual(base.first_day_risk_distance_pct(), base.first_day_stop_loss_pct)
         on = self._on(max_position_pct=100, risk_per_trade_pct=1)
         self.assertEqual(on.first_day_risk_distance_pct(), (-3.5 + -5.0) / 2)
@@ -474,7 +483,7 @@ class TestFirstDayStopRedesign(unittest.TestCase):
                                  first_day_disaster_stop_pct=-8)
         self.assertEqual(with_disaster.first_day_risk_distance_pct(), (-3.5 + -8.0) / 2)
         self.assertEqual(buy_quantity(100000, 100000, 10, base),
-                         buy_quantity(100000, 100000, 10, StrategyConfig(
+                         buy_quantity(100000, 100000, 10, _legacy_cfg(
                              max_position_pct=100, risk_per_trade_pct=1)))
         self.assertLess(buy_quantity(100000, 100000, 10, on),
                         buy_quantity(100000, 100000, 10, base))
@@ -509,7 +518,7 @@ class TestFirstDayStopRedesign(unittest.TestCase):
     def test_engine_default_off_keeps_single_full_stop(self):
         p = position()
         state, trades, closed = self._drive(
-            _FallbackDaily({DAY: (10.0, 10.2, 9.5, 9.6)}), [DAY], StrategyConfig(), p)
+            _FallbackDaily({DAY: (10.0, 10.2, 9.5, 9.6)}), [DAY], _legacy_cfg(), p)
         self.assertEqual([t.reason_code for t in trades], ["first_day_stop_loss"])
         self.assertEqual(trades[0].qty, 1000)
         self.assertFalse(p.took_profit_half)

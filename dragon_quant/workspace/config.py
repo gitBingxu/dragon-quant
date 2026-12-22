@@ -26,11 +26,29 @@ from dragon_quant.infra import clock
 
 WORKSPACE_SCHEMA_VERSION = 1
 
-#: 内建策略的 canonical ID（列表里只展示实际存在的实现）
-BUILTIN_STRATEGY_ID = "builtin:dragon_pullback_daily"
+#: 唯一内建策略 canonical ID（BS 优化 profile，也是当前默认）
+BUILTIN_STRATEGY_ID = "builtin:bs_optimized"
+#: 已退役旧内建 ID：仅用于历史冻结引用/旧记录兼容，新选择必须显式拒绝
+LEGACY_BUILTIN_STRATEGY_ID = "builtin:dragon_pullback_daily"
+#: 旧 payload / 历史记录可能出现的裸策略名（同属退役兼容，不作新选择）
+LEGACY_STRATEGY_NAME = "dragon_pullback_daily"
+#: 全部退役兼容名（读旧 workspace 选择时映射到唯一内建策略，显式新选择一律拒绝）
+LEGACY_BUILTIN_STRATEGY_IDS = frozenset({
+    LEGACY_BUILTIN_STRATEGY_ID, LEGACY_STRATEGY_NAME,
+})
+#: 全部内建策略 ID（唯一）
+BUILTIN_STRATEGY_IDS = (BUILTIN_STRATEGY_ID,)
 
 WORKSPACE_FILE = "workspace.json"
 SELECTION_FILE = "workspace-selection.json"
+
+
+def retired_strategy_message(strategy_id: str) -> Optional[str]:
+    """已退役内建策略 ID 的明确报错文案（未知 ID 返回 None）。"""
+    if strategy_id in LEGACY_BUILTIN_STRATEGY_IDS:
+        return (f"内建策略 {strategy_id} 已退役，不能再用于新选择；"
+                f"请改用 {BUILTIN_STRATEGY_ID}（当前唯一内建策略）")
+    return None
 
 
 class WorkspaceError(ValueError):
@@ -119,6 +137,11 @@ def _parse_config(root: Path, data: object) -> WorkspaceConfig:
     parameters = data.get("selected_parameters") or {}
     if not isinstance(parameters, dict):
         raise WorkspaceError("selected_parameters 必须是对象")
+    if selected in LEGACY_BUILTIN_STRATEGY_IDS:
+        # 旧保存选择在读时映射到唯一内建策略；旧保存参数不覆盖已验证的新默认。
+        # 只映射内存视图，不触发任何读时写入（revision 不变，后续 CAS 仍按原 revision）。
+        selected = BUILTIN_STRATEGY_ID
+        parameters = {}
     strategies = data.get("strategies") or []
     if not isinstance(strategies, list):
         raise WorkspaceError("strategies 必须是数组")

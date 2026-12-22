@@ -129,7 +129,14 @@ class FakeData:
 
 def run_row(row: dict, data: FakeData, calendar=None) -> dict:
     days = list(calendar or data.calendar_days)
-    evaluator = BsEvaluator(_engine_config(), data, days, days[-1])
+    # 本文件测试评估器状态机/成交/质量记录（夹具平盘 MA5 不上行），
+    # 显式固定旧买点口径；默认内建 profile（require_rising_ma5=True）另处覆盖。
+    from dragon_quant.review_account.models import StrategyConfig
+
+    base = _engine_config()
+    cfg = StrategyConfig.from_dict({**base.to_json_dict(),
+                                    "require_rising_ma5": False})
+    evaluator = BsEvaluator(cfg, data, days, days[-1])
     return evaluator.evaluate(row)
 
 

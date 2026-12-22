@@ -24,6 +24,15 @@ from dragon_quant.review_account.market import (
 from dragon_quant.review_account.models import StrategyConfig
 from dragon_quant.review_account.simulator import AccountSimulator
 
+
+def _legacy_cfg(**overrides):
+    """夹具按旧买点口径（平盘 MA5）：显式固定 require_rising_ma5=False。
+
+    当前唯一内建默认（require_rising_ma5=True）由 test_bs_optimized_strategy 覆盖。
+    """
+    overrides.setdefault("require_rising_ma5", False)
+    return StrategyConfig(**overrides)
+
 DAY = "2026-09-07"
 CAND = {"code": "600001", "name": "样本", "rank": 1, "composite_score": 80,
         "is_true_dragon": True, "trade_date": "2026-09-04"}
@@ -138,24 +147,24 @@ class TestReviewAccountEquivalence(TempDbBase):
             return AccountSimulator(cfg, data=FakeData()).run(DAY, DAY)
 
     def test_switch_off_equals_baseline_even_with_residual_annotation(self):
-        baseline = self._run(StrategyConfig(), CAND)
+        baseline = self._run(_legacy_cfg(), CAND)
         residual = {**CAND, "entry_priority": {"factor": {
             "mode": "on", "score": 100.0, "missing": False}}}
-        off = self._run(StrategyConfig(factor_ranking_enabled=False), residual)
+        off = self._run(_legacy_cfg(factor_ranking_enabled=False), residual)
         self.assertTrue(baseline["trades"], "fixture 必须产生至少一笔买入")
         self.assertEqual(self._summary(off), self._summary(baseline))
 
     def test_empty_factor_values_degrade_and_equal_baseline(self):
-        baseline = self._run(StrategyConfig(), CAND)
+        baseline = self._run(_legacy_cfg(), CAND)
         save_default_model_snapshot()          # 快照存在，但没有任何 factor_values
-        on = self._run(StrategyConfig(factor_ranking_enabled=True), CAND)
+        on = self._run(_legacy_cfg(factor_ranking_enabled=True), CAND)
         self.assertEqual(self._summary(on), self._summary(baseline))
         # 同条件下的注解必须是整日降级（覆盖率 0 < 0.6）
         with patch("dragon_quant.review_account.simulator.candidate_loader",
                    side_effect=lambda *a, **k: (lambda *a2, **k2: [dict(CAND)])):
             pool, ctx = collect_candidates_ex(
                 FakeData().calendar("2026-07-01", DAY), DAY,
-                StrategyConfig(factor_ranking_enabled=True),
+                _legacy_cfg(factor_ranking_enabled=True),
                 lambda *args, **kwargs: [dict(CAND)])
         self.assertEqual(ctx["factor_mode"], "degraded")
         self.assertEqual(pool[0]["entry_priority"]["factor"]["mode"], "degraded")
@@ -166,7 +175,7 @@ class TestReviewAccountEquivalence(TempDbBase):
             raise AssertionError("factor_loader must not be called when off")
 
         pool, ctx = collect_candidates_ex(
-            FakeData().calendar("2026-07-01", DAY), DAY, StrategyConfig(),
+            FakeData().calendar("2026-07-01", DAY), DAY, _legacy_cfg(),
             lambda *args, **kwargs: [dict(CAND)], factor_loader=boom)
         self.assertEqual(ctx["factor_mode"], "off")
         self.assertIsNone(ctx["factor_coverage"])
@@ -197,7 +206,7 @@ class TestCompareStrategiesGate(TempDbBase):
         with patch("dragon_quant.review_account.simulator.candidate_loader",
                    return_value=(lambda *a, **k: [])):
             return compare_strategies(
-                days[0], days[-1], FlatData(days), StrategyConfig(),
+                days[0], days[-1], FlatData(days), _legacy_cfg(),
                 variant_grid={"factor_on": {"factor_ranking_enabled": True}})
 
     def test_low_build_completion_returns_insufficient_data(self):
@@ -231,7 +240,7 @@ class TestPortfolioMetrics(unittest.TestCase):
         self.assertGreater(sharpe_ratio([100.0, 101.0, 102.5]), 0)
 
     def test_metrics_only_adds_sharpe_key(self):
-        result = (AccountSimulator(StrategyConfig(), data=FlatData(
+        result = (AccountSimulator(_legacy_cfg(), data=FlatData(
             ["2026-01-05", "2026-01-06"])).run("2026-01-05", "2026-01-06"))
         payload = metrics(result)
         self.assertIn("sharpe", payload)
@@ -283,7 +292,7 @@ class TestPortfolioMetrics(unittest.TestCase):
 
 class TestFactorConfigValidation(unittest.TestCase):
     def test_defaults_off(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         self.assertFalse(cfg.factor_ranking_enabled)
         self.assertEqual(cfg.factor_model_name, "equal_rank_v1")
         self.assertEqual(cfg.factor_model_version, "")

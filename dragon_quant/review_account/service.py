@@ -76,8 +76,12 @@ def _build_strategy_runtime(selection, cfg, *, use_worker=None):
     from dragon_quant.workspace.config import BUILTIN_STRATEGY_ID
     from dragon_quant.workspace.main import freeze_strategy
 
-    if selection is None:
-        ref = snapshots.builtin_ref(strategy_id=BUILTIN_STRATEGY_ID,
+    if selection is None or selection.descriptor.source == "builtin":
+        # 内建（含无显式选择）：冻结**本次实际生效 cfg**，保证 strategy_ref 的
+        # 身份 / params / params_hash 与本次运行参数一致（唯一内建身份）。
+        strategy_id = (selection.strategy_id if selection is not None
+                       else BUILTIN_STRATEGY_ID)
+        ref = snapshots.builtin_ref(strategy_id=strategy_id,
                                     params=cfg.to_json_dict())
     else:
         ref = freeze_strategy(selection)
@@ -132,13 +136,15 @@ def run_review_account(date_from: str,
                        *,
                        initial_cash: float = 100_000.0,
                        source: str = "v2",
-                       strategy_name: str = "dragon_pullback_daily",
+                       strategy_name: Optional[str] = None,
                        verbose: bool = True,
                        display_name: Optional[str] = None,
                        strategy_params: Optional[dict] = None,
                        services=None,
                        selection=None,
-                       use_worker=None) -> dict:
+                       use_worker=None,
+                       market_cache: Optional[str] = None,
+                       market_cache_only: bool = False) -> dict:
     """运行账户级交易模拟并持久化结果。
 
     ``services`` 为可选 M2 装配注入口：传入且其 ``providers`` 非空时，K 线
@@ -150,19 +156,44 @@ def run_review_account(date_from: str,
     """
     if strategy_params is not None and not isinstance(strategy_params, dict):
         raise ValueError("strategy_params 必须是 JSON 对象")
+    if market_cache_only and market_cache is None:
+        raise ValueError("--market-cache-only 必须与 --market-cache NAME 同时使用")
+    if market_cache is not None:
+        from dragon_quant.review_account.market_cache_store import validate_cache_name
+        validate_cache_name(market_cache)
+    from dragon_quant.workspace.config import (
+        BUILTIN_STRATEGY_ID, retired_strategy_message,
+    )
+    if strategy_name is None:
+        strategy_name = BUILTIN_STRATEGY_ID
+    retired = retired_strategy_message(strategy_name)
+    if retired:
+        # 显式用退役旧 ID 开新回测：明确拒绝并给出唯一可用内建策略。
+        raise ValueError(retired)
     if selection is not None:
-        if selection.descriptor.source == "user":
-            strategy_name = selection.strategy_id
-        else:
-            # 内建策略保持既有列名，workspace 保存参数作为 StrategyConfig 覆盖。
+        strategy_name = selection.strategy_id
+        if selection.descriptor.source != "user":
+            # 内建（唯一）：筛选覆盖项叠加到 StrategyConfig 默认；身份同步落入列。
             strategy_params = {**selection.parameters, **(strategy_params or {})}
     cfg = StrategyConfig.from_dict({**(strategy_params or {}), "source": source,
                                     "strategy_name": strategy_name, "initial_cash": initial_cash})
     runtime, resolver, strategy_ref = _build_strategy_runtime(
         selection, cfg, use_worker=use_worker)
-    sim = AccountSimulator(cfg, provider=_kline_provider_from_services(services),
-                           runtime=runtime, runtime_resolver=resolver)
+    market = None
     try:
+        if market_cache is not None:
+            from dragon_quant.review_account.cached_market import CachedAccountMarket
+            provider = None if market_cache_only else _kline_provider_from_services(services)
+            if not market_cache_only and provider is None:
+                from dragon_quant.infra.provider.tdx import TdxProvider
+                provider = TdxProvider()
+            market = CachedAccountMarket(name=market_cache, provider=provider,
+                                         only=bool(market_cache_only))
+            sim = AccountSimulator(cfg, data=market, runtime=runtime,
+                                   runtime_resolver=resolver)
+        else:
+            sim = AccountSimulator(cfg, provider=_kline_provider_from_services(services),
+                                   runtime=runtime, runtime_resolver=resolver)
         result = sim.run(date_from, date_to)
     finally:
         closer = getattr(resolver, "close", None)
@@ -183,7 +214,10 @@ def run_review_account(date_from: str,
             print(f"⚠️ 结束日 {requested_date_to} 尚无已收盘数据，"
                   f"已回测至 {effective_date_to}（原始请求日已记录在 run_meta）")
     # 事后评估：清仓后窗口指标。放在 run() 之外，回测核心保持纯 as-of；失败逐条降级。
+    # 命名缓存模式下未知覆盖缺口错误会穿透（annotate_post_exit 显式重抛）。
     annotate_post_exit(result["positions"], sim.data)
+    if market is not None:
+        result["market_cache"] = market.summary()
 
     run_id = _persist_result(
         result,
@@ -206,7 +240,8 @@ def run_review_account(date_from: str,
     result["run_id"] = run_id
     result["display_name"] = display_name
     result["strategy_ref"] = strategy_ref
-    result["strategy_id"] = selection.strategy_id if selection is not None else None
+    result["strategy_id"] = (selection.strategy_id if selection is not None
+                             else strategy_ref.get("strategy_id"))
 
     if verbose:
         _print_summary(result, source, strategy_name)
@@ -270,13 +305,13 @@ def run_incremental_review_account(base_run_id: int, *,
     date_from, date_to = resolve_incremental_window(data, cfg, base["date_to"])
     runtime, resolver, strategy_ref = _runtime_from_frozen_ref(base, cfg, use_worker=use_worker)
 
-    sim = AccountSimulator(cfg, data=data,
-                           initial_state=copy.deepcopy(seed["state"]),
-                           base_equity=seed["base_equity"],
-                           peak_equity=seed["peak_equity"],
-                           start_realized_pnl=seed["start_realized_pnl"],
-                           runtime=runtime, runtime_resolver=resolver)
     try:
+        sim = AccountSimulator(cfg, data=data,
+                               initial_state=copy.deepcopy(seed["state"]),
+                               base_equity=seed["base_equity"],
+                               peak_equity=seed["peak_equity"],
+                               start_realized_pnl=seed["start_realized_pnl"],
+                               runtime=runtime, runtime_resolver=resolver)
         result = sim.run(date_from, date_to)
     finally:
         closer = getattr(resolver, "close", None)
@@ -640,6 +675,8 @@ def _persist_result(result: dict, *,
         "date_to_clamped": bool(requested_date_to and requested_date_to != date_to),
         "strategy_ref": strategy_ref,
     }
+    if result.get("market_cache") is not None:
+        run_meta["market_cache"] = result["market_cache"]
     run_id = account_store.create_review_account_run(
         source=source,
         strategy_name=strategy_name,
@@ -719,4 +756,11 @@ def _print_summary(result: dict, source: str, strategy_name: str):
               f"（{'、'.join(suspended)}）")
     for note in result.get("data_degraded") or []:
         print(f"⚠️ {note}")
+    cache = result.get("market_cache")
+    if isinstance(cache, dict):
+        print(f"行情缓存: {cache.get('name')} (anchor={cache.get('anchor_date')}, "
+              f"日K命中/补采={cache.get('daily_hits')}/{cache.get('daily_misses')}, "
+              f"5分钟命中/补采={cache.get('intraday_hits')}/{cache.get('intraday_misses')}, "
+              f"TDX调用日K={cache.get('tdx_daily_calls')} "
+              f"5分钟={cache.get('tdx_intraday_calls')})")
     print(f"run_id: {result['run_id']}")

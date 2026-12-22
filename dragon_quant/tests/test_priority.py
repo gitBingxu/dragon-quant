@@ -17,6 +17,15 @@ from dragon_quant.review_account.strategy.main import (
 )
 from dragon_quant.review_account.live_trade.signal_engine import rank_key as signal_rank_key
 
+
+def _legacy_cfg(**overrides):
+    """夹具按旧买点口径（平盘 MA5）：显式固定 require_rising_ma5=False。
+
+    当前唯一内建默认（require_rising_ma5=True）由 test_bs_optimized_strategy 覆盖。
+    """
+    overrides.setdefault("require_rising_ma5", False)
+    return StrategyConfig(**overrides)
+
 DAY = "2026-10-20"
 PREV = "2026-10-19"
 
@@ -153,29 +162,29 @@ class TestRankingMode(unittest.TestCase):
 class TestVeto(unittest.TestCase):
     def test_veto_raises_only_when_enabled_and_verified_weak(self):
         cand = _candidate(False, True)
-        cfg = StrategyConfig(auction_veto_enabled=True)
+        cfg = _legacy_cfg(auction_veto_enabled=True)
         with self.assertRaises(BuyRejected) as ctx:
             evaluate_buy(cand, _row(), cfg, _prev_row())
         self.assertEqual(ctx.exception.code, "auction_veto")
         self.assertIsNotNone(ctx.exception.signal)
         # 关闭否决：同样输入产生信号
-        self.assertIsNotNone(evaluate_buy(cand, _row(), StrategyConfig(), _prev_row()))
+        self.assertIsNotNone(evaluate_buy(cand, _row(), _legacy_cfg(), _prev_row()))
 
     def test_unknown_and_strong_pass(self):
-        cfg = StrategyConfig(auction_veto_enabled=True)
+        cfg = _legacy_cfg(auction_veto_enabled=True)
         for state in (None, True):
             self.assertIsNotNone(
                 evaluate_buy(_candidate(state, True), _row(), cfg, _prev_row()))
 
     def test_exempt_signal_passes(self):
-        cfg = StrategyConfig(auction_veto_enabled=True,
+        cfg = _legacy_cfg(auction_veto_enabled=True,
                              auction_veto_exempt_signals=["buy_open_ma5_pullback"])
         self.assertIsNotNone(
             evaluate_buy(_candidate(False, True), _row(), cfg, _prev_row()))
 
     def test_veto_reason_disabled_without_switch(self):
         self.assertIsNone(auction_veto_reason(
-            StrategyConfig(), _candidate(False, True), {"code": "buy_open_ma5_pullback"}))
+            _legacy_cfg(), _candidate(False, True), {"code": "buy_open_ma5_pullback"}))
         self.assertTrue(would_veto(_candidate(False, True)))
 
 
@@ -190,7 +199,7 @@ class TestSwitchMatrix(unittest.TestCase):
             {"code": "B", "composite_score": 70, "is_true_dragon": True,
              "verdict": "light"},
         ]}
-        cfg = StrategyConfig(source="v2", auction_ranking_enabled=ranking,
+        cfg = _legacy_cfg(source="v2", auction_ranking_enabled=ranking,
                              auction_veto_enabled=veto)
         loader_calls = []
 
@@ -246,7 +255,7 @@ class TestSwitchMatrix(unittest.TestCase):
 class TestDecisionDetail(unittest.TestCase):
     def test_passed_detail_has_priority_evidence(self):
         cand = _candidate(False, True)   # veto off：A=False 只影响排序
-        detail = explain_buy_candidate(cand, _row(), StrategyConfig(), _prev_row())
+        detail = explain_buy_candidate(cand, _row(), _legacy_cfg(), _prev_row())
         self.assertTrue(detail["passed"])
         self.assertIn("entry_priority", detail)
         self.assertIn("priority_key", detail)
@@ -254,7 +263,7 @@ class TestDecisionDetail(unittest.TestCase):
 
     def test_veto_detail_carries_vetoed_signal(self):
         cand = _candidate(False, True)
-        cfg = StrategyConfig(auction_veto_enabled=True)
+        cfg = _legacy_cfg(auction_veto_enabled=True)
         detail = explain_buy_candidate(cand, _row(), cfg, _prev_row())
         self.assertFalse(detail["passed"])
         self.assertEqual(detail["reason_code"], "auction_veto")
@@ -271,7 +280,7 @@ class TestEngineDecisionOrder(unittest.TestCase):
 
         cands = [_candidate(True, True, code="A", composite_score=80),
                  _candidate(False, True, code="B", composite_score=90)]
-        cfg = StrategyConfig(auction_ranking_enabled=True)
+        cfg = _legacy_cfg(auction_ranking_enabled=True)
         t = TradingEngine(cfg, AccountState(100_000))
         t_result = t.step(_event(cands))
         s = SignalEngine(cfg)
@@ -288,7 +297,7 @@ class TestEngineDecisionOrder(unittest.TestCase):
 
         cands = [_candidate(True, True, code="A", composite_score=80),
                  _candidate(False, True, code="B", composite_score=90)]
-        cfg = StrategyConfig(auction_ranking_enabled=False)
+        cfg = _legacy_cfg(auction_ranking_enabled=False)
         t = TradingEngine(cfg, AccountState(100_000))
         t_result = t.step(_event(cands))
         s = SignalEngine(cfg)
@@ -297,7 +306,7 @@ class TestEngineDecisionOrder(unittest.TestCase):
         self.assertEqual([p["stock_code"] for p in s_result["pending"]], ["B", "A"])
 
     def test_daily_buy_limit_recorded_once_per_day(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         state = AccountState(100_000, buys_today=1, trade_date=DAY)
         engine = TradingEngine(cfg, state)
         cand = _candidate(None, True, code="A")
@@ -324,7 +333,7 @@ class TestSimulatorDecisionLog(unittest.TestCase):
         from dragon_quant.review_account.simulator import AccountSimulator
 
         cand = _candidate(False, True, code="A")
-        cfg = StrategyConfig(auction_veto_enabled=True)
+        cfg = _legacy_cfg(auction_veto_enabled=True)
         ctx = {"ranking_mode": "prep_only", "pool_source": "prep",
                "fallback_reason": None, "prep_snapshot_date": PREV,
                "auction_rows": 0, "degraded": []}
@@ -345,7 +354,7 @@ class TestSimulatorDecisionLog(unittest.TestCase):
 
 class TestConfigValidation(unittest.TestCase):
     def test_defaults(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         self.assertFalse(cfg.auction_ranking_enabled)
         self.assertFalse(cfg.auction_veto_enabled)
         self.assertTrue(cfg.prep_verdict_filter_enabled)
@@ -362,7 +371,7 @@ class TestConfigValidation(unittest.TestCase):
             StrategyConfig.from_dict({"auction_veto_exempt_signals": "nope"})
 
     def test_to_json_copies_list(self):
-        cfg = StrategyConfig(auction_veto_exempt_signals=["buy_open_ma5_pullback"])
+        cfg = _legacy_cfg(auction_veto_exempt_signals=["buy_open_ma5_pullback"])
         data = cfg.to_json_dict()
         data["auction_veto_exempt_signals"].append("x")
         self.assertEqual(cfg.auction_veto_exempt_signals,

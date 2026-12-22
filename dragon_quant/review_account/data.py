@@ -119,6 +119,21 @@ def historical_day(day: str, now: datetime | None = None) -> bool:
     return day < now.strftime("%Y-%m-%d")
 
 
+def _historical_day_for(day: str, data) -> bool:
+    """命名缓存可按创建自然日固定当日/历史分类；普通 MarketData 保持 wall-clock。"""
+    resolver = getattr(data, "historical_day", None)
+    if callable(resolver):
+        return bool(resolver(day))
+    return historical_day(day)
+
+
+def _verify_missing_daily(data, code: str, day: str, history) -> None:
+    """缺日K行在判定停牌前由适配器按本次实际视图边界验证。"""
+    checker = getattr(data, "verify_daily_missing", None)
+    if callable(checker):
+        checker(code, day, history)
+
+
 def historical_events(day: str, candidates: list[dict], codes: set[str], data: MarketData,
                       until: int | None = None, daily_start: str | None = None):
     """生成当日事件流（按 code 三态可用性分类）。
@@ -148,7 +163,7 @@ def historical_events(day: str, candidates: list[dict], codes: set[str], data: M
     histories = {code: data.daily(code, daily_ref) for code in ordered_codes}
     intraday = {code: data.try_intraday(code, day, until) for code in ordered_codes}
 
-    if not historical_day(day):
+    if not _historical_day_for(day, data):
         if all(intraday[code] is not None for code in ordered_codes):
             yield from _intraday_events(day, candidates, ordered_codes, histories, intraday, {})
         else:
@@ -156,8 +171,12 @@ def historical_events(day: str, candidates: list[dict], codes: set[str], data: M
         return
 
     has_daily = {code: is_tradable_daily_bar(daily_bar(histories[code], day)) for code in ordered_codes}
-    unavailable = {code: UNAVAILABLE_SUSPENDED for code in ordered_codes
-                   if intraday[code] is None and not has_daily[code]}
+    unavailable = {}
+    for code in ordered_codes:
+        if intraday[code] is None and not has_daily[code]:
+            # 停牌分类只能用于本次实际冻结视图的已验证边界；边界外缺口保守报错。
+            _verify_missing_daily(data, code, day, histories[code])
+            unavailable[code] = UNAVAILABLE_SUSPENDED
     active = [code for code in ordered_codes if code not in unavailable]
 
     if not active:  # 全部停牌：一条空白占位事件，净值不变、推进引擎换日

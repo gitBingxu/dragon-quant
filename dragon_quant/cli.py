@@ -275,8 +275,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                         help="回测结束日期 (YYYYMMDD 或 YYYY-MM-DD)")
     acct_p.add_argument("--capital", type=float, default=100000.0,
                         help="初始资金 (默认 100000)")
-    acct_p.add_argument("--strategy", default="dragon_pullback_daily",
-                        help="策略 ID（user:<slug> / builtin:...；默认沿用保存选择或内建）")
+    acct_p.add_argument("--strategy", default=None,
+                        help="策略 ID（user:<slug> / builtin:bs_optimized；默认沿用保存选择或唯一内建）")
     acct_p.add_argument("--workspace", default=None,
                         help="workspace 路径（默认按 DQ_WORKSPACE / 本机登记解析）")
     acct_p.add_argument("--source", default="v2", choices=["v1", "v2"],
@@ -287,6 +287,12 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     acct_p.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
 
     acct_p.add_argument("--config", help="共享策略参数 JSON 文件")
+    acct_p.add_argument("--market-cache", dest="market_cache", default=None,
+                        metavar="NAME",
+                        help="显式启用命名历史行情缓存（$DQ_DATA_DIR/cache/account-market/<NAME>.sqlite3），"
+                             "首次按需补采并固定研究截止日；默认不启用")
+    acct_p.add_argument("--market-cache-only", dest="market_cache_only", action="store_true",
+                        help="仅使用命名缓存（必须同时给出 --market-cache NAME）；未知缺口明确报错且不触网/不写缓存")
     acct_p.add_argument("--json", dest="json", action="store_true",
                         help="只输出本次回执 JSON（run_id + 汇总），默认人读输出不变")
 

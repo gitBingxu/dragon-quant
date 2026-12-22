@@ -1047,8 +1047,9 @@ class TestPrepAblationReachesBuyGate(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "review_not_eligible")
 
         # 2) 研究消融开启后，同一候选进入共享形态判断并触发买点。
+        # 平盘 MA5 夹具：显式旧买点口径（当前唯一内建默认另测）。
         research_cfg = replace(StrategyConfig(), prep_verdict_filter_enabled=False,
-                               research_prep_bypass=True)
+                               research_prep_bypass=True, require_rising_ma5=False)
         signal = evaluate_buy(ineligible, r, research_cfg, r["prev_row"])
         self.assertIsNotNone(signal)
 

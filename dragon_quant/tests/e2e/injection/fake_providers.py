@@ -25,7 +25,48 @@ import functools
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
+_INDEX_ALIAS = {"SH000001": "999999"}
+def instrument_identity(code: str) -> tuple[str, str, str]:
+    """Fake mirror of production ``tdx.instrument_identity`` (no production import)."""
+    c = str(code or "").upper()
+    if c in _INDEX_ALIAS:
+        return "SH", _INDEX_ALIAS[c], "index"
+    prefix = c[:2]
+    if prefix in ("SH", "SZ", "BJ") and len(c) > 2:
+        market = prefix
+        digits = c[2:]
+    else:
+        digits = c
+        if len(digits) != 6:
+            market = "SH"
+        elif digits.startswith(("881", "880", "999")):
+            market = "SH"
+        elif digits.startswith("399"):
+            market = "SZ"
+        elif digits.startswith(("920", "8")):
+            market = "BJ"
+        elif digits.startswith("6"):
+            market = "SH"
+        elif digits.startswith(("0", "3")):
+            market = "SZ"
+        elif digits.startswith("900"):
+            market = "SH"
+        elif digits.startswith("200"):
+            market = "SZ"
+        else:
+            market = "SH"
+    if c.startswith("SH") and (digits.startswith(("999", "880", "881", "399"))
+                                or digits.startswith("000")):
+        kind = "index"
+    elif c.startswith(("SZ", "BJ")):
+        kind = ("index" if digits.startswith(("999", "880", "881", "399"))
+                else "stock")
+    else:
+        kind = ("index" if digits.startswith(("999", "880", "881", "399"))
+                else "stock")
+    return market, digits, kind
 
 _SCENARIO_CACHE: dict[str, dict] = {}
 
@@ -457,6 +498,36 @@ class TdxProvider(_FakeProvider):
             _build("KBar", item, _KBAR_DEFAULTS)
             for item in _require_list(payload, "get_5min_kline_for")
         ]
+    def get_kline_history(self, code: str, *, days: int,
+                          fq_type: Optional[str] = None,
+                          end_date: Optional[str] = None):  # type: ignore[no-untyped-def]
+        payload = _respond(
+            self.provider, "get_kline_history", code=code, days=days,
+            fq_type=fq_type, end_date=end_date,
+        )
+        bars = [
+            _build("KBar", item, _KBAR_DEFAULTS)
+            for item in _require_list(payload, "get_kline_history")
+        ]
+        return SimpleNamespace(status="ok" if bars else "empty", bars=bars,
+                               error=None, requested_count=days,
+                               end_date=end_date, fetch_date=None)
+    def get_5min_history(self, code: str, earliest_day: str, *,
+                         fq_type: Optional[str] = "normal",
+                         window_bars: int = 96):  # type: ignore[no-untyped-def]
+        payload = _respond(
+            self.provider, "get_5min_history", code=code,
+            earliest_day=earliest_day, fq_type=fq_type,
+            window_bars=window_bars,
+        )
+        bars = [
+            _build("KBar", item, _KBAR_DEFAULTS)
+            for item in _require_list(payload, "get_5min_history")
+        ]
+        return SimpleNamespace(status="ok" if bars else "empty", bars=bars,
+                               error=None, requested_count=window_bars,
+                               earliest_requested_day=earliest_day,
+                               fetch_date=None)
 
     def batch_get_quotes(self, codes: list[str]):  # type: ignore[no-untyped-def]
         payload = _respond(self.provider, "batch_get_quotes", codes=codes)

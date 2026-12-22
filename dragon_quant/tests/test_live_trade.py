@@ -28,6 +28,15 @@ from dragon_quant.review_account.live_trade import storage as signal_store
 from dragon_quant.tests.test_review_account import CAND, DAY, FakeData, bars, history, position, row
 
 
+def _legacy_cfg(**overrides):
+    """夹具按旧买点口径（平盘 MA5）：显式固定 require_rising_ma5=False。
+
+    当前唯一内建默认（require_rising_ma5=True）由 test_bs_optimized_strategy 覆盖。
+    """
+    overrides.setdefault("require_rising_ma5", False)
+    return StrategyConfig(**overrides)
+
+
 def _mock_datetime(day, hour, minute, second=0):
     """构造可 patch 到 trader.datetime 的假 datetime（strptime 保留真实实现）。"""
     fake = MagicMock()
@@ -41,7 +50,7 @@ class TestSignalEngine(unittest.TestCase):
     """SignalEngine 与 TradingEngine 共享策略/成交，但去掉账户/数量/仓位限制，buy-all。"""
 
     def test_buy_all_not_just_top_one(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         engine = SignalEngine(cfg)
         cands = [
             {**CAND, "code": "600001", "composite_score": 95, "rank": 1},
@@ -58,7 +67,7 @@ class TestSignalEngine(unittest.TestCase):
         self.assertEqual({b["code"] for b in result2["buys"]}, {"600001", "600002"})
 
     def test_buy_entry_price_parity_with_backtest(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         sig = SignalEngine(cfg)
         acc = TradingEngine(cfg, AccountState(100000))
         sig_prices, acc_prices = [], []
@@ -72,7 +81,7 @@ class TestSignalEngine(unittest.TestCase):
         self.assertEqual(sig_prices, acc_prices)
 
     def test_sell_exit_price_parity_with_backtest(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         p = position()  # entry 2026-09-04, price 10
         sig = SignalEngine(cfg, positions=[copy.deepcopy(p)])
         acc = TradingEngine(cfg, AccountState(100000, [copy.deepcopy(p)]))
@@ -95,14 +104,14 @@ class TestSignalEngine(unittest.TestCase):
         self.assertEqual(s2["sells"][0]["reason_code"], a2["trades"][0].reason_code)
 
     def test_held_codes_block_rebuy(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         engine = SignalEngine(cfg, held_codes={CAND["code"]})
         result = engine.step(MarketEvent(at(DAY, "09:30"), "open", {CAND["code"]: row()}, [CAND]))
         self.assertEqual(result["pending"], [])
         self.assertEqual(result["details"][0]["reason_code"], "already_holding")
 
     def test_already_processed_guard(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         engine = SignalEngine(cfg)
         event = MarketEvent(at(DAY, "09:30"), "open", {CAND["code"]: row()}, [CAND])
         engine.step(event)
@@ -275,7 +284,7 @@ class TestLiveTraderRun(unittest.TestCase):
 
     @staticmethod
     def _trader():
-        return LiveTrader(StrategyConfig(), source="v2",
+        return LiveTrader(_legacy_cfg(), source="v2",
                           data=FakeData(days=["2026-09-04", "2026-09-07",
                                               "2026-09-08", "2026-10-09"]))
 
@@ -549,12 +558,12 @@ class RisingData(FakeData):
 class TestNotionalQuantity(unittest.TestCase):
     def test_matches_backtest_first_position_and_risk_cap(self):
         for risk in (0.0, 1.0):
-            cfg = StrategyConfig(risk_per_trade_pct=risk)
+            cfg = _legacy_cfg(risk_per_trade_pct=risk)
             self.assertEqual(notional_quantity(cfg, 10.0),
                              buy_quantity(cfg.initial_cash, cfg.initial_cash, 10.0, cfg))
 
     def test_break_even_parity_with_backtest_position(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         sig = SignalEngine(cfg)
         acc = TradingEngine(cfg, AccountState(100000))
         for event in historical_events(DAY, [CAND], {CAND["code"]}, FakeData()):
@@ -567,7 +576,7 @@ class TestNotionalQuantity(unittest.TestCase):
                                break_even_price(acc.state.positions[0], cfg), places=9)
 
     def test_zero_qty_skips_buy_like_backtest(self):
-        cfg = StrategyConfig(initial_cash=1000)  # 一手 1000 + 费用 5 > 预算
+        cfg = _legacy_cfg(initial_cash=1000)  # 一手 1000 + 费用 5 > 预算
         engine = SignalEngine(cfg)
         cands = [{**CAND, "code": "600001"}]
         engine.step(MarketEvent(at(DAY, "09:30"), "open", {"600001": row()}, cands))
@@ -581,7 +590,7 @@ class TestNotionalQuantity(unittest.TestCase):
 class TestShadowState(unittest.TestCase):
     def test_equity_identity_after_buy_all(self):
         """run 内买入扣影子现金：两票成交后 equity ≈ initial_cash − 费用，不膨胀。"""
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         shadow = build_shadow_state([], cfg, DAY, as_of=at(DAY, "10:00"))
         engine = SignalEngine(cfg, account=shadow, evaluate_sells=False)
         cands = [{**CAND, "code": "600001"}, {**CAND, "code": "600002"}]
@@ -598,7 +607,7 @@ class TestShadowState(unittest.TestCase):
 
     def test_daily_loss_gate_blocks_buy(self):
         """当日实现亏损超阈值 → 日级熔断真的拦住买单。"""
-        cfg = StrategyConfig(max_daily_loss_pct=5)
+        cfg = _legacy_cfg(max_daily_loss_pct=5)
         loss = signal(status="closed", exit_date=DAY, exit_price=4.0,
                       exit_signal={"fill_timestamp": at(DAY, "10:00")})
         shadow = build_shadow_state([loss], cfg, DAY, as_of=at(DAY, "11:00"))
@@ -610,7 +619,7 @@ class TestShadowState(unittest.TestCase):
 
     def test_equity_floor_blocks_buy_when_net_worth_negative(self):
         """杠杆下净值转负：risk_governor 的 equity>0 守卫会跳过熔断，live 破产闸兜底。"""
-        cfg = StrategyConfig(max_daily_loss_pct=5)
+        cfg = _legacy_cfg(max_daily_loss_pct=5)
         wiped = signal(status="closed", exit_date="2026-09-04", exit_price=0.1,
                        qty=100000, exit_signal={"fill_timestamp": at("2026-09-04", "10:00")})
         shadow = build_shadow_state([wiped], cfg, DAY, as_of=at(DAY, "10:00"))
@@ -622,7 +631,7 @@ class TestShadowState(unittest.TestCase):
 
     def test_streak_gate_and_pending_preserved(self):
         """6 连亏 → 连亏熔断；风控不通过时 pending BUY 保留（continue），不清单。"""
-        cfg = StrategyConfig(streak_delevel_enabled=True)
+        cfg = _legacy_cfg(streak_delevel_enabled=True)
         losses = [signal(id=i, code=f"60000{i}", status="closed", exit_date=f"2026-08-{20 + i:02d}",
                          exit_price=9.0, exit_signal={"fill_timestamp": at(f"2026-08-{20 + i:02d}", "10:00")})
                   for i in range(6)]
@@ -639,7 +648,7 @@ class TestShadowState(unittest.TestCase):
         self.assertEqual(len(engine.pending), 1)  # continue 保留，等待风控恢复
 
     def test_sold_today_blocks_new_and_drops_pending(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         sold = signal(took_profit_half=True, half_exit_date=DAY, half_exit_price=10.5,
                       half_exit_qty=400, half_exit_signal={"fill_timestamp": at(DAY, "10:00")})
         shadow = build_shadow_state([sold], cfg, DAY, as_of=at(DAY, "11:00"))
@@ -651,7 +660,7 @@ class TestShadowState(unittest.TestCase):
 
     def test_sold_today_removes_existing_pending_buy(self):
         """当期已卖出：存量 pending BUY 被 remove（不是 continue 保留）。"""
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         engine = SignalEngine(cfg)
         engine.step(MarketEvent(at(DAY, "09:30"), "open", {"600001": row()}, [CAND]))
         self.assertEqual(len(engine.pending), 1)
@@ -664,7 +673,7 @@ class TestShadowState(unittest.TestCase):
         self.assertEqual(engine.pending, [])
 
     def test_pending_buy_expires_after_300s(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         engine = SignalEngine(cfg)
         engine.step(MarketEvent(at(DAY, "09:30"), "open", {"600001": row()}, [CAND]))
         self.assertEqual(len(engine.pending), 1)
@@ -675,16 +684,16 @@ class TestShadowState(unittest.TestCase):
 
     def test_as_of_excludes_same_day_future_entry(self):
         future = signal(entry_date=DAY, entry_signal={"fill_timestamp": at(DAY, "14:00")})
-        self.assertIsNone(position_as_of(future, StrategyConfig(), DAY, at(DAY, "10:00")))
-        self.assertIsNotNone(position_as_of(future, StrategyConfig(), DAY, at(DAY, "15:00")))
-        self.assertEqual(build_shadow_state([future], StrategyConfig(), DAY,
+        self.assertIsNone(position_as_of(future, _legacy_cfg(), DAY, at(DAY, "10:00")))
+        self.assertIsNotNone(position_as_of(future, _legacy_cfg(), DAY, at(DAY, "15:00")))
+        self.assertEqual(build_shadow_state([future], _legacy_cfg(), DAY,
                                             at(DAY, "10:00")).positions, [])
 
     def test_as_of_excludes_same_day_future_close(self):
         closed = signal(status="closed", exit_date=DAY, exit_price=10.5,
                         exit_signal={"fill_timestamp": at(DAY, "14:55")})
-        early = build_shadow_state([closed], StrategyConfig(), DAY, at(DAY, "10:00"))
-        late = build_shadow_state([closed], StrategyConfig(), DAY, at(DAY, "15:00"))
+        early = build_shadow_state([closed], _legacy_cfg(), DAY, at(DAY, "10:00"))
+        late = build_shadow_state([closed], _legacy_cfg(), DAY, at(DAY, "15:00"))
         self.assertEqual([p.code for p in early.positions], ["600001"])
         self.assertFalse(early.sold_today)
         self.assertEqual(late.positions, [])
@@ -693,8 +702,8 @@ class TestShadowState(unittest.TestCase):
     def test_half_projection_before_and_after_leg(self):
         half = signal(took_profit_half=True, half_exit_date=DAY, half_exit_price=10.5,
                       half_exit_qty=400, half_exit_signal={"fill_timestamp": at(DAY, "14:00")})
-        before = position_as_of(half, StrategyConfig(), DAY, at(DAY, "10:00"))
-        after = position_as_of(half, StrategyConfig(), DAY, at(DAY, "15:00"))
+        before = position_as_of(half, _legacy_cfg(), DAY, at(DAY, "10:00"))
+        after = position_as_of(half, _legacy_cfg(), DAY, at(DAY, "15:00"))
         self.assertEqual(before.qty, 1000)
         self.assertFalse(before.took_profit_half)
         self.assertEqual(after.qty, 600)
@@ -703,8 +712,8 @@ class TestShadowState(unittest.TestCase):
 
     def test_legacy_signal_without_qty_uses_notional(self):
         legacy = signal(qty=None)
-        pos = position_as_of(legacy, StrategyConfig(), DAY, at(DAY, "15:00"))
-        self.assertEqual(pos.qty, notional_quantity(StrategyConfig(), 10.0))
+        pos = position_as_of(legacy, _legacy_cfg(), DAY, at(DAY, "15:00"))
+        self.assertEqual(pos.qty, notional_quantity(_legacy_cfg(), 10.0))
 
     def test_dirty_signal_null_price_does_not_break_shadow(self):
         """方案 §6：缺 exit_price / entry_price 的脏数据按 0 盈亏跳过，不中断命令。"""
@@ -712,15 +721,15 @@ class TestShadowState(unittest.TestCase):
                            exit_signal={"fill_timestamp": at(DAY, "10:00")})
         bad_entry = signal(id=2, code="600002", entry_price=None)
         clean = signal(id=3, code="600003")
-        shadow = build_shadow_state([bad_close, bad_entry, clean], StrategyConfig(), DAY,
+        shadow = build_shadow_state([bad_close, bad_entry, clean], _legacy_cfg(), DAY,
                                     at(DAY, "15:00"))
         self.assertEqual([p.code for p in shadow.positions], ["600003"])
         self.assertEqual(shadow.realized_today, 0.0)
-        self.assertIsNone(position_as_of(bad_entry, StrategyConfig(), DAY, at(DAY, "15:00")))
+        self.assertIsNone(position_as_of(bad_entry, _legacy_cfg(), DAY, at(DAY, "15:00")))
 
     def test_closed_signal_with_null_entry_price_has_zero_pnl(self):
         """脏 entry_price + 已平仓 + qty 非空：不得把卖出金额当纯利润虚增净值/屏蔽熔断。"""
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         dirty = signal(status="closed", entry_price=None, qty=1000, exit_date=DAY,
                        exit_price=10.5, exit_signal={"fill_timestamp": at(DAY, "10:00")})
         shadow = build_shadow_state([dirty], cfg, DAY, at(DAY, "15:00"))
@@ -729,7 +738,7 @@ class TestShadowState(unittest.TestCase):
         self.assertEqual(shadow.positions, [])
 
     def test_half_leg_with_null_price_counts_zero_but_marks_sold(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         half = signal(took_profit_half=True, half_exit_date=DAY, half_exit_price=None,
                       half_exit_qty=400,
                       half_exit_signal={"fill_timestamp": at(DAY, "14:55")})
@@ -740,7 +749,7 @@ class TestShadowState(unittest.TestCase):
 
     def test_realized_today_attributes_each_leg_to_its_own_day(self):
         """平仓腿 D1、半仓腿 D2：各自只计入当日，不重复。"""
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         s = signal(took_profit_half=True, half_exit_date="2026-09-08", half_exit_price=10.5,
                    half_exit_qty=400,
                    half_exit_signal={"fill_timestamp": at("2026-09-08", "14:55")},
@@ -756,7 +765,7 @@ class TestShadowState(unittest.TestCase):
     def test_small_cash_half_leg_prorates_cost_like_backtest(self):
         """最低佣金生效的小资金场景：半仓后剩余成本按比例摊，break_even 与回测一致。"""
         from dragon_quant.review_account.models import Position
-        cfg = StrategyConfig(initial_cash=10000)
+        cfg = _legacy_cfg(initial_cash=10000)
         backtest_pos = Position("600001", "样本", 200, "2026-09-04", 10.0, 2005.0,
                                 "buy", "buy", highest_price=10.0)
         apply_sell_fill(backtest_pos, 10.5, "next_day_limit_up_half", cfg)
@@ -772,7 +781,7 @@ class TestShadowState(unittest.TestCase):
 
 class TestHalfAccounting(unittest.TestCase):
     def test_half_fill_keeps_position_and_parity_with_backtest(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         p = position()
         sig = SignalEngine(cfg, positions=[copy.deepcopy(p)])
         acc = TradingEngine(cfg, AccountState(100000, [copy.deepcopy(p)]))
@@ -798,7 +807,7 @@ class TestHalfAccounting(unittest.TestCase):
                                acc.state.positions[0].realized_pnl, places=9)
 
     def test_apply_sell_fill_is_the_shared_primitive(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         p = position()
         fill = apply_sell_fill(p, 11.0, "next_day_limit_up_half", cfg)
         self.assertTrue(fill["partial"])
@@ -862,7 +871,7 @@ class TestLiveTraderAlignment(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def _trader(self, data):
-        return LiveTrader(StrategyConfig(), source="v2", data=data)
+        return LiveTrader(_legacy_cfg(), source="v2", data=data)
 
     def test_sell_coverage_includes_candidates(self):
         """候选分时缺失 → 整日 daily_fallback（与回测 codes = candidates ∪ positions 一致）。"""
@@ -919,7 +928,7 @@ class TestLiveTraderAlignment(unittest.TestCase):
                    return_value=([CAND], _pool_ctx())):
             result = self._trader(FakeData()).buy(DAY, "10:00")
         b = result["buys"][0]
-        self.assertEqual(b["qty"], notional_quantity(StrategyConfig(), b["entry_price"]))
+        self.assertEqual(b["qty"], notional_quantity(_legacy_cfg(), b["entry_price"]))
         row_sig = signal_store.list_open_signals(source="v2")[0]
         self.assertEqual(row_sig["qty"], b["qty"])
         self.assertNotIn("forced", row_sig["entry_signal"])  # 非强制运行不打标
@@ -953,7 +962,7 @@ class TestLiveTraderAlignment(unittest.TestCase):
         """首日减半（first_day_stop 开启）：partial 走 half_close_signal，影子状态重建 qty/took_profit_half。"""
         signal_store.insert_signal("600001", "样本", "2026-09-04", 10.0, "buy", "买", {},
                          "v2", qty=1000)
-        cfg = StrategyConfig(sell_rule_toggles={"first_day_stop": True})
+        cfg = _legacy_cfg(sell_rule_toggles={"first_day_stop": True})
         trader = LiveTrader(cfg, source="v2", data=_FirstDayDipData())
         with patch("dragon_quant.review_account.live_trade.trader.collect_candidates", return_value=[]):
             result = trader.sell(DAY, "10:00")

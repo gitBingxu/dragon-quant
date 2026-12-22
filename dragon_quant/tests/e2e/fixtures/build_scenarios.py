@@ -563,8 +563,10 @@ def build_account() -> dict:
     Reviewed inputs:
 
     * SH000001 has a weekday calendar 2026-07-01..2026-09-11 (warmup + post-exit).
-    * 600001 daily bars are flat 10 with high 10.2 / low 9.8 and amount 1e9,
-      exactly the unit-test ``history()`` values the golden was derived from.
+    * 600001 daily bars are 10 with high 10.2 / low 9.8 and amount 1e9 from
+      2026-09-04 onward, and 9.9 before that: 唯一内建默认开启
+      ``require_rising_ma5=True``，09-04 的 MA5（9.92）高于 09-03（9.9）才能
+      触发旧默认同样的买点；买点之后的行情逐位不变（golden 交易价/权益不变）。
     * 2026-09-07 and 2026-09-08 5-minute bars are flat 10 (±0.05).  On
       2026-09-08/09 every bar dips to 9.5 so the first-day stop and the
       T+2 hard stop are both reachable while the fill price stays 10.00.
@@ -576,7 +578,8 @@ def build_account() -> dict:
          "low": 2990.0, "amount": 0.0, "turnover": 0.0, "volume": 0.0}
         for day in calendar_dates
     ]
-    daily = [_account_daily(day) for day in calendar_dates]
+    daily = [_account_daily(day, close=(9.9 if day < date(2026, 9, 4) else 10.0))
+             for day in calendar_dates]
 
     five_min: list[dict] = []
     dip_days = {"2026-09-08", "2026-09-09"}
@@ -666,7 +669,11 @@ def build_bs_eval() -> dict:
                      dead: bool = False) -> list[dict]:
         rows = []
         for day in calendar_dates:
-            values = {}
+            # 09-02 前收 9.9 → 09-02 MA5(9.92) > 09-01 MA5(9.9)：唯一的
+            # 内建默认 require_rising_ma5=True 在 09-03 买点日放行（其余不变）。
+            values = ({} if day >= date(2026, 9, 2)
+                      else {"open_px": 9.9, "high": 10.1, "low": 9.7,
+                            "close": 9.9})
             if open_from and day.isoformat() >= open_from:
                 values = {"open_px": open_px, "high": open_px + 0.1,
                           "low": open_px - 0.1, "close": open_px}

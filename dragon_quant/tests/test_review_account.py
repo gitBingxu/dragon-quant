@@ -14,6 +14,15 @@ from dragon_quant.review_account.models import AccountState, MarketEvent, Positi
 from dragon_quant.review_account.simulator import AccountSimulator
 from dragon_quant.review_account.strategy.main import evaluate_buy, evaluate_sell
 
+
+def _legacy_cfg(**overrides):
+    """夹具按旧买点口径（平盘 MA5）：显式固定 require_rising_ma5=False。
+
+    当前唯一内建默认（require_rising_ma5=True）由 test_bs_optimized_strategy 覆盖。
+    """
+    overrides.setdefault("require_rising_ma5", False)
+    return StrategyConfig(**overrides)
+
 DAY = "2026-09-07"
 CAND = {"code": "600001", "name": "样本", "rank": 1, "composite_score": 80,
         "is_true_dragon": True, "trade_date": "2026-09-04"}
@@ -64,7 +73,7 @@ class FakeData:
 class TestStrategy(unittest.TestCase):
     def test_open_uses_previous_day_amount_not_candidate_or_future(self):
         r = row()
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         self.assertEqual(evaluate_buy(CAND, r, cfg, r["prev_row"])["code"], "buy_open_ma5_pullback")
         r["prev_row"]["amount"] = 1
         self.assertIsNone(evaluate_buy({**CAND, "amount": 9e9}, {**r, "amount": 9e9}, cfg, r["prev_row"]))
@@ -72,16 +81,16 @@ class TestStrategy(unittest.TestCase):
     def test_not_true_dragon_and_score_floor(self):
         r = row()
         for cand in ({**CAND, "is_true_dragon": False}, {**CAND, "composite_score": 49}):
-            self.assertIsNone(evaluate_buy(cand, r, StrategyConfig(), r["prev_row"]))
+            self.assertIsNone(evaluate_buy(cand, r, _legacy_cfg(), r["prev_row"]))
 
     def test_risk_profile_rejects_deep_ma5_and_falling_trend(self):
         r = row(price=9.8)
-        self.assertIsNone(evaluate_buy(CAND, r, StrategyConfig(ma5_min_distance_pct=-1), r["prev_row"]))
-        self.assertIsNone(evaluate_buy(CAND, row(), StrategyConfig(require_rising_ma5=True), row()["prev_row"]))
+        self.assertIsNone(evaluate_buy(CAND, r, _legacy_cfg(ma5_min_distance_pct=-1), r["prev_row"]))
+        self.assertIsNone(evaluate_buy(CAND, row(), _legacy_cfg(require_rising_ma5=True), row()["prev_row"]))
 
     def test_entry_quality_gate_rejects_volatile_chased_weak(self):
         from dragon_quant.review_account.strategy.main import explain_buy_candidate
-        cfg = StrategyConfig(max_avg_amplitude=9, max_return_3d=15, drawdown_5d_floor=-15)
+        cfg = _legacy_cfg(max_avg_amplitude=9, max_return_3d=15, drawdown_5d_floor=-15)
         # 波动过大
         r = row()
         r["prev_row"]["avg_amplitude_5"] = 9.5
@@ -99,7 +108,7 @@ class TestStrategy(unittest.TestCase):
         self.assertIn("回撤", explain_buy_candidate(CAND, r, cfg, r["prev_row"])["reason_text"])
 
     def test_turn_strong_needs_first_bar_volume(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         # 高开突破前高发生在首根5分钟K(phase=bar, 1根)；带量则触发，无量则不触发
         strong = bars(price=10.4, turnover=0.6)[:1]
         weak = bars(price=10.4, turnover=0.3)[:1]
@@ -113,11 +122,11 @@ class TestStrategy(unittest.TestCase):
 
     def test_no_open_signal_after_open(self):
         r = row(phase="bar")
-        self.assertIsNone(evaluate_buy(CAND, r, StrategyConfig(), r["prev_row"]))
+        self.assertIsNone(evaluate_buy(CAND, r, _legacy_cfg(), r["prev_row"]))
 
     def test_explain_no_pattern_gives_specific_reason(self):
         from dragon_quant.review_account.strategy.main import explain_buy_candidate
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         # 开盘高开远离MA5：说明具体距离
         r = row(price=10.9)
         d = explain_buy_candidate(CAND, r, cfg, r["prev_row"])
@@ -135,7 +144,7 @@ class TestStrategy(unittest.TestCase):
         self.assertIn("换手", db["reason_text"])
 
     def test_divergence_requires_full_contiguous_window(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         hist = [{"is_one_word_board": True, "pct": 10, "volume": 200},
                 {"is_one_word_board": True, "pct": 10, "volume": 100}]
         b = bars(price=10.2)[:6]
@@ -148,54 +157,54 @@ class TestStrategy(unittest.TestCase):
     def test_t_plus_one(self):
         r = row()
         r["bar_low"] = 8
-        self.assertEqual(evaluate_sell(position(entry=DAY), r, 0, StrategyConfig()), [])
+        self.assertEqual(evaluate_sell(position(entry=DAY), r, 0, _legacy_cfg()), [])
 
     def test_first_and_regular_stop(self):
         r = row()
         r["bar_low"] = 9.6
-        self.assertEqual(evaluate_sell(position(), r, 1, StrategyConfig())[0]["code"], "first_day_stop_loss")
-        self.assertEqual(evaluate_sell(position(), r, 2, StrategyConfig()), [])
+        self.assertEqual(evaluate_sell(position(), r, 1, _legacy_cfg())[0]["code"], "first_day_stop_loss")
+        self.assertEqual(evaluate_sell(position(), r, 2, _legacy_cfg()), [])
         r["bar_low"] = 9.4
-        self.assertEqual(evaluate_sell(position(), r, 2, StrategyConfig())[0]["code"], "hard_stop_loss")
+        self.assertEqual(evaluate_sell(position(), r, 2, _legacy_cfg())[0]["code"], "hard_stop_loss")
 
     def test_profit_protection_and_trailing(self):
         p = position(highest_return=7)
         r = row()
-        self.assertEqual(evaluate_sell(p, r, 2, StrategyConfig())[0]["code"], "profit_back_to_cost_take_profit")
+        self.assertEqual(evaluate_sell(p, r, 2, _legacy_cfg())[0]["code"], "profit_back_to_cost_take_profit")
         p.highest_return, p.highest_price = 10, 11
-        self.assertEqual(evaluate_sell(p, r, 2, StrategyConfig())[0]["code"], "trailing_take_profit")
+        self.assertEqual(evaluate_sell(p, r, 2, _legacy_cfg())[0]["code"], "trailing_take_profit")
 
     def test_high_open_windows(self):
         for gap, count in ((7.1, 1), (5.1, 6)):
             b = bars(price=10.5)[:count]
             r = row(phase="bar", price=10.5, timestamp=b[-1].timestamp, known=b)
             r["open_gap_pct"] = gap
-            self.assertIn("no_limit", evaluate_sell(position(), r, 2, StrategyConfig(), b)[0]["code"])
+            self.assertIn("no_limit", evaluate_sell(position(), r, 2, _legacy_cfg(), b)[0]["code"])
             b[-1].high = 11
-            self.assertEqual(evaluate_sell(position(), r, 2, StrategyConfig(), b), [])
+            self.assertEqual(evaluate_sell(position(), r, 2, _legacy_cfg(), b), [])
 
     def test_weak_close_is_late_only_with_tolerance(self):
         r = row(phase="bar")
         r.update(close=9.99, bar_close=9.99, prev_close=9.98, ma5=9.98)
-        self.assertEqual(evaluate_sell(position(), r, 2, StrategyConfig()), [])
+        self.assertEqual(evaluate_sell(position(), r, 2, _legacy_cfg()), [])
         r["phase"] = "late"
-        self.assertEqual(evaluate_sell(position(), r, 2, StrategyConfig()), [])
+        self.assertEqual(evaluate_sell(position(), r, 2, _legacy_cfg()), [])
         r.update(close=9.8, bar_close=9.8)
-        self.assertEqual(evaluate_sell(position(), r, 2, StrategyConfig())[0]["code"], "close_below_open_stop")
+        self.assertEqual(evaluate_sell(position(), r, 2, _legacy_cfg())[0]["code"], "close_below_open_stop")
 
     def test_half_only_once_and_no_max_hold_exit(self):
         r = row(phase="late", price=11)
         r.update(limit_up=11, prev_close=10)
-        self.assertEqual(evaluate_sell(position(), r, 1, StrategyConfig())[0]["code"], "next_day_limit_up_half")
+        self.assertEqual(evaluate_sell(position(), r, 1, _legacy_cfg())[0]["code"], "next_day_limit_up_half")
         p = position(took_profit_half=True)
-        self.assertEqual(evaluate_sell(p, r, 1, StrategyConfig()), [])
-        self.assertEqual(evaluate_sell(position(), row(), 99, StrategyConfig()), [])
+        self.assertEqual(evaluate_sell(p, r, 1, _legacy_cfg()), [])
+        self.assertEqual(evaluate_sell(position(), row(), 99, _legacy_cfg()), [])
 
 
 class TestEngine(unittest.TestCase):
     def test_buy_selection_prefers_priority_then_composite(self):
         # 同为开盘MA5承接(priority300)时，综合分更高者优先，不再看rank
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         state = AccountState(100000)
         low = {**CAND, "code": "600001", "composite_score": 60, "rank": 1}
         high = {**CAND, "code": "600002", "composite_score": 95, "rank": 4}
@@ -205,7 +214,7 @@ class TestEngine(unittest.TestCase):
 
     def test_signal_then_fill_and_duplicate(self):
         state = AccountState(100000)
-        engine = TradingEngine(StrategyConfig(), state)
+        engine = TradingEngine(_legacy_cfg(), state)
         event = MarketEvent(at(DAY, "09:30"), "open", {"600001": row()}, [CAND])
         self.assertEqual(engine.step(event)["trades"], [])
         self.assertEqual(len(state.pending), 1)
@@ -218,7 +227,7 @@ class TestEngine(unittest.TestCase):
 
     def test_sell_blocks_rebuy_and_gap_does_not_fill_at_stop(self):
         state = AccountState(1000, [position()])
-        engine = TradingEngine(StrategyConfig(), state)
+        engine = TradingEngine(_legacy_cfg(), state)
         r = row()
         r["bar_low"] = 9.5
         engine.step(MarketEvent(at(DAY, "09:30"), "open", {"600001": r}, [CAND]))
@@ -233,7 +242,7 @@ class TestEngine(unittest.TestCase):
         state = AccountState(0, [p])
         r = row(phase="bar", timestamp=at(DAY, "09:35"), known=bars()[:1])
         r.update(bar_high=10.7, bar_low=10, bar_close=10.4)
-        engine = TradingEngine(StrategyConfig(), state)
+        engine = TradingEngine(_legacy_cfg(), state)
         self.assertEqual(engine.step(MarketEvent(r["observed_at"], "bar", {"600001": r}))["pending"], [])
         self.assertGreater(p.highest_return, 6)
         duplicate = {**r, "observed_at": r["observed_at"] + 1}
@@ -245,20 +254,20 @@ class TestEngine(unittest.TestCase):
         state = AccountState(0, [p])
         r = row(phase="bar", timestamp=at(DAY, "09:35"), known=bars()[:1])
         r.update(bar_high=10.8, bar_low=9, bar_close=10.8)
-        TradingEngine(StrategyConfig(), state).step(MarketEvent(r["observed_at"], "bar", {"600001": r}))
+        TradingEngine(_legacy_cfg(), state).step(MarketEvent(r["observed_at"], "bar", {"600001": r}))
         self.assertEqual(state.pending, [])
         self.assertGreater(p.highest_return, 7)
 
     def test_stale_execution_quote_does_not_fill(self):
         state = AccountState(100000)
-        engine = TradingEngine(StrategyConfig(), state)
+        engine = TradingEngine(_legacy_cfg(), state)
         r = row()
         engine.step(MarketEvent(r["observed_at"], "open", {"600001": r}, [CAND]))
         r["observed_at"] += 1
         self.assertEqual(engine.step(MarketEvent(r["observed_at"], "fill", {"600001": r}))["trades"], [])
 
     def test_risk_budget_and_limit_price(self):
-        cfg = StrategyConfig(max_position_pct=25, risk_per_trade_pct=1)
+        cfg = _legacy_cfg(max_position_pct=25, risk_per_trade_pct=1)
         qty = buy_quantity(100000, 100000, 10, cfg)
         self.assertLessEqual(qty * 10 + fee(qty * 10, "BUY", cfg), 25000)
         self.assertEqual(qty % 100, 0)
@@ -272,7 +281,7 @@ class TestEngine(unittest.TestCase):
 class TestMarketAndSimulator(unittest.TestCase):
     def test_calendar_pool_does_not_skip_empty_dates(self):
         loader = MagicMock(return_value=[])
-        collect_candidates(["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04", DAY], DAY, StrategyConfig(), loader)
+        collect_candidates(["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04", DAY], DAY, _legacy_cfg(), loader)
         # 回退池默认 5 日（candidate_lookback_days 3→5）
         self.assertEqual([c.args[0] for c in loader.call_args_list],
                          ["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04"])
@@ -280,12 +289,12 @@ class TestMarketAndSimulator(unittest.TestCase):
     def test_default_lookback_five_and_explicit_three_reproduces_baseline(self):
         """回退池默认 5 日；显式 3 可复现旧基线（不可直接比较，需文档声明）。"""
         from dragon_quant.review_account.market import collect_candidates
-        self.assertEqual(StrategyConfig().candidate_lookback_days, 5)
+        self.assertEqual(_legacy_cfg().candidate_lookback_days, 5)
         loader = MagicMock(return_value=[])
         calendar = ["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04", DAY]
         with patch("dragon_quant.infra.assets.db.get_prep_snapshot", return_value=None):
             collect_candidates(calendar, DAY,
-                               StrategyConfig(candidate_lookback_days=3), loader)
+                               _legacy_cfg(candidate_lookback_days=3), loader)
         self.assertEqual([c.args[0] for c in loader.call_args_list],
                          ["2026-09-02", "2026-09-03", "2026-09-04"])
 
@@ -296,18 +305,18 @@ class TestMarketAndSimulator(unittest.TestCase):
                 {**CAND, "code": "C", "composite_score": 49},        # 低于门槛剔除
                 {**CAND, "code": "D", "composite_score": 70, "is_true_dragon": False},  # 否决剔除
                 {**CAND, "code": "E", "composite_score": 55, "rank": 1}]
-        got = collect_candidates(["2026-09-04"], DAY, StrategyConfig(), lambda day, **kw: pool)
+        got = collect_candidates(["2026-09-04"], DAY, _legacy_cfg(), lambda day, **kw: pool)
         self.assertEqual([c["code"] for c in got], ["B", "A", "E"])
         # loader 以 top_n=None 取全部真龙
         cap = MagicMock(return_value=[])
-        collect_candidates(["2026-09-04"], DAY, StrategyConfig(), cap)
+        collect_candidates(["2026-09-04"], DAY, _legacy_cfg(), cap)
         self.assertIsNone(cap.call_args.kwargs["top_n"])
 
     def test_merge_dedup_keeps_higher_score(self):
         def loader(day, **kw):
             return ([{**CAND, "code": "X", "composite_score": 60}] if day == "2026-09-03"
                     else [{**CAND, "code": "X", "composite_score": 88}])
-        got = collect_candidates(["2026-09-03", "2026-09-04"], DAY, StrategyConfig(), loader)
+        got = collect_candidates(["2026-09-03", "2026-09-04"], DAY, _legacy_cfg(), loader)
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]["composite_score"], 88)
 
@@ -331,7 +340,7 @@ class TestMarketAndSimulator(unittest.TestCase):
         with patch(
                 "dragon_quant.review_account.simulator.candidate_loader",
                 return_value=MagicMock(return_value=[CAND])):
-            result = AccountSimulator(StrategyConfig(), data=FakeData()).run(DAY, DAY)
+            result = AccountSimulator(_legacy_cfg(), data=FakeData()).run(DAY, DAY)
         self.assertEqual(len(result["trades"]), 1)
         self.assertEqual(result["trades"][0].trade_date, DAY)
         self.assertEqual(result["account_state"]["positions"][0]["code"], CAND["code"])
@@ -341,7 +350,7 @@ class TestMarketAndSimulator(unittest.TestCase):
         with patch(
                 "dragon_quant.review_account.simulator.candidate_loader",
                 return_value=MagicMock(return_value=[CAND])):
-            result = AccountSimulator(StrategyConfig(), data=data).run(DAY, DAY)
+            result = AccountSimulator(_legacy_cfg(), data=data).run(DAY, DAY)
         self.assertEqual(result["data_quality"], "daily_fallback")
         self.assertEqual(result["fallback_days"], 1)
         self.assertEqual(len(result["trades"]), 1)
@@ -354,11 +363,11 @@ class TestMarketAndSimulator(unittest.TestCase):
                 "dragon_quant.review_account.simulator.candidate_loader",
                 return_value=MagicMock(return_value=[CAND])), \
                 self.assertRaises(DataCoverageError):
-            AccountSimulator(StrategyConfig(), data=data).run(DAY, DAY)
+            AccountSimulator(_legacy_cfg(), data=data).run(DAY, DAY)
 
     def test_daily_fallback_stop_loss_price_by_reason(self):
         from dragon_quant.review_account.strategy.execution import daily_fallback_sell_price
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         p = position()
         row_gap = {"open": 9.0, "bar_close": 9.5}
         # 跳空低开穿止损 → 按开盘价
@@ -378,7 +387,7 @@ class TestMarketAndSimulator(unittest.TestCase):
                 "dragon_quant.review_account.simulator.candidate_loader",
                 return_value=MagicMock(return_value=[CAND])), \
                 self.assertRaises(DataCoverageError):
-            AccountSimulator(StrategyConfig(), data=data).run(DAY, DAY)
+            AccountSimulator(_legacy_cfg(), data=data).run(DAY, DAY)
 
     def test_historical_fill_is_after_signal(self):
         events = list(historical_events(DAY, [CAND], {CAND["code"]}, FakeData()))

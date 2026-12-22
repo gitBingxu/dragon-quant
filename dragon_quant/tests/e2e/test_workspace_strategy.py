@@ -49,14 +49,14 @@ def test_ws1_init_list_validate_and_use():
         assert init.returncode == 0, init.stderr
         payload = _json(init.stdout)
         assert payload["ok"] is True
-        assert payload["current"] == "builtin:dragon_pullback_daily"
+        assert payload["current"] == "builtin:bs_optimized"
         assert payload["created_files"]
 
         listing = run_cli(box, ["strategy", "list", "--workspace", workspace, "--json"])
         assert listing.returncode == 0, listing.stderr
         data = _json(listing.stdout)
         ids = [item["id"] for item in data["strategies"]]
-        assert ids == ["builtin:dragon_pullback_daily",
+        assert ids == ["builtin:bs_optimized",
                        "user:example_momentum", "user:example_meanrev"]
         assert all(item["valid"] for item in data["strategies"])
 
@@ -116,7 +116,8 @@ def test_ws4_list_without_workspace_shows_builtin_only():
         assert listing.returncode == 0, listing.stderr
         data = _json(listing.stdout)
         assert data["workspace"] is None
-        assert [item["id"] for item in data["strategies"]] == ["builtin:dragon_pullback_daily"]
+        assert [item["id"] for item in data["strategies"]] == ["builtin:bs_optimized"]
+        assert data["current"] == "builtin:bs_optimized"
 
 
 USER_STRATEGY = '''
@@ -211,6 +212,44 @@ def test_ws6_cli_review_account_runs_user_strategy_in_worker():
                           "DQ_E2E_ALLOW_WORKER": "1"})
         assert probe.returncode == 0, probe.stderr
         assert "SubprocessBlocked" in probe.stdout
+
+
+def test_ws7_retired_builtin_rejected_and_legacy_saved_selection_maps_on_read():
+    """唯一内建：显式旧 ID 拒绝；旧保存选择读时映射到新默认且不写盘。"""
+    with sandbox("ws7") as box:
+        workspace = _workspace(box)
+        assert run_cli(box, ["workspace", "init", workspace, "--json"]).returncode == 0
+        use = run_cli(box, ["strategy", "use", "builtin:dragon_pullback_daily",
+                            "--workspace", workspace, "--json"])
+        assert use.returncode == 1
+        payload = _json(use.stdout)
+        assert payload["ok"] is False
+        assert "退役" in payload["error"]
+        assert "builtin:bs_optimized" in payload["error"]
+
+        path = f"{workspace}/workspace.json"
+        data = json.loads(open(path, encoding="utf-8").read())
+        revision = data["revision"]
+        data["selected_strategy_id"] = "builtin:dragon_pullback_daily"
+        data["selected_parameters"] = {"require_rising_ma5": False}
+        original = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        open(path, "w", encoding="utf-8").write(original)
+
+        listing = run_cli(box, ["strategy", "list", "--workspace", workspace, "--json"])
+        assert listing.returncode == 0, listing.stderr
+        listing_data = _json(listing.stdout)
+        assert listing_data["current"] == "builtin:bs_optimized"
+        assert listing_data["revision"] == revision
+        effective = listing_data["strategies"][0]["effective_parameters"]
+        assert effective["require_rising_ma5"] is True
+        assert open(path, encoding="utf-8").read() == original
+
+        # 显式 --strategy 退役旧 ID 在真实 CLI 上明确拒绝。
+        validate = run_cli(box, ["strategy", "validate",
+                                 "builtin:dragon_pullback_daily",
+                                 "--workspace", workspace, "--json"])
+        assert validate.returncode == 1
+        assert "退役" in _json(validate.stdout)["error"]
 
 
 def test_ws5_unknown_strategy_use_fails_without_partial_write():

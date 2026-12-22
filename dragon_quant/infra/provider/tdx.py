@@ -27,6 +27,7 @@ import math
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -38,6 +39,30 @@ from dragon_quant.infra.provider.base import StockProvider
 _CST = timezone(timedelta(hours=8))
 
 # ─── 惰性依赖 ──────────────────────────────────────────────────────────────
+
+@dataclass
+class HistoricalFetchResult:
+    """真实历史行情完整响应 + 显式状态（供账户命名缓存消费）。
+
+    ``status``: ``ok``（成功且非空）/ ``empty``（成功但空响应）/ ``error``
+    （传输、解析或依赖不可用）。旧公开方法（``get_kline`` /
+    ``get_5min_kline_for``）仍保留原来的 ``[]`` 兼容语义，本结构只给新接口。
+    ``requested_count`` 是逻辑上的单次请求根数；SDK 内部按页拉取的页数不在
+    此处统计。
+    """
+
+    status: str
+    bars: list[KBar] = field(default_factory=list)
+    error: Optional[str] = None
+    requested_count: int = 0
+    earliest_requested_day: Optional[str] = None
+    end_date: Optional[str] = None
+    fetch_date: Optional[str] = None
+
+
+class _TdxUnavailable(RuntimeError):
+    """easy_tdx 或 MacClient 不可用（旧公开方法静默返回 []，不记失败日志）。"""
+
 
 _easytdx: Any = None  # easy_tdx 模块；False=已尝试但不可用
 
@@ -158,6 +183,19 @@ def _resolve(code: str) -> tuple[int, str]:
     if prefix in _EXPLICIT_MARKET and len(c) > 2:
         return _EXPLICIT_MARKET[prefix], c[2:]
     return _market_of(c), c
+
+
+def instrument_identity(code: str) -> tuple[str, str, str]:
+    """把调用方代码解析为稳定身份 ``(market, tdx_code, instrument_kind)``。
+
+    与真实取数共用 :func:`_resolve` / :func:`_is_index`：``SH000001`` →
+    ``("SH", "999999", "index")``，裸 ``000001`` → ``("SZ", "000001",
+    "stock")``，两者在缓存里不会互相命中。
+    """
+    market, tdx_code = _resolve(code)
+    kind = "index" if _is_index(code) else "stock"
+    name = {1: "SH", 0: "SZ", 2: "BJ"}.get(market, str(market))
+    return name, tdx_code, kind
 
 
 def _is_index(code: str) -> bool:
@@ -959,6 +997,66 @@ class TdxProvider(StockProvider):
 
     # ─── 个股 ───
 
+    def _fetch_raw_records(self, code: str, *, period_name: str, count: int,
+                           adjust_name: str) -> list[dict]:
+        """真实历史请求的共享取数路径（旧/新接口共用同一转换入口）。"""
+        et = _import_easytdx()
+        if et is None:
+            raise _TdxUnavailable("easy_tdx 不可用")
+        client = self._get_client()
+        if client is None:
+            raise _TdxUnavailable("TDX client 不可用")
+        market, c = _resolve(code)
+        with self._lock:
+            df = client.get_stock_kline(
+                market=market, code=c,
+                period=getattr(et.Period, period_name),
+                count=int(count),
+                adjust=getattr(et.Adjust, adjust_name),
+            )
+        if df is None or df.empty:
+            return []
+        return df.to_dict("records")
+
+    def get_kline_history(self, code: str, *, days: int,
+                          fq_type: Optional[str] = None,
+                          end_date: Optional[str] = None
+                          ) -> HistoricalFetchResult:
+        """完整历史响应接口（不截断 ``[-days:]``）+ 显式状态。
+
+        ``end_date`` 存在时按 :func:`_kline_request_count` 换算到历史日期的请求
+        根数（账户固定截止日场景），响应仍返回完整序列，由调用方校验/截断。
+        未知 ``fq_type`` 仍在异常兜底之外直接 ``ValueError``。
+        """
+        adjust_name = _adjust_name(fq_type)
+        if _is_index(code):
+            adjust_name = "NONE"
+        requested_count = _kline_request_count(days, end_date)
+        t0 = time.time()
+        try:
+            records = self._fetch_raw_records(
+                code, period_name="DAILY", count=requested_count,
+                adjust_name=adjust_name)
+            bars = (_dedupe_ascending(_convert_kbars(code, records))
+                    if records else [])
+            elapsed = (time.time() - t0) * 1000
+            if self._logger:
+                self._logger.api("tdx", "kline_history", ok=bool(bars),
+                                 elapsed_ms=elapsed, note=f"n={len(bars)}")
+            return HistoricalFetchResult(
+                status="ok" if bars else "empty", bars=bars,
+                requested_count=requested_count, end_date=end_date,
+                fetch_date=clock.now(_CST).strftime("%Y-%m-%d"))
+        except Exception as e:
+            elapsed = (time.time() - t0) * 1000
+            if self._logger:
+                self._logger.api("tdx", "kline_history", ok=False,
+                                 elapsed_ms=elapsed, error=str(e))
+            return HistoricalFetchResult(
+                status="error", error=str(e), requested_count=requested_count,
+                end_date=end_date,
+                fetch_date=clock.now(_CST).strftime("%Y-%m-%d"))
+
     def get_kline(self, code: str, days: int = 20,
                   fq_type: Optional[str] = None) -> list[KBar]:
         """个股日 K。
@@ -974,26 +1072,18 @@ class TdxProvider(StockProvider):
             adjust_name = "NONE"
         t0 = time.time()
         try:
-            et = _import_easytdx()
-            if et is None:
-                return []
-            client = self._get_client()
-            if client is None:
-                return []
-            market, c = _resolve(code)
-            with self._lock:
-                df = client.get_stock_kline(
-                    market=market, code=c, period=et.Period.DAILY,
-                    count=max(days, 1), adjust=getattr(et.Adjust, adjust_name),
-                )
-            kbars = _dedupe_ascending(
-                _convert_kbars(code, df.to_dict("records"))) \
-                if not df.empty else []
+            records = self._fetch_raw_records(
+                code, period_name="DAILY", count=max(days, 1),
+                adjust_name=adjust_name)
+            kbars = (_dedupe_ascending(_convert_kbars(code, records))
+                     if records else [])
             elapsed = (time.time() - t0) * 1000
             if self._logger:
                 self._logger.api("tdx", "kline", ok=bool(kbars),
                                  elapsed_ms=elapsed, note=f"n={len(kbars)}")
             return kbars[-days:] if days else kbars
+        except _TdxUnavailable:
+            return []
         except Exception as e:
             elapsed = (time.time() - t0) * 1000
             if self._logger:
@@ -1004,25 +1094,16 @@ class TdxProvider(StockProvider):
     def get_5min_kline(self, code: str, bars: int = 96) -> list[KBar]:
         t0 = time.time()
         try:
-            et = _import_easytdx()
-            if et is None:
-                return []
-            client = self._get_client()
-            if client is None:
-                return []
-            market, c = _resolve(code)
-            with self._lock:
-                df = client.get_stock_kline(
-                    market=market, code=c, period=et.Period.MIN_5,
-                    count=bars, adjust=et.Adjust.QFQ,
-                )
-            kbars = (_convert_kbars(code, df.to_dict("records"))
-                     if not df.empty else [])
+            records = self._fetch_raw_records(
+                code, period_name="MIN_5", count=bars, adjust_name="QFQ")
+            kbars = _convert_kbars(code, records) if records else []
             elapsed = (time.time() - t0) * 1000
             if self._logger:
                 self._logger.api("tdx", "5min_kline", ok=bool(kbars),
                                  elapsed_ms=elapsed, note=f"n={len(kbars)}")
             return kbars[-bars:] if bars else kbars
+        except _TdxUnavailable:
+            return []
         except Exception as e:
             elapsed = (time.time() - t0) * 1000
             if self._logger:
@@ -1062,13 +1143,6 @@ class TdxProvider(StockProvider):
         bars_after = max(int(bars_after), 0)
         t0 = time.time()
         try:
-            et = _import_easytdx()
-            if et is None:
-                return []
-            client = self._get_client()
-            if client is None:
-                return []
-            market, c = _resolve(code)
             target_day = datetime.fromtimestamp(target_ts / 1000.0, _CST)
             gap_days = max((clock.now(_CST).date() - target_day.date()).days, 0)
             # 自然日 → 5 分钟根数：48 根/交易日 × 5/7；再加窗口与预热量。
@@ -1076,13 +1150,9 @@ class TdxProvider(StockProvider):
             needed = int(gap_days * 48 * 5 / 7) + bars_before + bars_after + 48
             count = min(max(needed, bars_before + bars_after + 48),
                         _MAX_5MIN_BARS)
-            with self._lock:
-                df = client.get_stock_kline(
-                    market=market, code=c, period=et.Period.MIN_5,
-                    count=count, adjust=getattr(et.Adjust, adjust_name),
-                )
-            records = (df.to_dict("records")
-                       if df is not None and not df.empty else [])
+            records = self._fetch_raw_records(
+                code, period_name="MIN_5", count=count,
+                adjust_name=adjust_name)
             bars = (_dedupe_ascending(_convert_kbars(code, records))
                     if records else [])
             target_date = target_day.strftime("%Y-%m-%d")
@@ -1103,12 +1173,61 @@ class TdxProvider(StockProvider):
                 self._logger.api("tdx", "5min_kline_for", ok=bool(window),
                                  elapsed_ms=elapsed, note=f"{code} n={len(window)}")
             return window
+        except _TdxUnavailable:
+            return []
         except Exception as e:
             elapsed = (time.time() - t0) * 1000
             if self._logger:
                 self._logger.api("tdx", "5min_kline_for", ok=False,
                                  elapsed_ms=elapsed, error=str(e))
             return []
+
+    def get_5min_history(self, code: str, earliest_day: str, *,
+                         fq_type: Optional[str] = "normal",
+                         window_bars: int = 96) -> HistoricalFetchResult:
+        """指定最早交易日所需的完整 5 分钟历史响应 + 显式状态。
+
+        沿用 :meth:`get_5min_kline_for` 的有界回溯公式（``_MAX_5MIN_BARS``
+        上限），但返回未按目标日过滤的完整响应，由账户缓存按上海交易日拆分
+        校验后入库。空响应与传输/解析失败分别用 ``empty`` / ``error`` 区分。
+        """
+        adjust_name = _adjust_name(fq_type)
+        if _is_index(code):
+            adjust_name = "NONE"
+        earliest = str(earliest_day)[:10]
+        requested_count = 0
+        fetch_now = clock.now(_CST)
+        fetch_date = fetch_now.strftime("%Y-%m-%d")
+        t0 = time.time()
+        try:
+            target_day = datetime.fromisoformat(earliest)
+            gap_days = max((fetch_now.date() - target_day.date()).days, 0)
+            extra = max(int(window_bars), 0)
+            needed = int(gap_days * 48 * 5 / 7) + 48 + extra + 48
+            requested_count = min(max(needed, 48 + extra + 48),
+                                  _MAX_5MIN_BARS)
+            records = self._fetch_raw_records(
+                code, period_name="MIN_5", count=requested_count,
+                adjust_name=adjust_name)
+            bars = (_dedupe_ascending(_convert_kbars(code, records))
+                    if records else [])
+            elapsed = (time.time() - t0) * 1000
+            if self._logger:
+                self._logger.api("tdx", "5min_history", ok=bool(bars),
+                                 elapsed_ms=elapsed, note=f"n={len(bars)}")
+            return HistoricalFetchResult(
+                status="ok" if bars else "empty", bars=bars,
+                requested_count=requested_count,
+                earliest_requested_day=earliest, fetch_date=fetch_date)
+        except Exception as e:
+            elapsed = (time.time() - t0) * 1000
+            if self._logger:
+                self._logger.api("tdx", "5min_history", ok=False,
+                                 elapsed_ms=elapsed, error=str(e))
+            return HistoricalFetchResult(
+                status="error", error=str(e),
+                requested_count=requested_count,
+                earliest_requested_day=earliest, fetch_date=fetch_date)
 
     def get_minute_kline(self, code: str) -> list[KBar]:
         """当日 1 分钟 K（MIN_1，真实 OHLC；非分时接口）。"""

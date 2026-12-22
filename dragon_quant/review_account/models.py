@@ -3,6 +3,11 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
+from dragon_quant.workspace.config import (
+    BUILTIN_STRATEGY_ID,
+    LEGACY_BUILTIN_STRATEGY_IDS,
+)
+
 # 卖出规则链的稳定规则名（sell_rule_toggles 的合法键），顺序与 strategy._SELL_RULES 一致
 SELL_RULE_NAMES = ("first_day_stop", "hard_stop", "trailing", "breakeven", "high_open_clear",
                    "soft_time_stop", "weak_close", "hard_time_stop", "half", "volume_spike")
@@ -43,7 +48,8 @@ class StrategyConfig:
     """账户模拟策略参数。"""
 
     source: str = "v2"
-    strategy_name: str = "dragon_pullback_daily"
+    #: 当前运行时默认策略身份（唯一内建策略）；旧记录用退役名重建时保留旧默认规则。
+    strategy_name: str = BUILTIN_STRATEGY_ID
     initial_cash: float = 100_000.0
     candidate_top_n: int = 5
     candidate_lookback_days: int = 5
@@ -83,7 +89,9 @@ class StrategyConfig:
     max_position_pct: float = 100.0
     risk_per_trade_pct: float = 0.0
     ma5_min_distance_pct: float = -100.0
-    require_rising_ma5: bool = False
+    #: 当前默认 True（唯一内建 profile）；缺省 None 在 __post_init__ 按策略名归一：
+    #: 退役历史策略名 → 旧默认 False（重建旧记录不套用新默认），否则 True。
+    require_rising_ma5: Optional[bool] = None
     trailing_atr_multiple: float = 0.0
     next_day_half_enabled: bool = True
     max_daily_buys: int = 1
@@ -124,6 +132,12 @@ class StrategyConfig:
     factor_model_version: str = ""            # 空 = 同名模型最新快照；无快照 → degraded
     factor_min_coverage: float = 0.6          # 决策池覆盖率门槛，低于此值整日回退
 
+    def __post_init__(self):
+        if self.require_rising_ma5 is None:
+            # 历史记录/旧策略名：缺该参数时保持旧默认 False；当前唯一内建默认 True。
+            self.require_rising_ma5 = (str(self.strategy_name)
+                                       not in LEGACY_BUILTIN_STRATEGY_IDS)
+
     @classmethod
     def from_dict(cls, values: dict) -> "StrategyConfig":
         import math
@@ -134,6 +148,9 @@ class StrategyConfig:
         unknown = set(values) - names
         if unknown:
             raise ValueError(f"未知策略参数: {', '.join(sorted(unknown))}")
+        # None 是内部缺省标记；显式 JSON null 仍属于无效布尔配置。
+        if "require_rising_ma5" in values and values["require_rising_ma5"] is None:
+            raise ValueError("require_rising_ma5 必须是布尔值")
         cfg = cls(**values)
         defaults = cls()
         for name in names:

@@ -16,7 +16,7 @@ factors/                  # 用户因子模块（SPECS = [FactorSpec, ...]）
 snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源码）
 ```
 
-- 稳定 ID：内建 `builtin:dragon_pullback_daily`；用户 `user:<slug>`（与目录名一致）。
+- 稳定 ID：唯一内建 `builtin:bs_optimized`（默认，规则 Adapter 执行；默认参数由 `StrategyConfig` 单一承载）；用户 `user:<slug>`（与目录名一致）。旧 `builtin:dragon_pullback_daily` / 裸旧名 `dragon_pullback_daily` 已退役：新选择/校验/回测明确拒绝并提示替换；仅作为历史冻结引用/旧记录/旧保存选择的兼容身份。`workspace.json` 里旧的保存选择在**读时**映射到 `builtin:bs_optimized` 默认（旧保存参数不静默覆盖新默认，不读时写盘，revision 与后续 CAS 不变）。
 - 路径优先级：显式 `--workspace` > `DQ_WORKSPACE` > 本机登记 `DQ_DATA_DIR/workspace-selection.json`。
 - `workspace.json` 修改用内容 `revision` CAS；冲突保留原文件（Web 409，CLI 非零退出）。
 
@@ -24,6 +24,7 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 
 - `strategy use ID` 持久切换；`--strategy` 只覆盖单次命令，不改保存默认。
 - 参数优先级：descriptor 默认 < workspace 保存值 < 本次显式参数。
+- 内建默认：`StrategyConfig` 默认为 `strategy_name=builtin:bs_optimized`、`require_rising_ma5=True`（单一真值）；`resolve_selection` 只合并 workspace 保存覆盖项 < 本次显式参数（不再维护第二份 profile 默认）。生效 `cfg` 与冻结引用始终一致（内建冻结本次生效 cfg 的 `params`/`params_hash`）。重建旧配置/退役策略名且缺 `require_rising_ma5` 时保留旧默认 `False`。
 - 每次任务启动时解析并冻结一次；运行中切换不影响本次任务。
 
 ## 执行接入（统一运行时）

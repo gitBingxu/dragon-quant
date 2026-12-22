@@ -10,6 +10,25 @@
 - 截至主分支 `aafe8e0`，覆盖 18 次 MR 合入（编号为 1～5、8～18、20～21）。`v0.2.3` 标签不在 main 历史中，不列作主分支发布；尚未合入 main 的分支提交不计入已发布版本。
 - `0.1.0` 无对应 Git 标签，保留首版日期并按早期提交校正功能归属；后续版本均注明标签与版本提交。
 
+## [0.8.4] - 2026-12-22
+
+### Added
+- **账户回测命名历史行情缓存**：`review-account` 新增 `--market-cache NAME` 与 `--market-cache-only`（须同时给出 NAME）。缓存为独立 SQLite 文件 `$DQ_DATA_DIR/cache/account-market/<NAME>.sqlite3`（惰性创建、可被现有缓存清理命令删除），首次按需向 TDX 补采，同一名称下换策略/参数/子区间与重启进程复用既有行情；创建时固定 `anchor_date`（最近一个已完整收盘交易日，当日需过 15:05 门限）并在该日 15:00 截断，晚于截止日的请求明确报错、刷新数据用新名称。缓存仅存账户不复权日 K 与 5 分钟 K（`turnover-v2`、Asia/Shanghai、区分 `SH000001` 指数与裸 `000001`），不消费 `stock_daily`/旧雪球/旧换手率数据；`--market-cache-only` 只读、不联网不写盘，未知覆盖缺口显式报错（含 code/period/date，不被日 K 兜底或事后指标补算吞掉）。`run_meta.market_cache` 与 `--json` 回执记录 `name/cache_id/anchor_date`、日K/5分钟命中与未命中、`tdx_daily_calls/tdx_intraday_calls`、覆盖/缺失计数、实际消费行情摘要 `input_digest` 与耗时。默认关闭，未指定时 CLI/Web/`buy`/`sell` 走原路径。
+- **新内建策略身份 `builtin:bs_optimized`**：复用同一四类买点/十条卖出规则 Adapter、撮合与账户逻辑，仅在独立 profile 中开启 `require_rising_ma5`（MA5 回踩/弱转强买点要求 T-1 及更早 MA5 上行）作为默认参数。基于 run #13 的 49 笔交割与同期 review 龙头逐笔研究（拟合区间 2026-06-23~2026-12-18，不宣称样本外有效），同冻结数据下真实净收益由基线 -11.0507% 提升至 +67.4021%，账户最大回撤 -45.50% → -25.90%，清仓胜率 36.73% → 44.68%。
+
+### Changed
+- **唯一内建策略与默认选择**：内建策略只保留 `builtin:bs_optimized`，`StrategyConfig` 默认 `strategy_name=builtin:bs_optimized`、`require_rising_ma5=True`（单一真值）；`review-account` 不传 `--strategy`、`buy`/`sell` 服务默认、Web `/api/account/runs` 不传 `strategy_id`、`run_review_account`、`bs-eval` 与 `research` 的 `StrategyConfig()` 均实际运行新默认。CLI `--strategy` 默认改为 `None`，不再以旧策略名做默认值；`--config`/显式参数覆盖仍优先于 profile 默认。
+- **旧内建 `builtin:dragon_pullback_daily` 退役**：新选择/校验/回测使用旧 ID（含裸旧名）明确报退役错误并提示改用 `builtin:bs_optimized`；策略目录、CLI、Web 不再列出旧身份。旧 ID 仅作为历史冻结引用、旧记录重建、`sell --strategy` 归属筛选等兼容身份保留，旧保存 workspace 选择在**读时**映射为新默认（不写盘、旧保存参数不静默覆盖新默认、revision 与后续 CAS 不变）；无 `strategy_ref` 的旧仓仍按旧退出规则与历史身份退出。
+- **内建策略冻结引用携带生效配置**：`strategy_ref.params` 冻结本次实际生效 cfg（不再只是 selection 覆盖项），`strategy_name` 记录唯一身份，`runtime.strategy_id` 取自冻结引用；对内建引用校验 `params` 与 `params_hash` 自洽，篡改显式拒绝。
+- **覆盖映射**：coverage-map 同步 `review-account` 新增解析参数，总数不变（78 个 parser 节点 / 21 个顶层命令）。
+
+### Fixed
+- 旧空/部分参数冻结引用补齐默认值兼容；显式 JSON `null` 布尔参数校验；重建旧配置缺 `require_rising_ma5` 时按旧默认 `False` 保留，不冒用当前 profile。
+- 命名缓存边界与失败语义：`--market-cache ""` 按显式传入的非法名称拒绝（用法错误 exit 2，不静默走普通模式）；日 K 按冻结视图分档（identity+anchor 请求根数上界 + 不可变首末边界），后续扩大补采不改变旧窗口切片与首根 `pct/chg` 口径；响应末端未覆盖 `anchor` 的陈旧/截短尾部、不相交或成员变化响应被拒绝并保留旧值（记 `conflicts`，不判停牌）；未验证边界外缺日 K 保守报错（仅缓存模式 `MarketCacheGapError`，补采模式 `MarketCacheFetchError`）；5 分钟 48 根完整日入库，不足 48 根的观测缺失稳定记录且不可被后续完整响应无声升级，非法数值/时间戳与网络/解析失败重试后显式终止且不形成永久负缓存；当日/历史分类对命名缓存按 metadata `created_at` 的上海自然日固定，隔自然日 warm/only 重放一致；仅缓存模式不构造任何 provider。
+
+### Docs
+- 新增方案 `docs/solutions/2026-12-21-bs-strategy-optimization.md` 与 `docs/solutions/2026-12-21-bs-account-market-cache-design.md`（KR、实验台账、逐笔证据与终审记录）；`trading` / `workspace` owner 文档与 `README.md`、`STRATEGY.md` 同步唯一内建策略、默认参数与命名行情缓存语义；npm / Skill 版本保持 `1.0.4`。
+
 ## [0.8.3] - 2026-12-21
 
 ### Added

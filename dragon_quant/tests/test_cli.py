@@ -146,7 +146,7 @@ class TestCliSourceArgs(unittest.TestCase):
             date_to="2026-06-01",
             initial_cash=200000.0,
             source="v2",
-            strategy_name="dragon_pullback_daily",
+            strategy_name="builtin:bs_optimized",
             verbose=True,
             services=ANY,
         )

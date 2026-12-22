@@ -15,10 +15,20 @@ from dragon_quant.review_account.service import (
 )
 from dragon_quant.review_account.data import MarketData
 from dragon_quant.review_account.models import StrategyConfig
+from dragon_quant.review_account.market_cache_store import (
+    MarketCacheError,
+    MarketCacheGapError,
+    MarketCacheUsageError,
+    validate_cache_name,
+)
 
 __all__ = [
     "run_review_account",
     "run_incremental_review_account",
     "StrategyConfig",
     "MarketData",
+    "MarketCacheError",
+    "MarketCacheGapError",
+    "MarketCacheUsageError",
+    "validate_cache_name",
 ]

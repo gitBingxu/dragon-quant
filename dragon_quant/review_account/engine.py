@@ -9,7 +9,7 @@ from dragon_quant.review_account.models import (
 from dragon_quant.review_account.strategy.priority import TRI_LABELS, key_components, rank_key
 from dragon_quant.review_account.strategy.risk import risk_governor
 from dragon_quant.review_account.strategy.runtime import (
-    StrategyRuntimeError, build_builtin_runtime,
+    StrategyRuntimeError, build_builtin_runtime, build_legacy_builtin_runtime,
 )
 from dragon_quant.review_account.strategy.main import (
     explain_buy_candidate, explain_buy_checks,
@@ -271,7 +271,8 @@ class TradingEngine:
         ref = getattr(position, "strategy_ref", None) or {}
         owner = ref.get("strategy_id")
         if not owner:
-            return build_builtin_runtime(self.cfg)
+            # 无归属旧仓：历史身份 + 旧退出规则（不冒用当前 profile/新身份）。
+            return build_legacy_builtin_runtime(self.cfg)
         if ref_identity(ref) == ref_identity(getattr(self.runtime, "strategy_ref", {})):
             return self.runtime
         if self.runtime_resolver is None:

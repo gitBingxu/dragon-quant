@@ -139,11 +139,15 @@ def run_account_experiment(*, run_id: int, sell_rules: Optional[list[str]],
     try:
         with (process_lock(lock_path) if lock_path is not None
               else contextlib.nullcontext()):
+            from dragon_quant.workspace.config import BUILTIN_STRATEGY_ID
+
             try:
                 cfg = StrategyConfig.from_dict({
                     **(run.get("strategy_params") or {}),
                     "source": run.get("source") or "v2",
-                    "strategy_name": run.get("strategy_name") or "dragon_pullback_daily",
+                    # 旧 run 行保留其 strategy_name（退役名重建时保留旧默认）；
+                    # 仅当列缺失时回退到当前唯一内建身份。
+                    "strategy_name": run.get("strategy_name") or BUILTIN_STRATEGY_ID,
                     "initial_cash": run.get("initial_cash") or 100000.0,
                 })
             except (TypeError, ValueError) as exc:

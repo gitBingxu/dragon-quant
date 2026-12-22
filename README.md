@@ -140,6 +140,16 @@ dragon-quant strategy use user:example_momentum --workspace ~/my-workspace
 dragon-quant review-account --from 20260101 --to 20260201 --strategy user:example_momentum
 ```
 
+内建策略只剩唯一身份 `builtin:bs_optimized`（默认，也是未显式选择时的当前策略）：复用四类买点
+与十条卖出规则，默认开启 `require_rising_ma5` 趋势确认。旧内建 ID
+`builtin:dragon_pullback_daily` 已退役（新选择/回测会明确拒绝；只保留为历史冻结引用与旧记录
+的兼容身份）：
+
+```bash
+dragon-quant review-account --from 20260623 --to 20261220        # 默认即唯一内建策略
+dragon-quant review-account --from 20260623 --to 20261220 --strategy builtin:bs_optimized
+```
+
 用户策略放在 `strategies/<slug>/`，通过 `dragon_quant.strategy_sdk` 的只读
 `StrategyContext` / `StrategyIntent` 决策；成交、费用、T+1、手数与风控仍由系统处理。
 切换只影响新开仓，旧持仓按开仓时冻结的版本退出。CLI 与 Web `/strategies` 页共读同一保存
@@ -154,6 +164,15 @@ dragon-quant review-account --from 20260101 --to 20260201 --strategy user:exampl
 最大潜在涨幅；严格口径另存侧表。`review-account` 则用统一候选池、买卖规则、费用与仓位约束
 做账户级模拟交易，输出权益曲线、回撤与买点统计——目标不是展示选股收益，而是让决策链可
 回放、可验证。见 [review](docs/agent/review.md) 与 [trading](docs/agent/trading.md)。
+
+BS 策略反复回测可显式启用命名行情缓存（默认关闭，未指定时完全走原路径）：
+
+```bash
+dragon-quant review-account --from 20260622 --to 20261218 --market-cache bs-december
+dragon-quant review-account --from 20260622 --to 20261218 --market-cache bs-december --market-cache-only --json
+```
+
+缓存文件为 `$DQ_DATA_DIR/cache/account-market/<NAME>.sqlite3`（首次真实访问惰性创建，可被现有缓存清理命令删除），固定创建时最新完整收盘交易日为研究截止日 `anchor_date`；晚于截止日的请求明确报错（重新采集用新名称），同一名称不无声覆盖已验证行情（数值/成员/观测状态冲突或陈旧截短响应会显式报错并保留旧视图；日K 已观测请求窗口按冻结视图分档，后续扩大补采不会改变此前窗口切片/首根口径），`--market-cache ""` 按非法名称拒绝而不静默走普通模式。`--market-cache-only` 只读、不联网/不写缓存，未知覆盖缺口与未验证边界外缺日K明确失败（不会当作停牌）。缓存不消费 `stock_daily` / 旧雪球/旧换手率数据，不改变普通账户回测、Web 或 `buy`/`sell`。语义与统计字段见 [trading](docs/agent/trading.md)。
 
 ### 数据与存储
 

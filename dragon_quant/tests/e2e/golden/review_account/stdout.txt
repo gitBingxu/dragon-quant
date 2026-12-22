@@ -1,4 +1,4 @@
-账户级回测 [v2] dragon_pullback_daily
+账户级回测 [v2] builtin:bs_optimized
 区间: 2026-09-04 ~ 2026-09-08
 初始资金: 100000.00
 最终权益: 99495.20

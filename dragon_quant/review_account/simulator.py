@@ -31,6 +31,10 @@ def annotate_post_exit(positions: list[ClosedPosition], data: MarketData) -> Non
         try:
             history = data.daily(code, min(p.exit_date for p in items))
         except Exception as exc:
+            # 命名缓存未知覆盖缺口/损坏/冲突必须显式终止，不得静默降级为 None。
+            from dragon_quant.review_account.market_cache_store import MarketCacheError
+            if isinstance(exc, MarketCacheError):
+                raise
             logger.warning("清仓后窗口指标补算失败（日K不可用）code=%s: %s", code, exc)
         for p in items:
             stats = {"post_exit_max_return": None, "post_exit_max_drawdown": None,

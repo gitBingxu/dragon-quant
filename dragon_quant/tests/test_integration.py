@@ -55,8 +55,10 @@ class _DropData(FakeData):
 
 class TestLiveTradeIntegration(IntegrationBase):
     def test_buy_end_to_end_records_signal(self):
+        # 夹具平盘 MA5：显式旧买点口径（当前唯一内建默认另测）。
+        cfg = StrategyConfig(require_rising_ma5=False)
         with patch("dragon_quant.infra.assets.dragons_mirror.get_dragons_by_date", return_value=[CAND]):
-            result = LiveTrader(StrategyConfig(), source="v2", data=FakeData()).buy(DAY, "10:00")
+            result = LiveTrader(cfg, source="v2", data=FakeData()).buy(DAY, "10:00")
         self.assertEqual(result["action"], "buy")
         self.assertEqual([b["code"] for b in result["buys"]], [CAND["code"]])
         self.assertEqual([s["code"] for s in signal_storage.list_open_signals(source="v2")], [CAND["code"]])
@@ -107,8 +109,10 @@ class TestReviewAccountIntegration(IntegrationBase):
         self.assertEqual(rows[0]["post_exit_window_days"], 2)
 
     def test_entry_stats_win_rate_matches_simulator_result(self):
+        # 历史 golden 成交数/权益：显式旧买点口径（当前唯一内建默认另测）。
+        cfg = StrategyConfig(require_rising_ma5=False)
         with patch("dragon_quant.infra.assets.dragons_mirror.get_dragons_by_date", return_value=[CAND]):
-            result = AccountSimulator(StrategyConfig(), data=_DropData()).run(
+            result = AccountSimulator(cfg, data=_DropData()).run(
                 "2026-09-04", "2026-09-08")
         stats = entry_reason_stats([p.__dict__ for p in result["positions"]],
                                    result["initial_cash"])

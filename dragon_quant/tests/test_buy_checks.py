@@ -15,6 +15,15 @@ from dragon_quant.review_account.strategy.main import (
 from dragon_quant.tests.test_review_account import CAND, DAY, bars, history, row
 from dragon_quant.tests.test_review_account_timing import _dragon_hist, _make_hist
 
+
+def _legacy_cfg(**overrides):
+    """夹具按旧买点口径（平盘 MA5）：显式固定 require_rising_ma5=False。
+
+    当前唯一内建默认（require_rising_ma5=True）由 test_bs_optimized_strategy 覆盖。
+    """
+    overrides.setdefault("require_rising_ma5", False)
+    return StrategyConfig(**overrides)
+
 MA5 = BUY_SIGNAL_MA5_PULLBACK
 STRONG = BUY_SIGNAL_OPEN_TURN_STRONG
 DIVERGENCE = BUY_SIGNAL_DIVERGENCE_BREAK
@@ -33,7 +42,7 @@ def _one_word_hist():
 
 class TestBuyCheckStatuses(unittest.TestCase):
     def test_ma5_check_failed_at_open_then_window_closed(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         r = row(price=10.9)
         checks = _checks(explain_buy_candidate(CAND, r, cfg, r["prev_row"]))
         self.assertEqual(checks[MA5]["status"], "failed")
@@ -44,7 +53,7 @@ class TestBuyCheckStatuses(unittest.TestCase):
         self.assertEqual(checks[MA5]["status"], "window_closed")
 
     def test_turn_strong_pending_at_open_then_failed_at_first_bar(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         opening = row(price=10.5)
         checks = _checks(explain_buy_candidate(
             CAND, opening, cfg, opening["prev_row"], None, opening["intraday_bars"]))
@@ -58,7 +67,7 @@ class TestBuyCheckStatuses(unittest.TestCase):
         self.assertIn("换手", checks[STRONG]["reason"])
 
     def test_divergence_pending_then_passes_then_fails(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         hist = _one_word_hist()
         b2 = bars(price=10.9)[:2]
         r2 = row(phase="bar", price=10.9, timestamp=at(DAY, "09:40"), known=b2)
@@ -82,7 +91,7 @@ class TestBuyCheckStatuses(unittest.TestCase):
         self.assertIn("跌破昨收", checks[DIVERGENCE]["reason"])
 
     def test_divergence_window_uses_configured_bars(self):
-        cfg = StrategyConfig(divergence_confirm_bars=4)
+        cfg = _legacy_cfg(divergence_confirm_bars=4)
         hist = _one_word_hist()
         b4 = bars(price=10.9)[:4]
         r = row(phase="bar", price=10.9, timestamp=b4[-1].timestamp, known=b4)
@@ -90,7 +99,7 @@ class TestBuyCheckStatuses(unittest.TestCase):
         self.assertIn("09:50 前4根5分钟K", checks[DIVERGENCE]["window"])
 
     def test_divergence_reason_identical_at_later_frames(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         hist = _one_word_hist()
         b6 = bars(price=10.9)[:6]
         r10 = row(phase="bar", price=10.9, timestamp=at(DAY, "10:00"), known=b6)
@@ -104,7 +113,7 @@ class TestBuyCheckStatuses(unittest.TestCase):
         self.assertEqual(c10["reason"], c55["reason"])
 
     def test_dragon_comeback_reason_reports_pullback_days(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         hist = _make_hist(
             [(7.0, 6.9, 200, 0.0, False)] * 14
             + [(8.0, 7.3, 250, 10.0, True), (9.0, 8.0, 280, 11.1, True)])
@@ -115,7 +124,7 @@ class TestBuyCheckStatuses(unittest.TestCase):
         self.assertIn("回调天数0 < 3", checks[DRAGON]["reason"])
 
     def test_dragon_comeback_passes_by_default(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         self.assertTrue(cfg.dragon_comeback_enabled)
         r = row(price=10.9)
         detail = explain_buy_candidate(CAND, r, cfg, r["prev_row"], _dragon_hist())
@@ -127,7 +136,7 @@ class TestBuyCheckStatuses(unittest.TestCase):
 
 class TestBuyCheckSameSource(unittest.TestCase):
     def test_checks_pass_iff_actual_signal(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         cases = []
 
         r = row()
@@ -157,7 +166,7 @@ class TestBuyCheckSameSource(unittest.TestCase):
                 self.assertEqual(sum(1 for c in checks.values() if c["selected"]), 1)
 
     def test_selected_requires_passed_status(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         r = row(price=10.5)  # ① 未通过，② 待确认
         checks = explain_buy_checks(CAND, r, cfg, r["prev_row"], None, [],
                                     selected_rule=STRONG)
@@ -172,35 +181,35 @@ class TestBuyCheckEarlyExit(unittest.TestCase):
         self.assertFalse(any(c["selected"] for c in detail["checks"]))
 
     def test_sentiment_ban_is_skipped(self):
-        cfg = StrategyConfig(sentiment_ban_enabled=True)
+        cfg = _legacy_cfg(sentiment_ban_enabled=True)
         r = row()
         detail = explain_buy_candidate(CAND, r, cfg, r["prev_row"], sentiment_pct=0.0)
         self.assertEqual(detail["reason_code"], "sentiment_ban")
         self._assert_all(detail, "skipped")
 
     def test_score_too_low_is_skipped(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         r = row()
         detail = explain_buy_candidate({**CAND, "composite_score": 40}, r, cfg, r["prev_row"])
         self.assertEqual(detail["reason_code"], "score_too_low")
         self._assert_all(detail, "skipped")
 
     def test_not_true_dragon_is_skipped(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         r = row()
         detail = explain_buy_candidate({**CAND, "is_true_dragon": False}, r, cfg, r["prev_row"])
         self.assertEqual(detail["reason_code"], "not_true_dragon")
         self._assert_all(detail, "skipped")
 
     def test_missing_kline_is_unavailable(self):
-        detail = explain_buy_candidate(CAND, None, StrategyConfig())
+        detail = explain_buy_candidate(CAND, None, _legacy_cfg())
         self.assertEqual(detail["reason_code"], "missing_kline")
         self._assert_all(detail, "unavailable")
         self.assertIsNone(detail["observed_at"])
         self.assertIsNone(detail["phase"])
 
     def test_auction_veto_keeps_shape_and_selected(self):
-        cfg = StrategyConfig(auction_veto_enabled=True)
+        cfg = _legacy_cfg(auction_veto_enabled=True)
         cand = {**CAND, "entry_priority": {"auction": {
             "state": False, "loaded": True, "reject_reason": "竞价弱",
             "strength": 20, "level": "弱"}}}
@@ -212,7 +221,7 @@ class TestBuyCheckEarlyExit(unittest.TestCase):
         self.assertTrue(checks[MA5]["selected"])
 
     def test_daily_fallback_marks_intraday_rules_unavailable(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         r = build_daily_row(history("2026-09-09"), DAY, "late", at(DAY, "15:00"))
         checks = {c["rule"]: c for c in explain_buy_checks(
             CAND, r, cfg, r["prev_row"], r["hist_rows"], r["intraday_bars"])}
@@ -224,7 +233,7 @@ class TestBuyCheckEarlyExit(unittest.TestCase):
 class TestBuyCheckDetails(unittest.TestCase):
     def test_checks_json_serializable_and_framed(self):
         r = row()
-        detail = explain_buy_candidate(CAND, r, StrategyConfig(), r["prev_row"])
+        detail = explain_buy_candidate(CAND, r, _legacy_cfg(), r["prev_row"])
         json.dumps(detail, ensure_ascii=False, allow_nan=False)
         self.assertEqual(detail["observed_at"], r["observed_at"])
         self.assertEqual(detail["phase"], r["phase"])
@@ -233,7 +242,7 @@ class TestBuyCheckDetails(unittest.TestCase):
                                           "selected", "reason"})
 
     def test_late_frame_reason_is_not_fallback(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         r = row(phase="late", price=10.9, timestamp=at(DAY, "14:55"),
                 known=bars(price=10.9))
         detail = explain_buy_candidate(CAND, r, cfg, r["prev_row"], None, r["intraday_bars"])
@@ -242,7 +251,7 @@ class TestBuyCheckDetails(unittest.TestCase):
         self.assertNotEqual(detail["reason_text"], "当前已知数据未触发买点")
 
     def test_signal_payload_keys_preserved(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         b1 = bars(price=10.5, turnover=0.6)[:1]
         r = row(phase="bar", price=10.5, timestamp=at(DAY, "09:35"), known=b1)
         sig = evaluate_buy(CAND, r, cfg, r["prev_row"], None, b1)
@@ -258,7 +267,7 @@ class TestBuyCheckDetails(unittest.TestCase):
         self.assertEqual(sig["signal"]["board_count"], 2)
 
     def test_rule_exception_degrades_single_check(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         r = row(price=10.9)
         r["prev_row"] = {**r["prev_row"], "ma5": "bad"}  # 触发 ① 类型异常
         checks = {c["rule"]: c for c in explain_buy_checks(CAND, r, cfg, r["prev_row"])}
@@ -269,7 +278,7 @@ class TestBuyCheckDetails(unittest.TestCase):
 
 class TestEngineChecks(unittest.TestCase):
     def test_already_holding_detail_has_checks(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         acc = AccountState(100000)
         engine = SignalEngine(cfg, positions=[], held_codes={"600001"},
                               account=acc, evaluate_sells=False)
@@ -279,7 +288,7 @@ class TestEngineChecks(unittest.TestCase):
         self.assertEqual(len(detail["checks"]), 4)
 
     def test_event_gate_emits_skipped_checks(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         acc = AccountState(100000)
         acc.sold_today = True
         engine = SignalEngine(cfg, positions=[], account=acc, evaluate_sells=False)
@@ -290,7 +299,7 @@ class TestEngineChecks(unittest.TestCase):
         self.assertEqual({c["status"] for c in detail["checks"]}, {"skipped"})
 
     def test_event_gate_keeps_held_as_already_holding(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         acc = AccountState(100000)
         acc.sold_today = True
         engine = SignalEngine(cfg, positions=[], held_codes={"600001"},
@@ -301,7 +310,7 @@ class TestEngineChecks(unittest.TestCase):
         self.assertNotEqual({c["status"] for c in detail["checks"]}, {"skipped"})
 
     def test_passed_but_unfilled_keeps_checks(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         engine = SignalEngine(cfg, evaluate_sells=False)
         engine.step(MarketEvent(at(DAY, "09:30"), "open", {"600001": row()}, [CAND]))
         self.assertEqual(len(engine.pending), 1)
@@ -315,7 +324,7 @@ class TestEngineChecks(unittest.TestCase):
         self.assertTrue(detail["checks"][0]["selected"])
 
     def test_budget_insufficient_keeps_checks(self):
-        cfg = StrategyConfig(initial_cash=1)
+        cfg = _legacy_cfg(initial_cash=1)
         engine = SignalEngine(cfg, evaluate_sells=False)
         engine.step(MarketEvent(at(DAY, "09:30"), "open", {"600001": row()}, [CAND]))
         fill = build_row(history(DAY), DAY, 10, [], at(DAY, "09:30") + 1,
@@ -336,7 +345,7 @@ class TestEngineChecks(unittest.TestCase):
         self.assertEqual(detail["reason_code"], "buy_pending_unfilled")
 
     def test_trading_engine_detail_helpers_include_checks(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         engine = TradingEngine(cfg, AccountState(100000))
         sig = evaluate_buy(CAND, row(), cfg, row()["prev_row"])
         ranked = engine._ranked_out_detail(CAND, sig, 2, cfg, row=row())
@@ -353,7 +362,7 @@ class TestRuleGuards(unittest.TestCase):
 
     def _strong_reason(self, r, bars_):
         return _checks(explain_buy_checks(
-            CAND, r, StrategyConfig(), r["prev_row"], None, bars_))[STRONG]["reason"]
+            CAND, r, _legacy_cfg(), r["prev_row"], None, bars_))[STRONG]["reason"]
 
     def test_turn_strong_guard_reasons(self):
         b = bars(price=10.5, turnover=0.2)[:1]
@@ -372,7 +381,7 @@ class TestRuleGuards(unittest.TestCase):
 
     def _div_reason(self, r, hist, bars_):
         return _checks(explain_buy_checks(
-            CAND, r, StrategyConfig(), r["prev_row"], hist, bars_))[DIVERGENCE]["reason"]
+            CAND, r, _legacy_cfg(), r["prev_row"], hist, bars_))[DIVERGENCE]["reason"]
 
     def test_divergence_guard_reasons(self):
         b6 = bars(price=10.9)[:6]
@@ -396,7 +405,7 @@ class TestBuySignalGolden(unittest.TestCase):
     """重构前后同一输入必须产出同一买点（AC10 的独立护栏）。"""
 
     def test_golden_matrix(self):
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         hist = _one_word_hist()
         b1s = bars(price=10.5, turnover=0.6)[:1]
         b1w = bars(price=10.5, turnover=0.2)[:1]
@@ -415,7 +424,7 @@ class TestBuySignalGolden(unittest.TestCase):
              hist, b6, cfg, DIVERGENCE),
             ("dragon", CAND, row(price=10.9), _dragon_hist(), None, cfg, DRAGON),
             ("dragon_disabled", CAND, row(price=10.9), _dragon_hist(), None,
-             StrategyConfig(dragon_comeback_enabled=False), None),
+             _legacy_cfg(dragon_comeback_enabled=False), None),
         ]
         for name, cand, r, h, ib, c, expected in cases:
             with self.subTest(name=name):
@@ -429,7 +438,7 @@ class TestReviewEligiblePreconditions(unittest.TestCase):
     def test_review_eligible_skips_legacy_identity_and_min_score(self):
         cand = {**CAND, "is_true_dragon": False, "composite_score": 0.0,
                 "review_pool": True, "review_eligible": True}
-        cfg = StrategyConfig(min_score=90)
+        cfg = _legacy_cfg(min_score=90)
         r = row()
         signal = evaluate_buy(cand, r, cfg, r["prev_row"])
         self.assertIsNotNone(signal)
@@ -440,7 +449,7 @@ class TestReviewEligiblePreconditions(unittest.TestCase):
 
         cand = {**CAND, "review_pool": True, "review_eligible": False,
                 "composite_score": 99.0, "is_true_dragon": True}
-        cfg = StrategyConfig()
+        cfg = _legacy_cfg()
         r = row()
         with self.assertRaises(BuyRejected) as ctx:
             evaluate_buy(cand, r, cfg, r["prev_row"])
@@ -451,7 +460,7 @@ class TestReviewEligiblePreconditions(unittest.TestCase):
         self.assertEqual({c["status"] for c in detail["checks"]}, {"skipped"})
 
     def test_legacy_candidate_still_uses_identity_and_score(self):
-        cfg = StrategyConfig(min_score=90)
+        cfg = _legacy_cfg(min_score=90)
         r = row()
         self.assertIsNone(evaluate_buy(
             {**CAND, "composite_score": 50.0}, r, cfg, r["prev_row"]))

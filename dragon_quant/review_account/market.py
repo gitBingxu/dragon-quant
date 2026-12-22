@@ -99,6 +99,26 @@ class DataCoverageError(ValueError):
     pass
 
 
+def bar_is_valid(bar: KBar) -> bool:
+    """单根 KBar 的基础数值/OHLC 校验（交易与缓存共用同一口径）。"""
+    if not isinstance(bar, KBar):
+        return False
+    if not isinstance(bar.timestamp, int) or isinstance(bar.timestamp, bool) or bar.timestamp <= 0:
+        return False
+    values = (bar.open, bar.high, bar.low, bar.close, bar.volume, bar.amount,
+              bar.chg, bar.pct, bar.turnover)
+    try:
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                   and math.isfinite(float(v)) for v in values):
+            return False
+        return (float(bar.low) > 0
+                and float(bar.low) <= min(float(bar.open), float(bar.close))
+                <= max(float(bar.open), float(bar.close)) <= float(bar.high)
+                and float(bar.volume) >= 0 and float(bar.amount) >= 0)
+    except (TypeError, ValueError):
+        return False
+
+
 def at(day: str, clock: str) -> int:
     return int(datetime.fromisoformat(f"{day}T{clock}").replace(tzinfo=SHANGHAI).timestamp() * 1000)
 
@@ -472,10 +492,8 @@ def validate_bars(bars: list[KBar], day: str, until: int | None = None) -> list[
             f"{day} 5分钟K不完整或时间戳不匹配: 需要{len(expected)}根，"
             f"得到{len(selected)}根；缺失{','.join(missing)}")
     for b in selected:
-        if not (all(math.isfinite(v) for v in (b.open, b.high, b.low, b.close, b.volume, b.amount))
-                and 0 < b.low <= min(b.open, b.close) <= max(b.open, b.close) <= b.high
-                and b.volume >= 0 and b.amount >= 0):
-            raise DataCoverageError(f"{day} 5分钟K包含无效OHLC或量额")
+        if not bar_is_valid(b):
+            raise DataCoverageError(f"{day} 5分钟K包含无效OHLC/量额/换手率或时间戳")
     return selected
 
 

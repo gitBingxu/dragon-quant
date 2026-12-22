@@ -26,9 +26,9 @@ def test_list_and_current(tmp_path):
     assert listing.status_code == 200
     data = listing.json()
     ids = [item["id"] for item in data["strategies"]]
-    assert ids == ["builtin:dragon_pullback_daily",
+    assert ids == ["builtin:bs_optimized",
                    "user:example_momentum", "user:example_meanrev"]
-    assert data["current"] == "builtin:dragon_pullback_daily"
+    assert data["current"] == "builtin:bs_optimized"
     # 页面展示的是有效参数值（默认值），不是 schema 本身。
     momentum = next(item for item in data["strategies"]
                     if item["id"] == "user:example_momentum")
@@ -39,12 +39,13 @@ def test_list_and_current(tmp_path):
     assert spec["unit"] == "%"
     assert isinstance(spec["help"], str) and spec["help"]
     builtin = next(item for item in data["strategies"]
-                   if item["id"] == "builtin:dragon_pullback_daily")
+                   if item["id"] == "builtin:bs_optimized")
     assert builtin["parameters"]["max_hold_days"]["label"] == "最大持有天数"
     assert builtin["parameters"]["take_profit_pct"]["help"]
+    assert builtin["effective_parameters"]["require_rising_ma5"] is True
 
     current = client.get("/api/strategies/current")
-    assert current.json()["strategy_id"] == "builtin:dragon_pullback_daily"
+    assert current.json()["strategy_id"] == "builtin:bs_optimized"
 
 
 def test_list_uninitialized_workspace_falls_back_to_builtin_read_only(tmp_path):
@@ -60,11 +61,10 @@ def test_list_uninitialized_workspace_falls_back_to_builtin_read_only(tmp_path):
     assert data["workspace"] is None
     assert data["workspace_id"] is None
     assert data["revision"] is None
-    assert data["current"] == "builtin:dragon_pullback_daily"
-    assert [item["id"] for item in data["strategies"]] == [
-        "builtin:dragon_pullback_daily"]
+    assert data["current"] == "builtin:bs_optimized"
+    assert [item["id"] for item in data["strategies"]] == ["builtin:bs_optimized"]
     builtin = data["strategies"][0]
-    assert builtin["id"] == "builtin:dragon_pullback_daily"
+    assert builtin["id"] == "builtin:bs_optimized"
     assert builtin["current"] is True
 
     current = client.get("/api/strategies/current")
@@ -73,7 +73,7 @@ def test_list_uninitialized_workspace_falls_back_to_builtin_read_only(tmp_path):
         "workspace": None,
         "workspace_id": None,
         "revision": None,
-        "strategy_id": "builtin:dragon_pullback_daily",
+        "strategy_id": "builtin:bs_optimized",
         "parameters": {},
     }
 
@@ -126,6 +126,58 @@ def test_unknown_strategy_is_400(tmp_path):
                            json={"strategy_id": "user:nope"})
     assert response.status_code == 400
     assert "未知策略" in response.json()["error"]
+
+
+def test_retired_builtin_selection_is_400_with_replacement(tmp_path):
+    client, root = _client(tmp_path)
+    for retired in ("builtin:dragon_pullback_daily", "dragon_pullback_daily"):
+        response = client.post("/api/strategies/selection",
+                               json={"strategy_id": retired})
+        assert response.status_code == 400
+        assert "退役" in response.json()["error"]
+        assert "builtin:bs_optimized" in response.json()["error"]
+    assert workspace_main.current_selection(str(root))["strategy_id"] == \
+        config.BUILTIN_STRATEGY_ID
+
+
+def test_account_run_without_strategy_or_workspace_uses_sole_builtin_default(tmp_path):
+    from web_ui.backend.deps import account_repository, run_account_backtest
+
+    captured = {}
+
+    class _Account:
+        def get_review_account_run(self, run_id):
+            return {"id": run_id}
+
+    def sentinel(**kwargs):
+        captured.update(kwargs)
+        return {"run_id": 9}
+
+    app = create_app(DashboardSettings(workspace_path=str(tmp_path / "missing")))
+    app.dependency_overrides[run_account_backtest] = lambda: sentinel
+    app.dependency_overrides[account_repository] = lambda: _Account()
+    client = TestClient(app, base_url="http://localhost")
+    body = {"date_from": "2026-11-02", "date_to": "2026-11-06"}
+    response = client.post("/api/account/runs", json=body)
+    assert response.status_code == 201, response.text
+    assert captured["strategy_name"] == "builtin:bs_optimized"
+    assert "selection" not in captured  # 无选择 → service 默认唯一内建 profile
+
+    retired = client.post("/api/account/runs",
+                          json={**body, "strategy_id": "builtin:dragon_pullback_daily"})
+    assert retired.status_code == 400
+    assert "退役" in retired.json()["error"]
+
+    # 旧 payload 裸名兼容映射到唯一内建；显式退役 canonical 旧 ID 仍拒绝。
+    bare = client.post("/api/account/runs",
+                       json={**body, "strategy_name": "dragon_pullback_daily"})
+    assert bare.status_code == 201, bare.text
+    assert captured["strategy_name"] == "builtin:bs_optimized"
+    retired_name = client.post(
+        "/api/account/runs",
+        json={**body, "strategy_name": "builtin:dragon_pullback_daily"})
+    assert retired_name.status_code == 400
+    assert "退役" in retired_name.json()["error"]
 
 
 def test_cross_site_origin_rejected(tmp_path):

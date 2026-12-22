@@ -189,9 +189,18 @@ def create_account_run(payload: dict, *, default_source: str,
     source = normalize_source_value(
         str(payload.get("source") or default_source or "v2")
     )
-    strategy_name = str(payload.get("strategy_name") or "dragon_pullback_daily").strip()
-    if not strategy_name:
-        strategy_name = "dragon_pullback_daily"
+    from dragon_quant.workspace.config import (
+        BUILTIN_STRATEGY_ID, LEGACY_BUILTIN_STRATEGY_IDS,
+        LEGACY_STRATEGY_NAME, retired_strategy_message,
+    )
+
+    strategy_name = str(payload.get("strategy_name") or "").strip()
+    if not strategy_name or strategy_name == LEGACY_STRATEGY_NAME:
+        # 旧 payload 的空名/旧裸名只做兼容映射到唯一内建策略（绝不执行旧策略）。
+        strategy_name = BUILTIN_STRATEGY_ID
+    elif strategy_name in LEGACY_BUILTIN_STRATEGY_IDS:
+        # 显式退役 canonical 旧 ID 必须明确拒绝。
+        raise ValueError(retired_strategy_message(strategy_name))
 
     display_name = str(payload.get("name") or payload.get("display_name") or "").strip()
     if not display_name:

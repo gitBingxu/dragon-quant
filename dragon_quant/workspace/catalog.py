@@ -5,7 +5,8 @@
 - 清单只读 ``strategy.json`` 元数据；``list`` / ``-h`` / 普通查询**绝不导入**
   用户模块，也不创建存储；
 - 用户策略 ID 固定 ``user:<slug>``，且与所在目录名一致；
-- 内建策略目录只列**实际存在**的实现（当前仅 ``builtin:dragon_pullback_daily``）；
+- 内建策略目录只列**实际存在**的实现：唯一内建 ``builtin:bs_optimized``
+  （复用同一规则 Adapter，默认参数由 ``StrategyConfig`` 承载）；退役旧 ID 显式拒绝；
 - 重名、SDK 版本不兼容、非法字段在此处明确失败，不做静默降级。
 """
 
@@ -20,48 +21,11 @@ from typing import Optional
 from dragon_quant.strategy_sdk import SDK_VERSION
 from dragon_quant.workspace.config import (
     BUILTIN_STRATEGY_ID,
+    BUILTIN_STRATEGY_IDS,
     WorkspaceConfig,
     WorkspaceError,
+    retired_strategy_message,
 )
-
-#: 内建策略的展示元数据。参数 schema 只列常用可覆盖项（权威默认值仍在 StrategyConfig）。
-BUILTIN_DESCRIPTOR = {
-    "id": BUILTIN_STRATEGY_ID,
-    "label": "龙头回踩日线（内建）",
-    "description": "项目内建的四类买点 + 十条卖出规则（五维候选池）。",
-    "sdk_version": SDK_VERSION,
-    "source": "builtin",
-    "entrypoint": "",
-    "parameters": {
-        "min_score": {
-            "type": "number", "default": 50.0, "label": "最低综合分",
-            "help": "低于该分数的候选不进入常规买入判断", "unit": "分", "step": 0.1,
-        },
-        "max_open_gap": {
-            "type": "number", "default": 7.0, "label": "最高开盘涨幅",
-            "help": "开盘涨幅超过该值时不再追入", "unit": "%", "step": 0.1,
-        },
-        "stop_loss_pct": {
-            "type": "number", "default": -5.0, "label": "常规止损线",
-            "help": "持仓亏损达到该幅度时执行硬止损（负数）", "unit": "%", "step": 0.1,
-        },
-        "take_profit_pct": {
-            "type": "number", "default": 12.0, "label": "止盈参考值",
-            "help": "兼容/参考参数；当前内建实现不直接读取该值，实际止盈由卖出链规则决定",
-            "unit": "%", "step": 0.1,
-        },
-        "max_hold_days": {
-            "type": "int", "default": 5, "label": "最大持有天数",
-            "help": "到期仍未退出则触发时间止损（封板豁免）", "unit": "天", "step": 1,
-        },
-        "max_positions": {
-            "type": "int", "default": 5, "label": "最大同时持仓",
-            "help": "限制账户同时持有的股票数量", "unit": "只", "step": 1,
-        },
-    },
-    "required_factors": [],
-    "data_requirements": ["1d", "5m"],
-}
 
 _PARAM_TYPES = {"number", "int", "bool", "string"}
 
@@ -101,8 +65,29 @@ class StrategyDescriptor:
         }
 
 
-def builtin_descriptor() -> StrategyDescriptor:
-    return StrategyDescriptor(**BUILTIN_DESCRIPTOR)
+def _builtin_payload() -> dict:
+    """唯一内建策略的展示元数据（延迟 import，避免 workspace ↔ strategy 循环）。"""
+    from dragon_quant.review_account.strategy.bs_optimized import descriptor_payload
+
+    return descriptor_payload()
+
+
+def builtin_descriptor(strategy_id: str = BUILTIN_STRATEGY_ID) -> StrategyDescriptor:
+    """按内建 ID 构造 descriptor；退役旧 ID 给出明确替换建议，其余未知 ID 拒绝。"""
+    message = retired_strategy_message(strategy_id)
+    if message:
+        raise WorkspaceError(message)
+    if strategy_id != BUILTIN_STRATEGY_ID:
+        raise WorkspaceError(
+            f"未知内建策略：{strategy_id}；可用策略：{', '.join(BUILTIN_STRATEGY_IDS)}")
+    payload = _builtin_payload()
+    payload["sdk_version"] = SDK_VERSION
+    return StrategyDescriptor(**payload)
+
+
+def builtin_descriptors() -> list[StrategyDescriptor]:
+    """全部内建策略 descriptor（当前唯一：``builtin:bs_optimized``）。"""
+    return [builtin_descriptor(strategy_id) for strategy_id in BUILTIN_STRATEGY_IDS]
 
 
 def _is_number(value: object) -> bool:
@@ -261,7 +246,7 @@ def user_descriptors(config: WorkspaceConfig) -> list[StrategyDescriptor]:
 
 def list_descriptors(config: Optional[WorkspaceConfig]) -> list[StrategyDescriptor]:
     """内建 + 用户策略（按 ID 排序，内建在前）。"""
-    descriptors = [builtin_descriptor()]
+    descriptors = list(builtin_descriptors())
     if config is not None:
         descriptors.extend(user_descriptors(config))
     # 重名检测：用户不得覆盖内建或彼此覆盖。
@@ -275,7 +260,10 @@ def list_descriptors(config: Optional[WorkspaceConfig]) -> list[StrategyDescript
 
 
 def find_descriptor(config: Optional[WorkspaceConfig], strategy_id: str) -> StrategyDescriptor:
-    """按 ID 解析 descriptor；未知或存在校验错误的策略带原因失败。"""
+    """按 ID 解析 descriptor；退役/未知或存在校验错误的策略带原因失败。"""
+    message = retired_strategy_message(strategy_id)
+    if message:
+        raise WorkspaceError(message)
     for desc in list_descriptors(config):
         if desc.id == strategy_id:
             if desc.errors:

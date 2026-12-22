@@ -19,9 +19,9 @@ def test_init_creates_two_templates_and_builtin(tmp_path):
     root = _init(tmp_path)
     data = main.list_strategies(str(root))
     ids = [item["id"] for item in data["strategies"]]
-    assert ids == ["builtin:dragon_pullback_daily",
+    assert ids == ["builtin:bs_optimized",
                    "user:example_momentum", "user:example_meanrev"]
-    assert data["current"] == config.BUILTIN_STRATEGY_ID
+    assert data["current"] == config.BUILTIN_STRATEGY_ID == "builtin:bs_optimized"
     assert (root / "AGENTS.md").is_file()
     assert (root / "strategies" / "example_momentum" / "strategy.py").is_file()
 
@@ -76,7 +76,7 @@ def test_unknown_strategy_lists_known_ids(tmp_path):
     with pytest.raises(config.WorkspaceError) as exc:
         main.resolve_selection(str(root), "user:nope")
     assert "未知策略" in str(exc.value)
-    assert "builtin:dragon_pullback_daily" in str(exc.value)
+    assert "builtin:bs_optimized" in str(exc.value)
 
 
 def test_workspace_id_mismatch_rejected(tmp_path):

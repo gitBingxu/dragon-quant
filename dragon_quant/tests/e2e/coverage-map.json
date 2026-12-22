@@ -209,6 +209,8 @@
           "--from",
           "--help",
           "--json",
+          "--market-cache",
+          "--market-cache-only",
           "--no-browser",
           "--port",
           "--source",
@@ -1449,7 +1451,8 @@
       "strategy list": {
         "tests": [
           "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws1_init_list_validate_and_use",
-          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws4_list_without_workspace_shows_builtin_only"
+          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws4_list_without_workspace_shows_builtin_only",
+          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws7_retired_builtin_rejected_and_legacy_saved_selection_maps_on_read"
         ],
         "notes": "workspace/strategy 新命令：隔离沙箱真实子进程。"
       },
@@ -1462,14 +1465,16 @@
       "strategy use": {
         "tests": [
           "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws1_init_list_validate_and_use",
-          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws5_unknown_strategy_use_fails_without_partial_write"
+          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws5_unknown_strategy_use_fails_without_partial_write",
+          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws7_retired_builtin_rejected_and_legacy_saved_selection_maps_on_read"
         ],
         "notes": "workspace/strategy 新命令：隔离沙箱真实子进程。"
       },
       "strategy validate": {
         "tests": [
           "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws1_init_list_validate_and_use",
-          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws2_list_never_imports_user_code"
+          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws2_list_never_imports_user_code",
+          "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws7_retired_builtin_rejected_and_legacy_saved_selection_maps_on_read"
         ],
         "notes": "workspace/strategy 新命令：隔离沙箱真实子进程。"
       }

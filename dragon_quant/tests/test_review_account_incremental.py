@@ -478,10 +478,14 @@ class TestChainEqualsFull(_IncrementalBase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+        # 平盘 MA5 夹具：显式固定旧买点口径，保证增量期真实成交令 oracle 成立。
+        legacy_params = {"require_rising_ma5": False}
         full = run_review_account("2026-09-04", "2026-09-11", verbose=False,
-                                  display_name="全量")
+                                  display_name="全量",
+                                  strategy_params=legacy_params)
         base = run_review_account("2026-09-04", BASE_TO, verbose=False,
-                                  display_name="基准")
+                                  display_name="基准",
+                                  strategy_params=legacy_params)
         incremental = run_incremental_review_account(base["run_id"], verbose=False)
 
         inc_snapshots = [s for s in account_store.query_review_account_snapshots(

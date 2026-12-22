@@ -81,7 +81,7 @@ SPECS = [
   "schema_version": 1,
   "workspace_id": "ws_0123456789ab",
   "revision": 2,
-  "selected_strategy_id": "builtin:dragon_pullback_daily",
+  "selected_strategy_id": "builtin:bs_optimized",
   "selected_parameters": {},
   "strategies": ["strategies/example_momentum/strategy.json"],
   "factors": ["factors/prep_review.py"]

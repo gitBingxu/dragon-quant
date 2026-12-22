@@ -171,3 +171,22 @@ stateDiagram-v2
 
 - `sentiment.position_pct` 仍是情绪启发式结果，同时作为市场**总建仓预算上限**：`prep` 编排在独立单票 sizing 后统一缩减，`0` 时无正单票推荐（`market_budget_zero`），`null` 时正候选 `unknown`/`market_budget_unknown`，正预算下合计 ≤ 上限且余量不强行分配；`buy`/`review-account` 消费的候选与 `strategy_context` 同源。`config_version` 升为 `review_baseline_v2`，旧快照默认不可比。
 - T+1 反馈优先真实 09:25 opening print 额比（`opening_amount_ratio`），量比未知但独立失效仍 `invalidated`；gap 低且未失效 `weakened`；gap 达标且无独立负条件但量比未知 → `unknown`（`opening_ratio_unknown`），不默认 weakened。日K价基未知/QFQ 时真实开盘不与旧前收混算：优先 `official_prev_close`，否则 gap 未知（`prev_close_basis_unknown`）并降级 `daily_price_basis_unknown`。既有阈值与动作映射不变。
+
+## 唯一内建策略：`builtin:bs_optimized`（2026-12-22 退役旧 ID）
+
+- 内建策略只剩这一个身份，也是未显式选择时的默认；`StrategyConfig` 是默认参数单一真值
+  （`strategy_name=builtin:bs_optimized`、`require_rising_ma5=True`）。实现仍由
+  `BuiltinStrategyRuntime` Adapter 复用同一 `evaluate_buy`/`evaluate_sell`/撮合/费用/仓位，
+  `strategy/bs_optimized.py` 只保留展示元数据，不再持有第二份默认 profile。
+- 默认参数覆盖：`require_rising_ma5=True`（MA5 回踩/弱转强买点要求
+  `prev_row["ma5"] > row["previous_ma5"]`，均为 T-1 及更早已完成日K，PIT 安全；不满足时只跳过
+  该候选，同日后排候选仍可参与排序）；显式 `--config`/保存/显式参数仍可覆盖。
+- 身份与冻结：`service._build_strategy_runtime` 对内建（含无显式选择）冻结**本次实际生效 cfg**
+  （`strategy_ref.params` / `params_hash` 与 `strategy_params_json` 一致），`runtime.strategy_id`
+  取自冻结引用，入仓 `strategy_ref` 冻结该身份，退出/增量按冻结引用解析；内建引用也校验
+  `params` 与 `params_hash` 自洽。
+- 退役兼容：旧 `builtin:dragon_pullback_daily`（含裸名）显式用于新选择/回测明确拒绝；旧保存
+  workspace 选择读时映射到新默认（不写盘、不沿用旧保存参数）；旧冻结引用/历史记录保留原身份与
+  参数，重建旧配置缺 `require_rising_ma5` 时按旧默认 `False`；无 `strategy_ref` 的旧仓仍用旧退出
+  规则与历史身份。
+- 方案与实测：`docs/solutions/2026-12-21-bs-strategy-optimization.md`（§8 退役记录）。

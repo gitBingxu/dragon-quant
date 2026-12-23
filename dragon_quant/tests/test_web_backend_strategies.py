@@ -351,6 +351,9 @@ def test_http_account_run_executes_user_strategy_and_factor_off_parent(tmp_path,
                                                                      monkeypatch):
     """D4：真实 HTTP 账户入口 + 离线数据层，用户策略在 worker、因子父进程不导入。"""
     import os
+    from types import SimpleNamespace
+
+    from dragon_quant.commands import dashboard
 
     root, window, strategy_pid, factor_pid = _account_fixture(tmp_path, monkeypatch)
     body = {"strategy_id": "user:example_momentum",
@@ -366,8 +369,12 @@ def test_http_account_run_executes_user_strategy_and_factor_off_parent(tmp_path,
     assert not strategy_pid.exists() and not factor_pid.exists()
 
     # 2) 跨站 Origin 同样在用户代码之前拒绝。
+    monkeypatch.delenv("DQ_DASHBOARD_WORKSPACE_WRITES", raising=False)
+    cli_default_writes = dashboard._resolve_workspace_writes(SimpleNamespace())
+    assert cli_default_writes is True
     client = TestClient(create_app(DashboardSettings(
-        workspace_path=str(root), workspace_writes_enabled=True)),
+        workspace_path=str(root),
+        workspace_writes_enabled=cli_default_writes)),
         base_url="http://localhost")
     evil = client.post("/api/account/runs", json=body,
                        headers={"Origin": "http://evil.example"})
@@ -388,3 +395,115 @@ def test_http_account_run_executes_user_strategy_and_factor_off_parent(tmp_path,
     assert strategy_process != os.getpid()
     # 因子模块的顶层代码从未执行（父进程与 worker 都不 import 用户因子）。
     assert not factor_pid.exists()
+
+
+class _IncrementalAccount:
+    def __init__(self):
+        self.calls: list[int] = []
+        self.runs = {
+            1: {"id": 1, "date_from": "2026-11-03", "date_to": "2026-11-04",
+                "run_meta": {"strategy_ref": {
+                    "strategy_id": "user:example_momentum"}}},
+            2: {"id": 2, "date_from": "2026-11-03", "date_to": "2026-11-04",
+                "run_meta": {"strategy_ref": {
+                    "strategy_id": "builtin:bs_optimized"}}},
+            3: {"id": 3, "date_from": "2026-11-03", "date_to": "2026-11-04",
+                "run_meta": {}},
+            4: {"id": 4, "date_from": "2026-11-03", "date_to": "2026-11-04",
+                "run_meta": {"strategy_ref": {"strategy_id": 123}}},
+            7: {"id": 7, "date_from": "2026-11-03", "date_to": "2026-11-05",
+                "run_meta": {}},
+        }
+
+    def get_review_account_run(self, run_id):
+        self.calls.append(run_id)
+        run = self.runs.get(run_id)
+        return dict(run) if run is not None else None
+
+
+def _incremental_app(account, run_incremental, *, writes):
+    from web_ui.backend.deps import (
+        account_repository,
+        run_incremental_account_backtest,
+    )
+
+    app = create_app(DashboardSettings(workspace_writes_enabled=writes))
+    app.dependency_overrides[account_repository] = lambda: account
+    app.dependency_overrides[run_incremental_account_backtest] = (
+        lambda: run_incremental)
+    return TestClient(app, base_url="http://localhost")
+
+
+def test_incremental_user_strategy_gate_enabled_disabled_and_cross_site():
+    account = _IncrementalAccount()
+    calls: list[tuple[int, bool]] = []
+
+    def fake_incremental(run_id, *, verbose=True):
+        calls.append((run_id, verbose))
+        return {"run_id": 7}
+
+    enabled = _incremental_app(account, fake_incremental, writes=True)
+    ok = enabled.post("/api/account/runs/incremental", json={"run_id": 1})
+    assert ok.status_code == 201, ok.text
+    assert ok.json()["run_id"] == 7
+    assert calls == [(1, False)]
+
+    evil = enabled.post("/api/account/runs/incremental", json={"run_id": 1},
+                        headers={"Origin": "http://evil.example"})
+    assert evil.status_code == 400
+    assert "跨站" in evil.json()["error"]
+    assert calls == [(1, False)]
+    # Origin 拒绝先于基准读取与执行。
+    assert account.calls == [1, 7]
+
+    disabled_account = _IncrementalAccount()
+    disabled_calls: list[int] = []
+
+    def disabled_incremental(run_id, *, verbose=True):
+        disabled_calls.append(run_id)
+        return {"run_id": 7}
+
+    disabled = _incremental_app(disabled_account, disabled_incremental,
+                                writes=False)
+    blocked = disabled.post("/api/account/runs/incremental",
+                            json={"run_id": 1})
+    assert blocked.status_code == 400
+    error = blocked.json()["error"]
+    assert "未启用" in error
+    assert "默认开启" in error
+    assert "--no-workspace-writes" in error
+    assert "DQ_DASHBOARD_WORKSPACE_WRITES=0" in error
+    assert disabled_calls == []
+    assert disabled_account.calls == [1]  # 只读了基准，未调用续算服务
+
+    # 显式关闭不阻断内建续算，锁在拒绝后已释放。
+    builtin = disabled.post("/api/account/runs/incremental",
+                            json={"run_id": 2})
+    assert builtin.status_code == 201, builtin.text
+    assert disabled_calls == [2]
+
+
+def test_incremental_missing_or_invalid_ref_still_reaches_service():
+    account = _IncrementalAccount()
+
+    def reject_missing_ref(run_id, *, verbose=True):
+        raise ValueError("基准记录缺少可证明的策略版本（无 strategy_ref）")
+
+    disabled = _incremental_app(account, reject_missing_ref, writes=False)
+    missing = disabled.post("/api/account/runs/incremental",
+                            json={"run_id": 3})
+    assert missing.status_code == 400
+    assert "strategy_ref" in missing.json()["error"]
+    assert account.calls == [3]
+
+    invalid_ref = disabled.post("/api/account/runs/incremental",
+                                json={"run_id": 4})
+    assert invalid_ref.status_code == 400
+    assert "strategy_ref" in invalid_ref.json()["error"]
+    assert account.calls == [3, 4]
+
+    # 既有参数错误 / 缺失基准语义保持不变。
+    assert disabled.post("/api/account/runs/incremental",
+                         json={}).json() == {"error": "missing run_id"}
+    assert disabled.post("/api/account/runs/incremental",
+                         json={"run_id": 999}).json() == {"error": "run not found"}

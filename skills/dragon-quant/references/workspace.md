@@ -221,9 +221,9 @@ dragon-quant strategy current --workspace /path/to/my-workspace --json
 ```
 
 - `strategy use` 是**持久切换**（写 `workspace.json`，revision CAS；冲突非零退出并保留原文件）。只在用户明确要求切换活动策略时执行；研究/回测结果不得自动切换。
-- Web：`dashboard --workspace-writes`（或 `DQ_DASHBOARD_WORKSPACE_WRITES=1`）显式启用后，`/strategies` 页可列出策略、查看当前选择并持久切换；默认只读，`--no-workspace-writes` 优先。
-- 选择接口：`GET /api/strategies`、`GET /api/strategies/current` 只读 descriptor；`POST /api/strategies/selection` 需同源且已启用写开关（未启用 403、跨站/非法 400、revision 冲突 409）。
-- Web 与 CLI 共读同一保存选择；账户回测表单可选策略并真正发送 `strategy_id`，省略时消费保存选择。启用写后用户代码在独立 worker 子进程执行，HTTP 进程不导入用户代码。
+- Web：本机 `dashboard` 默认已允许 `/strategies` 页列出策略、查看当前选择、持久切换与执行用户策略回测/研究；`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 显式关闭且优先于 `--workspace-writes`/环境真值（`--workspace-writes`、`DQ_DASHBOARD_WORKSPACE_WRITES=1` 兼容启用）。程序化 `start_server`/`DashboardSettings`/`create_app` 仍默认关闭；启动本身不回测、不写业务记录、默认不生成 BS 派生数据。
+- 选择接口：`GET /api/strategies`、`GET /api/strategies/current` 只读 descriptor；`POST /api/strategies/selection` 需同源且未显式关闭写开关（未启用 403、跨站/非法 400、revision 冲突 409）；增量续算入口同样先拒跨站 Origin，再按基准 `strategy_ref` 的 `user:` 身份检查写开关，内建续算保留。
+- Web 与 CLI 共读同一保存选择；账户回测表单可选策略并真正发送 `strategy_id`，省略时消费保存选择。用户代码在独立 worker 子进程执行，HTTP 进程不导入用户代码。
 - 实盘交易信号不在本 Skill 白名单；研究/回测任务不隐含实盘授权，需要实盘操作时由用户自行执行或另行明确授权。
 
 ## 9. 研究闭环（与 research 配合）
@@ -253,7 +253,7 @@ dragon-quant research experiments run --run-id N --confirm --json
 | `策略声明的必要因子 ... 未注册` | 因子未登记到 `workspace.json`、名字拼错、或 `SPECS` 非字面量 |
 | 回测有候选但不下单 | 看 `strategy_required_factor_missing` / `unavailable`；按候选 `trade_date` 构建因子 |
 | `revision` 冲突 | 重新读取 `workspace.json` 后重试；不要覆盖原文件 |
-| Web 403 / 409 / 400 | 未启用 `--workspace-writes` / revision 冲突 / 跨站或非法输入 |
+| Web 403 / 409 / 400 | 显式关闭写开关（`--no-workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=0`）/ revision 冲突 / 跨站或非法输入 |
 | 旧持仓不跟随新策略 | 预期行为：旧持仓按开仓时冻结引用退出 |
 
 安全门禁与写操作确认见 [safety.md](safety.md)；命令白名单见 [commands.md](commands.md)。

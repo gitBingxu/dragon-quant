@@ -11,7 +11,7 @@
 - **定位**：Skill 是面向「交易日助手」的窄接口，只开放十一类稳定能力（个股行情 / 扫描与真龙 / 盘后复盘 / 集合竞价 / 盘前预案 / 龙头回测 / 账户回测 / 因子入库与读回 / 可视化面板 / 研究读回与对照实验 / 自定义策略与用户因子）。未开放能力统一走固定话术 + issue 链接，不以命令、路由、表格或否定示例出现在 Skill 正文。
 - **布局**：`skills/dragon-quant/SKILL.md`（薄路由层）+ `references/{commands,outputs,reports,playbooks,operations,safety,premarket,evidence,research,workspace,datasets}.md`（按需加载）；根 `package.json`（`name=dragon-quant-skills`）+ `bin/dragon-quant-skills.mjs` + `lib/*.mjs`（安装器）；`test/*.test.mjs`（`node:test`，零依赖）；Python 侧 `dragon_quant/tests/test_skill_{package,content,routes}.py`。
 - **唯一白名单**：`references/commands.md` 的 `<!-- routes:start/end -->` 表是 Skill 侧唯一命令真源；`references/safety.md` 的 `<!-- safety:start/end -->` 只登记同一白名单的 T0/T1。每条 route 的顶层命令必须属于 `{data, scan, dragons, review, prep, auction, premarket, factor, review-account, research, dashboard, workspace, strategy}`；`data` 只允许 `quote/kline/minute/batch-quote`，`factor` 只有 `build/query/list/status/export/eval/decision-review`（`fin` 不开放），`research` 只允许 `datasets/schema/query/scan-quality/account/signals/snapshots/strategy/experiments`，`workspace` 只允许 `init/check`，`strategy` 只允许 `list/current/validate/use`。被排除的顶层命令与 `data`/`factor` 子命令由测试从 CLI `-h` 动态枚举并断言不出现；`scan_v2` 与 `--source v1` 禁止出现。
-- **路由纪律**：只对白名单叶子命令取 help（如 `data quote -h`、`factor build -h`），不要取父级 `data -h` / `factor -h`。默认安全分级只有 T0/T1；`dashboard` 是 T0 但长驻且可能初始化/校验本地 schema，默认只读、不生成 BS 派生数据；显式 `--bs-autogen` / `DQ_BS_AUTOGEN=1` 才生成，`--no-bs-autogen` / `DQ_BS_AUTOGEN=0` 始终优先，且禁止 `--yes` 自动安装。
+- **路由纪律**：只对白名单叶子命令取 help（如 `data quote -h`、`factor build -h`），不要取父级 `data -h` / `factor -h`。默认安全分级只有 T0/T1；`dashboard` 是 T0 但长驻且可能初始化/校验本地 schema，启动本身不回测、不写业务记录，默认不生成 BS 派生数据；本机 CLI 默认允许用户显式选择/执行 workspace 用户策略（`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 优先关闭；程序化 `start_server` / `DashboardSettings` / `create_app` 仍默认关闭）；显式 `--bs-autogen` / `DQ_BS_AUTOGEN=1` 才生成 BS 派生数据，`--no-bs-autogen` / `DQ_BS_AUTOGEN=0` 始终优先，且禁止 `--yes` 自动安装。
 - **因子入库**：`references/operations.md` 的 `<!-- factor-groups:start/end -->` 块固定 scan 7 / prep 23 / auction 17 三组名单，测试与 `FACTOR_SPECS.source` 逐组比较。`factor build` 默认构建全部注册因子（`--all` 为等价兼容参数）；skill 运维默认执行全量构建，再逐因子核对 `status` 并读回代表因子；只有需要补/核对某一组时才用 `--only` 精确名单。workspace 用户因子只需显式 `--workspace`（默认全量已包含），流程与契约由 `references/workspace.md` 拥有（init → 字面量 `SPECS` → 登记 → build/query → 策略消费 → validate/回测 → 可选持久切换/Web）。
 - **报告与 workflow**：`references/reports.md` 是唯一默认骨架 owner：prep / auction 均固定四段（骨架固定、字段按条件映射），完整报告 = 同一骨架 + 诊断明细；同时拥有 auction 五日龙头竞价强度榜与 `auction → premarket` 冻结计划 join 规则；`operations.md` 拥有单能力 vs 每日复合、UI 生命周期、因子入库核对；`outputs.md` 拥有字段语义与 `strategy_context` 四态/动作/仓位语义（不再维护第二套段数模板；盘前字段由 `premarket.md` 拥有）。
 - **安装目标与路径**：`bin/dragon-quant-skills.mjs` 消费 `lib/paths.mjs` 的 `AGENT_TARGETS` 唯一注册表；六个 harness 为 `claude-code` / `codex` / `openclaw` / `hermes` / `deepseek` / `pi`，`agents` 仅作 `.agents/skills` 兼容别名、不进 `all`。注册表字段：`projectBase`（`projectRoot` / `cwd` / `workspace`）、`projectRel`、`global`（`homeRel` 或 `env + defaultRel + rel`）、`hints`（按 scope）、`sameName`。`resolveSkillsRoot` 接受 `cwd` / `env` 注入：`--target-dir` 始终优先；Pi 用 cwd、OpenClaw 用 workspace（默认 cwd），不套用 git root；三个官方 env（`OPENCLAW_STATE_DIR` / `DSH_HOME` / `PI_CODING_AGENT_DIR`）只覆盖 global，空串回落默认、`~/` 展开 home、相对路径按 cwd。install 主循环、跨 scope 警告与 doctor `--all-scopes` 都必须传 `cwd` / `env`。
@@ -104,7 +104,7 @@
 - 实验报告落 `review_account_experiments`（幂等建表）；`review_account/experiments.py`
   不复制买卖/撮合算法，fixed 60/20/20 时间切分与双倍滑点压力，样本不足显式
   `insufficient_evidence`，不自动推广参数。
-- `dashboard` **默认只读**：BS 启动自动生成改为显式 opt-in（`--bs-autogen` 或
+- `dashboard` **启动本身不回测、不写业务记录**：BS 启动自动生成改为显式 opt-in（`--bs-autogen` 或
   `DQ_BS_AUTOGEN=1`；`--no-bs-autogen`/`DQ_BS_AUTOGEN=0` 优先）。页面「全部重算」/「增量计算」
   仍是显式写操作，纯查看不触发。
 - `doctor` 增加实际发现路径/版本来源（manifest vs frontmatter）、同名候选路径提示
@@ -152,7 +152,7 @@
 ## workspace / skill / 真实交互边界（2026-11-11）
 
 - 用户策略的 Web 与 CLI 执行固定走 `dragon_quant/workspace/worker.py` 子进程（版本化 JSON 协议）；父进程只读 descriptor、因子与快照校验，不导入用户代码（内建策略仍在进程内）。E2E 中 `procguard` 默认拒绝一切业务子进程；仅 `DQ_E2E_ALLOW_WORKER=1` 时放行唯一 argv `[python, "-m", "dragon_quant.workspace.worker"]`，worker 继承同一沙箱注入（netguard/procguard 仍生效），WS6 用例覆盖该路径。
-- Web 策略选择/执行默认只读，需 `dashboard --workspace-writes`（或 `DQ_DASHBOARD_WORKSPACE_WRITES=1`）显式启用；跨站 Origin 一律拒绝。
+- 本机 CLI `dashboard` 默认允许选择/执行 workspace 用户策略；`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 显式关闭且优先于启用开关（程序化 `start_server` / `DashboardSettings` / `create_app` 仍默认 False）；启动本身不回测、不写业务记录，默认不生成 BS 派生数据；跨站 Origin 一律在任何执行前拒绝；增量续算按基准 `run_meta.strategy_ref.strategy_id` 的 `user:` 身份门禁。
 - 真实浏览器交互用隔离 `DQ_DATA_DIR`/workspace + `PLAYWRIGHT_BROWSERS_PATH` 指向本机已装 chromium 的脚本验证（列表→选择→保存→CLI 读取→CLI 切换→Web 刷新→账户表单下拉），截图留证；E2E pytest 因 conftest 隔离浏览器目录而不跑真实浏览器。
 - wheel 消费测试构建本地 wheel，在临时 venv `--no-deps` 安装后执行用户策略与用户因子，并重复安装验证用户代码不被覆盖；构建失败即失败，不跳过。
 

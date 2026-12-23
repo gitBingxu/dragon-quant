@@ -154,17 +154,18 @@ def _start_server(port: int, *, open_browser: bool, default_page: str,
 
 
 def _resolve_workspace_writes(args) -> bool:
-    """Web 本地策略执行/选择开关：默认只读，必须显式本机启用。
+    """本机 CLI Web 策略执行/选择开关：默认开启，显式关闭优先。
 
     优先级（高 → 低）：``--no-workspace-writes`` / ``DQ_DASHBOARD_WORKSPACE_WRITES=0``
-    → 关；``--workspace-writes`` / ``DQ_DASHBOARD_WORKSPACE_WRITES=1`` → 开；否则关。
+    → 关；``--workspace-writes`` / ``DQ_DASHBOARD_WORKSPACE_WRITES=1`` → 开；
+    否则默认开（仅本机 127.0.0.1 CLI；程序化入口仍默认关闭）。
     """
     env = os.environ.get("DQ_DASHBOARD_WORKSPACE_WRITES", "").strip().lower()
     if getattr(args, "no_workspace_writes", False) or env in _FALSE_VALUES:
         return False
     if getattr(args, "workspace_writes", False) or env in _TRUE_VALUES:
         return True
-    return False
+    return True
 
 
 def start_ui(args, *, default_page: str = "review") -> None:

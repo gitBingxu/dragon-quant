@@ -5,8 +5,8 @@
 ## 分级定义
 
 - **T0 只读**：不写业务记录、不改远端业务状态，可直接执行。`dashboard` 虽为 T0，但会**长驻**会话，
-  并可能初始化/校验本地 **schema**；启动后**默认不**生成 BS 派生数据，只有显式 `--bs-autogen` /
-  `DQ_BS_AUTOGEN=1` 才增量生成 `bs_*` 派生表；启动前要说明。
+  并可能初始化/校验本地 **schema**；启动本身不回测、不写业务记录，**默认不**生成 BS 派生数据，只有显式 `--bs-autogen` /
+  `DQ_BS_AUTOGEN=1` 才增量生成 `bs_*` 派生表；本机 CLI 默认允许用户显式选择/执行 workspace 用户策略（`--no-workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=0` 优先关闭）；启动前要说明。
 - **T1 写本地状态**：写 `dragon.db` / `assets.db` / 用户指定文件，或可能触网并写本地数据缓存（`factor eval` / `decision-review`）。执行前必须得到用户明确授权。
   **授权按日期/动作/参数/副作用范围持续有效**：用户说「今天允许跑 prep 和因子 build」后，本会话内
   同一范围不再反复确认；只有范围变更、用户撤销或出现新的高风险副作用才补确认。
@@ -31,7 +31,7 @@
 | strategy | list/current --workspace --json | T0 | 只读 descriptor；不导入用户代码 |
 | strategy | validate --workspace --json | T0 | 显式导入并调用 create_strategy；只读 |
 | strategy | use --workspace --json | T1 | 持久切换保存选择（revision CAS）；只在用户明确要求时执行 |
-| dashboard | --port --no-browser --bs-autogen --no-bs-autogen --workspace-writes --no-workspace-writes | T0 | 长驻；默认只读；显式 --bs-autogen / DQ_BS_AUTOGEN=1 才生成 BS 派生数据，该分支按 T1 确认；--no-bs-autogen / DQ_BS_AUTOGEN=0 优先；禁止 --yes 自动安装 |
+| dashboard | --port --no-browser --bs-autogen --no-bs-autogen --workspace-writes --no-workspace-writes | T0 | 长驻；启动不回测、不写业务记录；默认不生成 BS 派生数据，显式 --bs-autogen / DQ_BS_AUTOGEN=1 才生成（该分支按 T1 确认），--no-bs-autogen / DQ_BS_AUTOGEN=0 优先；本机默认允许显式选择/执行用户策略，--no-workspace-writes / DQ_DASHBOARD_WORKSPACE_WRITES=0 优先关闭；禁止 --yes 自动安装 |
 | factor | build --date --only --json --workspace | T1 | 默认构建全部注册因子（--all 为兼容等价）；构建≠策略/模型消费 |
 | factor | list --json --workspace / status --json / query --date --from --to --code --name --version --json --workspace | T0 | 本地只读；list 用 AST 元数据不导入用户因子；status 不支持 --workspace |
 | factor | export --from --to --name --out --workspace | T1 | 写用户明确 --out 路径与 sidecar meta |
@@ -53,7 +53,7 @@
 - **T1**：`将执行 <command>，会写入本地数据库（dragon.db / assets.db）或 workspace 文件，范围 <日期/代码/workspace>。是否继续？`
 - **workspace 开发任务**：用户明确要求写/改 workspace 策略或用户因子时，源码与 `workspace.json` 编辑、用户因子 build、回测与（明确要求的）持久切换属于同一任务范围，连续完成，不逐文件、逐步重复确认；越界或用户撤回才补确认。
 - **持久切换**：`strategy use` 会改写保存选择（revision CAS）；只在用户明确要求切换活动策略时执行，研究/实验成功不自动切换。
-- **面板**：`将启动本地 Web UI 面板 dashboard（长驻，可能需要初始化/校验本地 schema；默认只读、不生成 BS 派生数据），并默认尝试打开浏览器；是否继续？`
+- **面板**：`将启动本地 Web UI 面板 dashboard（长驻，可能需要初始化/校验本地 schema；启动本身不回测、不写业务记录、默认不生成 BS 派生数据），并默认尝试打开浏览器；是否继续？`
 - **文件**：`将把报告写入 <path>（本地文件）。是否继续？`；用户指定仓库内路径时提示会影响 git 状态。
 - 用户按日期/动作/参数给出的明确授权持续有效；不因「上一轮不算」反复确认，越界或撤销才补确认。
 - 盘前预案流程可以主动建议运行 `auction`，但不得因用户要预案就默认执行；需用户明确授权该动作。
@@ -68,7 +68,7 @@
 - 用 `--force` 绕过盘中/盘后/竞价时点，或把它当成日常手段。
 - 手工用 SQL 删除或修改业务表。
 - 回显 Cookie、token 或同步凭据，或把它们写入日志/仓库。
-- 把 `dashboard` 说成“会回测/会写业务记录”，或伪造已经打开浏览器；默认只读，BS 派生数据生成需显式 opt-in 并按 T1 确认。
-- 在未启用 `--workspace-writes`（或环境变量）时声称 Web 可变更/执行用户策略；Web 默认只读。
+- 把 `dashboard` 说成启动即“会回测/会写业务记录”，或伪造已经打开浏览器；启动本身不回测/不写业务记录，BS 派生数据生成需显式 opt-in 并按 T1 确认。
+- 在显式关闭 `--workspace-writes`（`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0`）时声称 Web 可变更/执行用户策略；本机 CLI 默认允许，程序化入口仍默认关闭。
 - 把 `research experiments run` 说成只读，或在没有真实 `run_id` 时猜「最新批次就是本次」。
 - 自动安装/升级 Python 包（含 `dashboard --yes` 与 `DQ_WEB_AUTO_INSTALL=1`），或执行 `npm publish`、`git commit`、`git push`、PR。

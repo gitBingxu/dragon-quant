@@ -117,7 +117,7 @@ def _resolve_selection(payload: dict, settings, workspace):
         raise ValueError(str(exc)) from exc
     if selection.descriptor.source == "user" and not getattr(
             settings, "workspace_writes_enabled", False):
-        raise ValueError("本机未启用 Web 用户策略执行（dashboard --workspace-writes）")
+        raise ValueError(compat.WORKSPACE_WRITES_DISABLED_MESSAGE)
     return selection
 
 
@@ -125,9 +125,14 @@ def _resolve_selection(payload: dict, settings, workspace):
 @mutation_errors
 def create_incremental_account_run(
         payload: dict | None = Body(default=None),
+        request: Request = None,
         account=Depends(account_repository),
-        run_incremental=Depends(run_incremental_account_backtest)):
+        run_incremental=Depends(run_incremental_account_backtest),
+        settings=Depends(dashboard_settings)):
     """基于既有 run 的最后收盘状态续算；与生成回测共用单飞锁。"""
+    origin = request.headers.get("origin") if request is not None else None
+    if origin and not origin_allowed(origin):
+        raise ValueError("跨站来源不允许启动账户回测")
     if not _account_run_lock.acquire(blocking=False):
         return JSONResponse(
             status_code=409,
@@ -136,6 +141,8 @@ def create_incremental_account_run(
     try:
         result = compat.create_incremental_account_run(
             payload or {}, account=account, run_incremental=run_incremental,
+            workspace_writes_enabled=bool(getattr(
+                settings, "workspace_writes_enabled", False)),
         )
     finally:
         _account_run_lock.release()

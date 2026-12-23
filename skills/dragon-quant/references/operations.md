@@ -99,14 +99,14 @@
 1. 用户明确要看面板（龙头 / 扫描 / 因子 / 复盘 / 竞价 / 账户）时，运行 `dashboard`（T0，长驻）。
 2. 默认打开复盘页；账户页用 URL `/account`，其他页面按启动日志中的真实地址进入。
 3. 缺 `[web]` 依赖时只转述 stderr 的手动安装指令；禁止 `--yes`、禁止自动 pip 安装。
-4. 面板默认只读，不回测、不写业务记录；`--bs-autogen` / `DQ_BS_AUTOGEN=1` 会生成 BS 派生数据，按 T1 确认；详见“UI 生命周期”。
+4. 启动本身不回测、不写业务记录，默认不生成 BS 派生数据；本机默认允许用户在面板内显式选择/执行 workspace 用户策略（`--no-workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=0` 可关闭，程序化入口默认关闭）；`--bs-autogen` / `DQ_BS_AUTOGEN=1` 会生成 BS 派生数据，按 T1 确认；详见“UI 生命周期”。
 
 ### 10. 自定义策略与用户因子
 
 1. 先读 `references/workspace.md`，按渐进流程执行：`workspace init` → 读 wheel 内 SDK 指南 → 写 `factors/*.py` → 登记 `workspace.json` → `factor list --workspace` 取真实注册名 → `factor build --only <ws_…> --workspace …` → `factor query` 核对 → 写 `strategies/<slug>/` 并登记 → `strategy validate` → `review-account --strategy … --workspace …` → `research` 读回/实验。
 2. 用户因子构建需要该日本地源数据（scan/prep/auction/vpa/fin）；`missing_source` 不是 0。策略回测需要本地行情/缓存与候选池。
 3. 只在用户明确要求时 `strategy use` 持久切换，并用 `strategy current` 核对；研究/实验成功不自动推广。
-4. Web 策略页需 `dashboard --workspace-writes`（或环境变量）显式启用；默认只读。
+4. 本机 Web 策略页默认可用；`dashboard --no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 显式关闭（优先于启用开关），`--workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=1` 保持兼容。
 
 ## UI 生命周期
 
@@ -117,9 +117,9 @@
 - **不伪造**：不把“已启动进程”说成“已打开浏览器”；浏览器打开失败时只报告真实 URL。
 - **访问范围**：面板**仅本机** `127.0.0.1` 可访问，不要建议任何公网/局域网暴露方式。
 - **停止方式**：报告 URL 时同时说明停止方式（Ctrl+C / 会话结束后端口释放）。
-- **默认只读**：`dashboard` 只启动面板，不回测、不写业务记录；**默认不**后台生成 BS 派生数据。
+- **启动不自动执行**：`dashboard` 只启动面板，启动本身不回测、不写业务记录；**默认不**后台生成 BS 派生数据。
   只有用户显式要求（`--bs-autogen` 或 `DQ_BS_AUTOGEN=1`）才允许启动时增量生成 `bs_*` 派生表；
-  `--no-bs-autogen`/`DQ_BS_AUTOGEN=0` 始终优先。面板已打开时不要重复跑回测。
+  `--no-bs-autogen`/`DQ_BS_AUTOGEN=0` 始终优先。面板已打开时不要重复跑回测。本机 CLI 默认允许用户在面板内显式保存策略选择与执行用户策略；`--no-workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=0` 优先关闭。
 - **BS 重算**：页面「重新计算买卖点」是显式写操作，会改变 `bs_*` 派生数据；纯查看不触发。
 
 ## 因子入库（内建三组 + 用户因子）

@@ -111,6 +111,9 @@ def test_implicit_port_conflict_retries_ephemeral_once(capsys):
     with patch.object(dashboard, "_start_server", side_effect=[conflict, None]) as start:
         dashboard.start_ui(args)
     assert [call.args[0] for call in start.call_args_list] == [8765, 0]
+    for call in start.call_args_list:
+        assert call.kwargs["workspace_writes"] is True
+        assert call.kwargs["bs_autogen"] is False
     assert "占用" in capsys.readouterr().err
 
 
@@ -169,54 +172,90 @@ def test_resolve_bs_autogen_priority(monkeypatch):
         SimpleNamespace(no_bs_autogen=False)) is False
 
 
-def test_start_ui_forwards_bs_autogen(monkeypatch):
+def test_start_ui_forwards_bs_autogen_and_workspace_writes(monkeypatch):
     monkeypatch.delenv("DQ_BS_AUTOGEN", raising=False)
+    monkeypatch.delenv("DQ_DASHBOARD_WORKSPACE_WRITES", raising=False)
     calls = []
 
     def fake_start(port, *, open_browser, default_page, bs_autogen,
                    workspace_writes):
-        calls.append((port, bs_autogen))
+        calls.append((port, bs_autogen, workspace_writes))
 
     monkeypatch.setattr(dashboard, "_start_server", fake_start)
     dashboard.start_ui(SimpleNamespace(port=0, no_browser=True))
-    assert calls == [(0, False)]
+    assert calls == [(0, False, True)]
 
     dashboard.start_ui(
         SimpleNamespace(port=0, no_browser=True, bs_autogen=True))
-    assert calls[-1] == (0, True)
+    assert calls[-1] == (0, True, True)
 
     dashboard.start_ui(
         SimpleNamespace(port=0, no_browser=True, no_bs_autogen=True))
-    assert calls[-1] == (0, False)
+    assert calls[-1] == (0, False, True)
 
     monkeypatch.setenv("DQ_BS_AUTOGEN", "0")
     dashboard.start_ui(SimpleNamespace(port=0, no_browser=True))
-    assert calls[-1] == (0, False)
+    assert calls[-1] == (0, False, True)
+
+    dashboard.start_ui(SimpleNamespace(port=0, no_browser=True,
+                                       no_workspace_writes=True))
+    assert calls[-1] == (0, False, False)
 
 
-def test_start_server_accepts_bs_autogen_keyword_only():
+def test_start_ui_passes_resolved_writes_to_server_on_port_retry(monkeypatch):
+    monkeypatch.delenv("DQ_DASHBOARD_WORKSPACE_WRITES", raising=False)
+    conflict = OSError(errno.EADDRINUSE, "Address already in use")
+    calls = []
+
+    def fake_server(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise conflict
+
+    monkeypatch.setattr("web_ui.server.start_server", fake_server)
+    dashboard.start_ui(SimpleNamespace(port=None, no_browser=True))
+    assert [call["port"] for call in calls] == [8765, 0]
+    assert all(call["workspace_writes"] is True for call in calls)
+    assert all(call["bs_autogen"] is False for call in calls)
+    assert all(call["open_browser"] is False for call in calls)
+
+
+def test_start_server_and_programmatic_settings_keep_writes_default_false():
     import inspect
 
     from web_ui import server as web_server
+    from web_ui.backend.settings import DashboardSettings
 
     signature = inspect.signature(web_server.start_server)
     parameter = signature.parameters["bs_autogen"]
     assert parameter.default is False
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    writes = signature.parameters["workspace_writes"]
+    assert writes.default is False
+    assert writes.kind is inspect.Parameter.KEYWORD_ONLY
+    assert DashboardSettings().workspace_writes_enabled is False
 
 
-def test_resolve_workspace_writes_default_read_only_and_explicit_enable(monkeypatch):
+def test_resolve_workspace_writes_default_on_and_explicit_opt_out(monkeypatch):
     from types import SimpleNamespace
     from dragon_quant.commands import dashboard
 
     monkeypatch.delenv("DQ_DASHBOARD_WORKSPACE_WRITES", raising=False)
-    assert dashboard._resolve_workspace_writes(SimpleNamespace()) is False
+    # 本机 CLI 默认开启；显式关闭优先于显式启用与环境真值。
+    assert dashboard._resolve_workspace_writes(SimpleNamespace()) is True
     assert dashboard._resolve_workspace_writes(
         SimpleNamespace(workspace_writes=True)) is True
     assert dashboard._resolve_workspace_writes(
-        SimpleNamespace(no_workspace_writes=True, workspace_writes=True)) is False
-    monkeypatch.setenv("DQ_DASHBOARD_WORKSPACE_WRITES", "1")
-    assert dashboard._resolve_workspace_writes(SimpleNamespace()) is True
-    monkeypatch.setenv("DQ_DASHBOARD_WORKSPACE_WRITES", "0")
+        SimpleNamespace(no_workspace_writes=True)) is False
     assert dashboard._resolve_workspace_writes(
-        SimpleNamespace(workspace_writes=True)) is False
+        SimpleNamespace(no_workspace_writes=True, workspace_writes=True)) is False
+    for raw in ("0", "false", "FALSE", "no", "off"):
+        monkeypatch.setenv("DQ_DASHBOARD_WORKSPACE_WRITES", raw)
+        assert dashboard._resolve_workspace_writes(SimpleNamespace()) is False
+        assert dashboard._resolve_workspace_writes(
+            SimpleNamespace(workspace_writes=True)) is False
+    for raw in ("1", "true", "yes", "on"):
+        monkeypatch.setenv("DQ_DASHBOARD_WORKSPACE_WRITES", raw)
+        assert dashboard._resolve_workspace_writes(SimpleNamespace()) is True
+        assert dashboard._resolve_workspace_writes(
+            SimpleNamespace(no_workspace_writes=True)) is False

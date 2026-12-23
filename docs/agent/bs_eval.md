@@ -14,7 +14,7 @@
 
 - 数据来源：只读 `dragons_v2`（v1 已废弃，`--source` 仅接受 `v2`）。
 - 存储：`bs_runs`（批次元数据）+ `bs_signals`（一行 = 一只龙头，`UNIQUE(trade_date, code)`），与实盘 `buy_sell_signals` 完全隔离。
-- 页面：`/bs` 查询为主，**默认只读**；`dashboard` 启动时默认不生成 BS 派生数据，需显式 `--bs-autogen` / `DQ_BS_AUTOGEN=1`。页面「全部重算」等价 `bs-eval --force` 全量重算，「增量计算」等价不带 `--force` 的 `bs-eval`（只补算未达终态的行）；生成由 Web 后端子进程委派，写入仍只发生在 `bs_eval.storage`。
+- 页面：`/bs` 查询为主，**BS 派生数据默认只读/不自动生成**；`dashboard` 启动时默认不生成 BS 派生数据，需显式 `--bs-autogen` / `DQ_BS_AUTOGEN=1`。页面「全部重算」等价 `bs-eval --force` 全量重算，「增量计算」等价不带 `--force` 的 `bs-eval`（只补算未达终态的行）；生成由 Web 后端子进程委派，写入仍只发生在 `bs_eval.storage`。
 
 ## 命令契约
 
@@ -112,7 +112,7 @@ stateDiagram-v2
 运行中显示 `role="status"` 横幅并每 ~3s 轮询 status；成功后自动重拉 overview/buys/sells；
 失败显示 `exit_code` 与折叠的 `output_tail`，按钮可重试。连续 5 次轮询失败停止轮询并提示。
 
-## 自动生成与「全部重算 / 增量计算」（`dashboard`，默认只读）
+## 自动生成与「全部重算 / 增量计算」（`dashboard`，默认不自动生成 BS 派生数据）
 
 ```mermaid
 flowchart LR

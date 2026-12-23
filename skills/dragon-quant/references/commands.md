@@ -15,7 +15,7 @@
 | 历史扫描/本次核验 | dragon-quant scan --date | --date --top | T0 | json | 读回同一 scan_id 与原始候选；不是去重回测池 |
 | 新增回测池 | dragon-quant dragons | --date --true-only | T0 | json | 5 日去重池；只报新增数量，不当扫描原始名单 |
 | 龙头回测 | dragon-quant review | --date --top | T1 | human | 只处理成熟 pending；failed>0 要如实报告 |
-| 可视化面板 | dragon-quant dashboard | --port --no-browser --bs-autogen --no-bs-autogen --workspace-writes --no-workspace-writes | T0 | url | 长驻；默认只读，不生成 BS 派生数据；显式 --bs-autogen/DQ_BS_AUTOGEN=1 才生成（按 T1 确认）；URL 取自启动日志；禁止 --yes 自动安装 |
+| 可视化面板 | dragon-quant dashboard | --port --no-browser --bs-autogen --no-bs-autogen --workspace-writes --no-workspace-writes | T0 | url | 长驻；启动不回测、不写业务记录；默认不生成 BS 派生数据（显式 --bs-autogen/DQ_BS_AUTOGEN=1 才生成，按 T1 确认）；本机默认允许显式选择/执行用户策略（--no-workspace-writes / DQ_DASHBOARD_WORKSPACE_WRITES=0 优先关闭）；URL 取自启动日志；禁止 --yes 自动安装 |
 | 盘后复盘 | dragon-quant prep | --date --recompute --force --json | T1 | human/json | 当日 ≥16:40；--force 不绕门禁 |
 | 集合竞价 | dragon-quant auction | --force --recompute --json | T1 | human/json | 当日 ≥09:25；命中快照本次只读；无 --date |
 | 盘前预案 | dragon-quant premarket | --date --json | T0 | human/json | 只读；不写库；缺数据降级 exit0；不触网 |
@@ -55,7 +55,7 @@
 - **`prep` 当日门禁 16:40**，`--force` 不绕过；`--recompute` 不触网但仍写快照。
 - **`auction` 没有 `--date`**；快照命中时本次只读，`--force` 才重采，`--recompute DATE` 用已存资产重算。
 - **`factor build` 的 exit 0 不等于全部成功**：必须解析 `reports[0].factors[].status` 并逐因子核对。
-- **`dashboard` 只起面板、不回测、不写业务记录**；**默认只读**，不生成 BS 派生数据；只有显式 `--bs-autogen` / `DQ_BS_AUTOGEN=1` 才增量生成 `bs_*`，`--no-bs-autogen` / `DQ_BS_AUTOGEN=0` 始终优先。页面「重新计算买卖点」是显式写操作。缺 `[web]` 依赖时给出手动安装指令，不要加 `--yes`。
+- **`dashboard` 启动本身不回测、不写业务记录**，默认不生成 BS 派生数据；只有显式 `--bs-autogen` / `DQ_BS_AUTOGEN=1` 才增量生成 `bs_*`，`--no-bs-autogen` / `DQ_BS_AUTOGEN=0` 始终优先。页面「重新计算买卖点」是显式写操作。本机 CLI 默认允许用户显式保存策略选择与执行 workspace 用户策略；`--no-workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=0` 优先关闭（程序化入口仍默认关闭）。缺 `[web]` 依赖时给出手动安装指令，不要加 `--yes`。
 - **复合意图“回测并打开面板”** 默认按 CLI 正常行为尝试打开浏览器；只有用户明确只要 URL/不要浏览器，或宿主无浏览器能力时才加 `--no-browser`。
 - **`review-account --json` 是执行回执**：含 `run_id`、汇总与 `strategy_ref`（冻结身份/参数/必要因子版本）；详细结果用 `research account --run-id N --view ...` 读回；不要把终端摘要当机器契约；`--config` 不接受用户自定义参数。生命周期胜率与本段权益贡献不可混读；旧批次精确归因缺失时显示 unknown/legacy。
 - **workspace / strategy**：`workspace init` 写 workspace 文件并登记活动选择；`check` 与 `strategy validate` 会导入用户策略（只读）；`strategy list/current` 只读 descriptor。`strategy use` 是持久切换，`--strategy` 只覆盖单次命令。用户因子构建必须用 `factor list --workspace` 给出的精确注册名 `ws_<id>.<local>` 配 `--only`；完整流程见 [workspace.md](workspace.md)。

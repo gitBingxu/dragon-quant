@@ -52,7 +52,7 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 
 ## Web
 
-- `GET /api/strategies` / `GET /api/strategies/current` 只读 descriptor；`POST /api/strategies/selection` 变更选择（同源 + `workspace_writes_enabled`，冲突 409、非法 400）。
+- `GET /api/strategies` / `GET /api/strategies/current` 只读 descriptor；`POST /api/strategies/selection` 变更选择（同源 + `workspace_writes_enabled`，冲突 409、非法 400；本机 CLI 默认开，显式关闭优先）。
 - 只读策略查询遇到尚未初始化的 workspace 路径时回退为内建默认（`workspace/revision = null`），因此首次使用仍可浏览内建策略；若 `workspace.json` 已存在但损坏则继续显式失败。写入、校验与执行路径不做该回退。
 - 不从请求接受宿主任意绝对路径或 Python 源码；workspace 由服务端设置/CLI 解析决定。
 - 账户回测表单可选策略并真正发送 `strategy_id`；省略时消费同一保存选择。
@@ -70,7 +70,7 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 - **用户因子**：必要因子名映射到 `ws_<short>.<local>`；任务开始冻结 `factor_versions`，`FactorReader` 显式按版本读取；候选因子用候选 `code` 与入选 `trade_date`，退出用持仓 `code` 与事件日。读取故障向上抛，不缓存成缺失。
 - **用户因子元数据**：`factor list --workspace` 用 AST 提取 `SPECS` 常量元数据（`factor status` 仍只报告内建状态，不接受 `--workspace`），不导入用户 Python；`build/query/eval/export` 才导入并可在 `specs` 注入下评估用户因子。供策略冻结/消费的 `SPECS` 元数据须按模板用字面量声明；动态拼装的声明会明确拒绝，以保证 Web 装配阶段不执行用户因子模块。workspace 公共门面 `list_factor_metadata(path)` 暴露同一静态清单（`owner="workspace"`、命名空间 `ws_<short>.<local>`、静态版本）；未初始化返回空列表，损坏 `workspace.json` 显式失败。
 - **Web 因子目录**：`GET /api/factors` 合并内建 `service.list_factors()` 与当前 workspace 静态元数据，按 name 去重排序；新增 `origin`（`builtin` / `workspace`）与可选 `owner`，`source` 明确表示**数据来源**；未初始化 workspace 只列内建，损坏 workspace 显式 500。`GET /api/factors/values` 查询用户因子时只把静态名称作为窄接口 `known_names` 放行名称校验，版本仍由存储层按注册表解析，**不导入/执行用户 Python**。因子页工具栏提供搜索（name/label/description）、归属与数据来源筛选、清空与结果计数，默认 10 条分页（复用 `PaginatedDataTable` / `usePagination`），筛选变化回到第 1 页；点击行只同步查询下拉，不自动发请求。
-- **Web 本地执行**：`DashboardSettings.workspace_writes_enabled` 默认 False；`dashboard --workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=1` 显式启用，`--no-workspace-writes` 优先。账户生成/增量/策略选择在 Origin 校验之后才检查该开关；禁用或跨站时完全不进入用户代码执行。启用后用户策略经 `workspace/worker.py` 独立子进程（版本化 JSON、超时、坏输出/异常清理）执行，HTTP 进程不导入用户代码。
+- **Web 本地执行**：程序化 `DashboardSettings.workspace_writes_enabled` / `web_ui.server.start_server` / `create_app` 默认 False；本机 CLI `dashboard` 默认开启（`--workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=1` 保留为兼容启用）。`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 优先关闭（包括双方同时指定）。启动本身不回测、不写业务记录，默认不自动生成 BS 派生数据。账户生成/增量/策略选择/研究执行在 Origin 校验之后才检查该开关；禁用或跨站时完全不进入用户代码执行。增量续算以基准 `run_meta.strategy_ref.strategy_id` 的 `user:` 身份判定用户策略，在基准读取后、调用续算服务前阻断；缺失/非法 ref 的旧 run 仍由服务层按原合同拒绝或处理，内建续算保留。启用后用户策略经 `workspace/worker.py` 独立子进程（版本化 JSON、超时、坏输出/异常清理）执行，HTTP 进程不导入用户代码。
 - **研究接入**：`review_account.experiments` 的 variant runner 可注入冻结 runtime；基准 run 有 `strategy_ref` 时 `research experiments run` 真正执行该策略，报告 `frozen.strategy_ref` 记录身份/参数/因子版本；无 ref 的旧 run 不冒用当前规则。
 
 ## D1–D4 深化修订（main delta）

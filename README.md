@@ -91,8 +91,11 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 | `/bs` 买卖策略 | 四类买点 × 十条卖出规则的假想回放 |
 | `/scans` `/research` `/factors` | 扫描日志、识别质量归因、因子 |
 
-面板**默认只读**：浏览页面不会触发任何命令；扫描/复盘/竞价运行入口显式点击，并按交易日
-与时间窗判定可用性。
+面板**启动本身不回测、不写业务记录**，默认不生成 BS 派生数据：浏览页面不会触发任何命令；
+扫描/复盘/竞价运行入口显式点击，并按交易日与时间窗判定可用性。本机 CLI `dashboard` 默认
+允许用户在已配置 workspace 中显式选择/执行用户策略；`--no-workspace-writes` 或
+`DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 可显式关闭（优先于启用开关），程序化
+`start_server` / `DashboardSettings` / `create_app` 仍默认关闭。
 
 ## 方案设计
 
@@ -154,9 +157,12 @@ dragon-quant review-account --from 20260623 --to 20261220 --strategy builtin:bs_
 `StrategyContext` / `StrategyIntent` 决策；成交、费用、T+1、手数与风控仍由系统处理。
 切换只影响新开仓，旧持仓按开仓时冻结的版本退出。CLI 与 Web `/strategies` 页共读同一保存
 选择，`--strategy` 只覆盖单次命令；未初始化 workspace 时 Web 仍展示内建策略但保持只读。Web 策略页按 descriptor 元数据动态生成参数表单（标签/
-说明/单位/范围），保存前就地校验，无需手写 JSON。Web 默认只读；需要在本机面板选择/执行用户策略时用
-`dragon-quant dashboard --workspace-writes`（或 `DQ_DASHBOARD_WORKSPACE_WRITES=1`）显式启用，
-用户代码在独立本地 worker 进程执行。安全边界与冻结语义见 [workspace](docs/agent/workspace.md)。
+说明/单位/范围），保存前就地校验，无需手写 JSON。本机 `dragon-quant dashboard` 默认允许在已配置
+workspace 中保存策略选择并执行用户策略回测/研究；`--no-workspace-writes` 或
+`DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 显式关闭（优先于 `--workspace-writes` 与环境真值），
+`--workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=1` 保留为兼容启用开关。程序化
+`web_ui.server.start_server` / `DashboardSettings` / `create_app` 仍默认关闭；启动本身不回测、
+不写业务记录，用户代码在独立本地 worker 进程执行。安全边界与冻结语义见 [workspace](docs/agent/workspace.md)。
 
 ### 双口径回测（review / review-account）
 

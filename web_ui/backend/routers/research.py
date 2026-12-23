@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from .. import params
+from ..compat import WORKSPACE_WRITES_DISABLED_MESSAGE
 from ..deps import (
     account_repository,
     assets_repository,
@@ -111,7 +112,7 @@ def create_account_experiments(payload: dict | None = Body(default=None),
         if not getattr(settings, "workspace_writes_enabled", False):
             return JSONResponse(
                 status_code=403,
-                content={"error": "本机未启用 Web 用户策略执行（dashboard --workspace-writes）"})
+                content={"error": WORKSPACE_WRITES_DISABLED_MESSAGE})
     try:
         report = run_account_experiment(
             run_id=body.run_id,

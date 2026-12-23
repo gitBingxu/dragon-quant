@@ -59,7 +59,7 @@ metadata:
 6. **龙头回测**：先回测，再用 `dashboard` 打开面板。
 7. **账户回测**：先引导区间/资金，再回测，再用 `dashboard` 打开账户页（URL `/account`）。
 8. **因子入库**：内建三组固定名单 + 显式 workspace 用户因子的 `factor build --only`，以及代表因子 `factor query` 读回。
-9. **可视化面板**：`dashboard`（T0 长驻，**默认只读、不生成 BS 派生数据**；显式 `--bs-autogen`/`DQ_BS_AUTOGEN=1` 才开启，此时按 T1 确认）；缺 `[web]` 时只给手动安装指令，禁止 `--yes` 自动安装。
+9. **可视化面板**：`dashboard`（T0 长驻，**启动本身不回测、不写业务记录，默认不生成 BS 派生数据**；本机 CLI 默认允许用户显式保存策略选择与执行 workspace 用户策略，`--no-workspace-writes`/`DQ_DASHBOARD_WORKSPACE_WRITES=0` 可关闭；显式 `--bs-autogen`/`DQ_BS_AUTOGEN=1` 才开启 BS 生成，此时按 T1 确认）；缺 `[web]` 时只给手动安装指令，禁止 `--yes` 自动安装。
 10. **研究读回与对照实验**：`research datasets/schema/query/scan-quality/account/signals/snapshots/strategy` 与 `research experiments list/show` 为 T0 只读；`research experiments run` 是 T1，必须 `--run-id N --confirm`。用于扫描诊断、识别质量归因、历史证据读回与策略消融；不构造 provider、不自动推广结论。详细问题→覆盖→样本→基线→实验流程见 `references/research.md`，数据集导航见 `references/datasets.md`。
 11. **自定义策略与用户因子**：`workspace init/check`、`strategy list/current/validate/use`、workspace 用户因子的 `factor build/list/query/eval/export`，以及 `review-account` 的 `--workspace/--strategy`。完整渐进流程、FactorSpec/Strategy 契约与最小示例见 `references/workspace.md`；workspace 源码编辑属于用户已授权的开发任务，不逐文件重复确认。
 
@@ -173,7 +173,7 @@ prep 不推荐不是看跌；auction 中性不是看涨；数据缺失不是空�
 - 不要在单能力请求里隐式追加写操作；不要默认执行每日复合 workflow。
 - 不要用 `--force` 绕过盘中/盘后/竞价时点。
 - 不要把实验/回测成功自动推广为活动策略，或在用户未明确要求时执行持久切换。
-- 不要在未启用 `--workspace-writes` 时声称 Web 可变更策略；不要从请求接受宿主任意路径或 Python 源码。
+- 不要在显式关闭 `--workspace-writes`（`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0`）时声称 Web 可变更/执行用户策略；本机 CLI 默认开启，程序化入口仍默认关闭；不要从请求接受宿主任意路径或 Python 源码。
 - 不要手工用 SQL 删改业务表。
 - 不要回显 Cookie、token 或同步凭据。
 - 不要把 `unverified`、`daily_fallback`、`degraded`、`missing_source` 的结果说成确定结论或 0。

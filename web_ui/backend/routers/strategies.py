@@ -5,7 +5,7 @@
 - GET 只读 descriptor，**不导入用户 Python**；
 - 不从请求接受任意宿主绝对路径或 Python 源码；workspace 由服务端设置或 CLI
   解析优先级决定；
-- 选择变更必须显式启用（``workspace_writes_enabled``）且同源；
+- 选择变更需启用 ``workspace_writes_enabled`` 且同源（本机 CLI 默认开启，可显式关闭）；
 - revision 冲突返回 409，非法输入返回 400。
 """
 
@@ -48,8 +48,9 @@ def select_strategy(payload: dict | None = Body(default=None),
         return JSONResponse(status_code=400,
                             content={"error": "跨站来源不允许变更策略选择"})
     if not workspace_writes_enabled(settings):
-        return JSONResponse(status_code=403,
-                            content={"error": "本机未启用 Web 策略变更"})
+        return JSONResponse(status_code=403, content={"error": (
+            "本机未启用 Web 策略变更（dashboard 默认开启；请检查 "
+            "--no-workspace-writes 或 DQ_DASHBOARD_WORKSPACE_WRITES=0）")})
     payload = payload or {}
     strategy_id = payload.get("strategy_id")
     if not isinstance(strategy_id, str) or not strategy_id.strip():

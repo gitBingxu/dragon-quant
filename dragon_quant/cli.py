@@ -8,7 +8,7 @@ CLI 入口 — dragon-quant 命令行工具
   dragon-quant data {sector,components,kline,minute,quote,batch-quote} [options]
   dragon-quant review [--date DATE] [--top N] [--force]
   dragon-quant dragons [--date DATE] [--true-only]
-  dragon-quant dashboard [--port PORT] [--no-browser] [--yes]
+  dragon-quant dashboard [--port PORT] [--no-browser] [--yes] [--workspace-writes|--no-workspace-writes] [--bs-autogen|--no-bs-autogen]
   dragon-quant storage {status,size,clear} [options]
 """
 
@@ -955,9 +955,14 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     dashboard_p = sub.add_parser(
         "dashboard",
         help="启动本地 Web 仪表盘（龙头/扫描/因子/复盘/账户）",
-        usage="dragon-quant dashboard [--port PORT] [--no-browser] [--yes] [--no-bs-autogen]",
+        usage=("dragon-quant dashboard [--port PORT] [--no-browser] [--yes] "
+               "[--workspace-writes] [--no-workspace-writes] "
+               "[--bs-autogen] [--no-bs-autogen]"),
         description="启动 127.0.0.1 上的可视化面板。首次使用时若未安装可选依赖 [web]，"
-                    "会询问是否自动安装 fastapi/uvicorn；--yes 跳过询问。",
+                    "会询问是否自动安装 fastapi/uvicorn；--yes 跳过询问。"
+                    "启动本身不回测、不写业务记录；本机默认允许用户显式选择/执行 "
+                    "workspace 用户策略（--no-workspace-writes 或 "
+                    "DQ_DASHBOARD_WORKSPACE_WRITES=0 可关闭）；BS 派生数据默认不自动生成。",
         epilog="""Examples:
   dragon-quant dashboard
   dragon-quant dashboard --port 9000 --no-browser
@@ -971,12 +976,12 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     dashboard_p.add_argument("--yes", action="store_true",
                              help="[web] 未安装时直接安装，不再询问（等同 DQ_WEB_AUTO_INSTALL=1）")
     dashboard_p.add_argument("--workspace-writes", dest="workspace_writes", action="store_true",
-                             help="显式允许 Web 选择/执行本机用户策略（默认只读）")
+                             help="兼容开关：本机 dashboard 默认已允许选择/执行用户策略")
     dashboard_p.add_argument("--no-workspace-writes", dest="no_workspace_writes", action="store_true",
-                             help="强制 Web 只读（优先于 --workspace-writes / 环境变量）")
+                             help="显式关闭 Web 用户策略选择/执行（优先于 --workspace-writes / 环境变量）")
     dashboard_p.add_argument("--bs-autogen", action="store_true",
                              help="显式启用启动时后台增量生成 BS 派生数据"
-                                  "（默认只读；也可用 DQ_BS_AUTOGEN=1）")
+                                  "（默认关闭；也可用 DQ_BS_AUTOGEN=1）")
     dashboard_p.add_argument("--no-bs-autogen", action="store_true",
                              help="关闭后台生成（兼容旧开关；优先级高于 DQ_BS_AUTOGEN=1）")
 

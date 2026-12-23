@@ -14,6 +14,13 @@ import json
 from typing import Optional
 
 
+# 用户策略执行门禁的统一错误文案：保留“未启用”兼容文本，同时说明默认开启与 opt-out。
+WORKSPACE_WRITES_DISABLED_MESSAGE = (
+    "本机未启用 Web 用户策略执行（dashboard 默认开启；请检查 "
+    "--no-workspace-writes 或 DQ_DASHBOARD_WORKSPACE_WRITES=0）"
+)
+
+
 # ─── 参数解析（逐字复用旧实现） ────────────────────────────────────────────
 
 
@@ -236,12 +243,22 @@ def create_account_run(payload: dict, *, default_source: str,
     return {"data": run, "run_id": result["run_id"]}
 
 
+def _strategy_id_of_run(run: dict) -> str:
+    meta = run.get("run_meta") if isinstance(run, dict) else None
+    ref = meta.get("strategy_ref") if isinstance(meta, dict) else None
+    strategy_id = ref.get("strategy_id") if isinstance(ref, dict) else None
+    return strategy_id if isinstance(strategy_id, str) else ""
+
+
 def create_incremental_account_run(payload: dict, *, account,
-                                   run_incremental) -> dict:
+                                   run_incremental,
+                                   workspace_writes_enabled: bool = False) -> dict:
     """增量续算：只解析 run_id、查基准、注入服务、回读新 run。
 
     与 ``create_account_run`` 一样不写库、不 import 仓储实现；服务层的域错误
     由 ``ValueError`` 透传给路由层映射 400，基准不存在返回 404 单键。
+    基准 ``run_meta.strategy_ref`` 指向用户策略且本机未启用执行时，在调用服务前
+    阻断；缺失/非法 ref 的旧 run 仍交由服务层按原合同拒绝或处理。
     """
     payload = payload if isinstance(payload, dict) else {}
     run_id = parse_run_id(payload)
@@ -252,6 +269,9 @@ def create_incremental_account_run(payload: dict, *, account,
         base = {}
     if base is None:
         return {"error": "run not found"}
+    if (not workspace_writes_enabled
+            and _strategy_id_of_run(base).startswith("user:")):
+        raise ValueError(WORKSPACE_WRITES_DISABLED_MESSAGE)
     result = run_incremental(run_id, verbose=False)
     run = account.get_review_account_run(int(result["run_id"]))
     return {"data": run, "run_id": result["run_id"]}

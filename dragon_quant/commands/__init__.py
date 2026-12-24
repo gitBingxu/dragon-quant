@@ -100,6 +100,11 @@ def _assets_providers(args: Any) -> bool:
             and not getattr(args, "dry_run", False))
 
 
+def _sim_trade_providers(args: Any) -> bool:
+    """`config` actions and bare `sim-trade` stay offline; `run` (含 --dry-run) 需 TDX 行情。"""
+    return getattr(args, "sim_trade_action", None) == "run"
+
+
 COMMANDS: dict[str, LazyCommand] = {
     # scan keeps the feature's historical provider construction: passing a
     # pre-built bundle changes its api_stats accounting (the second
@@ -140,6 +145,8 @@ COMMANDS: dict[str, LazyCommand] = {
         "dragon_quant.commands.buy_sell", attribute="handle_buy"),
     "sell": LazyCommand(
         "dragon_quant.commands.buy_sell", attribute="handle_sell"),
+    "sim-trade": LazyCommand(
+        "dragon_quant.commands.sim_trade", needs_providers=_sim_trade_providers),
     "bs-eval": LazyCommand("dragon_quant.commands.bs_eval"),
     # 研究 Facade：全部本地存量读取；experiments run 写实验报告但不构造 provider。
     "research": LazyCommand(

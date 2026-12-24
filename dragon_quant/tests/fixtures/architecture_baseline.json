@@ -766,6 +766,59 @@
         "sqlite_autoindex_sector_blacklist_1"
       ]
     },
+    "sim_trade_fills": {
+      "columns": [
+        "id",
+        "order_id",
+        "trade_date",
+        "exec_id",
+        "exec_type",
+        "price",
+        "volume",
+        "amount",
+        "commission",
+        "executed_at",
+        "raw_json",
+        "created_at"
+      ],
+      "indexes": [
+        "idx_sim_trade_fills_order",
+        "sqlite_autoindex_sim_trade_fills_1"
+      ]
+    },
+    "sim_trade_orders": {
+      "columns": [
+        "id",
+        "trade_date",
+        "decision_ts",
+        "code",
+        "name",
+        "symbol",
+        "side",
+        "leg",
+        "qty",
+        "ref_price",
+        "order_type",
+        "reason_code",
+        "reason_text",
+        "strategy_id",
+        "status",
+        "local_skip_reason",
+        "cl_ord_id",
+        "broker_order_id",
+        "filled_qty",
+        "filled_vwap",
+        "commission",
+        "reject_reason",
+        "raw_json",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "idx_sim_trade_orders_date",
+        "sqlite_autoindex_sim_trade_orders_1"
+      ]
+    },
     "vpa_analysis": {
       "columns": [
         "id",

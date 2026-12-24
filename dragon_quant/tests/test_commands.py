@@ -56,6 +56,7 @@ TOP_LEVEL_COMMANDS = (
     "factor",
     "buy",
     "sell",
+    "sim-trade",
     "vpa",
     "storage",
     "dashboard",
@@ -74,6 +75,7 @@ MODULE_NAMES = {
     "buy": "buy_sell",
     "sell": "buy_sell",
     "bs-eval": "bs_eval",
+    "sim-trade": "sim_trade",
 }
 HANDLER_ATTRIBUTES = {
     "buy": "handle_buy",
@@ -100,6 +102,8 @@ def _args_for(name: str) -> SimpleNamespace:
         return SimpleNamespace(recompute=None)
     if name == "factor":
         return SimpleNamespace(factor_action="build", fin_action=None)
+    if name == "sim-trade":
+        return SimpleNamespace(sim_trade_action="run")
     return SimpleNamespace()
 
 
@@ -226,6 +230,14 @@ class TestCommandRegistry(unittest.TestCase):
             SimpleNamespace(factor_action="fin", fin_action="status")))
         self.assertFalse(factor.providers_needed(
             SimpleNamespace(factor_action=None, fin_action=None)))
+
+        sim_trade = commands.COMMANDS["sim-trade"]
+        self.assertTrue(sim_trade.providers_needed(
+            SimpleNamespace(sim_trade_action="run")))
+        self.assertFalse(sim_trade.providers_needed(
+            SimpleNamespace(sim_trade_action="config")))
+        self.assertFalse(sim_trade.providers_needed(
+            SimpleNamespace(sim_trade_action=None)))
 
     def test_registry_import_does_not_load_command_modules(self):
         code = (

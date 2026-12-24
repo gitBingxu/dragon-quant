@@ -132,6 +132,32 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 [STRATEGY.md](dragon_quant/review_account/strategy/STRATEGY.md)，回放口径见
 [bs_eval 模块文档](docs/agent/bs_eval.md)。
 
+### 自动模拟交易（sim-trade · 掘金仿真 gm SDK）
+
+`sim-trade` 把 `buy`/`sell` 的策略与信号记账接到**掘金量化仿真账户**：盘中每 1 分钟心跳刷新券商资金/持仓/委托/成交与分时行情，每根 5 分钟 K 完成后自动评估、按市价下单、跟踪回报并与账本对账；单交易日会话，收盘自动退出。它复用同一套策略/费用/T+1 规则，不改变回测与 `buy`/`sell` 口径。
+
+前置：Windows（实体机/虚拟机/云主机）上运行掘金终端并登录已注册账号，`账户管理 → 仿真账户 → 添加仿真账户`（柜台类型股票、**精准撮合**），并新建一个 Python 策略、切到「量化交易」关联该仿真账户；记下**仿真账户 ID**（账户管理→复制账户 ID）、**策略 ID**、**token**（系统设置→密钥管理）与终端所在机器的 `HOST:7001`。
+
+```bash
+# 1) 配置模拟账户（存 <DQ_DATA_DIR>/secrets/sim_trade.json，0600；也可用 DQ_JIMENG_* 环境变量）
+#    交互终端下可用 --token-stdin 或让命令行隐藏输入，避免 token 进 shell history
+dragon-quant sim-trade config set --account-id <账户ID> --token-stdin --strategy-id <策略ID> --endpoint 192.168.9.128:7001
+dragon-quant sim-trade config show
+
+# 2) 构建 gm sidecar 镜像（macOS/Linux 用 Docker；需能访问终端 7001 端口）
+./scripts/setup_jimeng_sidecar.sh   # 产出 dq-gm-sidecar:gm-3.0.194
+dragon-quant sim-trade config set --sidecar-cmd "docker run --rm -i --pull=never dq-gm-sidecar:gm-3.0.194"
+
+# 3) 冒烟：先 dry-run（不连券商、不写委托，仍写 buy_sell_signals）；再发一次真实模拟委托
+dragon-quant sim-trade run --once --dry-run
+dragon-quant sim-trade run --once
+
+# 4) 盘中常驻盯盘（建议开盘前启动；--poll-seconds 默认 60）
+dragon-quant sim-trade run --poll-seconds 60
+```
+
+约束与边界：保证金/手续费以掘金仿真账户设置为准；`initial_cash` 默认取券商 `cum_inout`（显式 `--config`/策略参数优先）；同一 bar 同时有卖出与买入决策时只发卖单；先落库（唯一键幂等）再发单，传输异常记 `unknown` 不自动重发；`sim-trade` 运行当天不要再手工并行 `buy`/`sell`。完整契约与表结构见 [trading](docs/agent/trading.md)。
+
 ### 自定义策略与 Workspace
 
 只装 PyPI 包也能在独立 workspace 里写 Python 策略，复用内建或自定义因子：

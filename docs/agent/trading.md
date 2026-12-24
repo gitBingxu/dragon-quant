@@ -70,6 +70,24 @@ python -m dragon_quant sell --force
 - 同输入/参数/信号状态下买卖决策与回测一致；实时延迟与成交条件仍可能导致结果不同，不保证收益。
 - `buy` 输出首行显示**建议仓位**（来自盘后复盘快照 `sentiment.position_pct`，`load_market_sentiment` 读取，缺失时显示 `—`）。该值**仅供人工参考，不参与下单**：`SignalEngine` 不维护真实账户（仅有影子状态），只把它用于禁买判定（`sentiment_ban_enabled` 开启且 `position_pct==0` 时否决买入）。`sell` 不显示仓位。
 
+## 自动模拟交易（sim-trade · 掘金仿真 gm SDK）
+
+```bash
+python -m dragon_quant sim-trade config set --account-id ID --token-stdin --strategy-id SID --endpoint HOST:7001
+python -m dragon_quant sim-trade config show [--json]
+python -m dragon_quant sim-trade config clear [--json]
+python -m dragon_quant sim-trade run --once --dry-run   # 不连券商/不发单（仍写 buy_sell_signals）
+python -m dragon_quant sim-trade run --once              # 单周期：登录+刷新+cycle+下单+对账
+python -m dragon_quant sim-trade run [--poll-seconds 60] # 盘中常驻，收盘自动退出
+```
+
+- **配置**：`<DQ_DATA_DIR>/secrets/sim_trade.json`（POSIX 0600；`account_id`/`token`/`strategy_id`/`endpoint`/`sidecar_cmd`）；优先级 CLI flag > 环境变量（`DQ_JIMENG_*`）> 配置文件 > 默认；`config show` 只显 token 掩码（末 4 位）；`config clear` 只删配置文件、不动数据库；`config` 动作不构造 provider；`import`/`-h` 不创建目录或文件（B1）。
+- **接入**：掘金 **gm SDK 3.0.194**（不是 `gmtrade`；已实测 gmtrade 3.0.6 与当前终端不兼容，旧云地址 `api.myquant.cn:9000` 返回 1001 不可用）。主进程不 import gm；经独立 sidecar（`sim_trade/jimeng_sidecar.py`，JSON Lines over stdin/stdout）连 Windows 掘金终端 `HOST:7001`：主线程 `gm.api.basic.run(strategy_id, filename=gm_strategy_stub, mode=MODE_LIVE, token, serv_addr)` 保持策略上下文，后台线程串行处理 RPC（`hello/login/get_cash/get_positions/get_orders/get_execution_reports/order_volume/shutdown`）；token 只经 stdin login 传入，不进 argv/日志/DB。macOS 用 Docker：`./scripts/setup_jimeng_sidecar.sh`（`docker/jimeng-sidecar/Dockerfile`，python:3.10-slim + `gm==3.0.194`），`--sidecar-cmd "docker run --rm -i --pull=never dq-gm-sidecar:gm-3.0.194"`。交易时段需保持终端已登录、仿真账户已连接、`<HOST>:7001` 可达；未安装 gm/镜像时错误码 `sdk_missing`。
+- **决策与下单语义**：`review_account.live_trade.run_cycle(trade_date)`（`LiveTrader.cycle`）一次回放同时结算账本成交与当前 bar 新决策（`decisions` = 最新已完成 5 分钟 K 决策事件新产生的 pending：`side/leg/code/qty/ref_price/reason_*`；买卖规则/成交/费用/影子状态全部复用 `SignalEngine`/`evaluate_*`/`planned_buy_quantity`/`sell_quantity`，不改 `buy`/`sell` 输出与落库）。首次 bar（09:35）完成后 6 分钟内首周期会补发 09:30 开盘阶段已成交信号（`signal.decision_timestamp==09:30`；开盘买点在 5 分钟 K 数据模型下最早只能此时评估）。**5 分钟 K 完成触发决策/发单**；`--poll-seconds`（默认 60，≥5）只控制盯盘心跳（刷新券商 + TDX 1 分钟 K/实时行情看持仓，不参与决策）。同一 bar 既有 SELL 又有 BUY 决策时只发 SELL，BUY 记 `skipped/sold_today`（与 `SignalEngine` 下一事件 `sold_today` 丢弃一致）。下单：**市价单**（`OrderType_Market`），`position_effect=open/close`，股数=决策数量；先落库唯一键 `(trade_date, decision_ts, code, side)` → 预检（`zero_qty`/`unsupported_symbol`（仅 6→SHSE、0/3→SZSE）/`sold_today`/`insufficient_cash`（可用资金×(1.01 缓冲)）/`insufficient_position`）→ `order_volume` → 按返回委托更新状态；传输异常/空返回记 `unknown`（**绝不自动重发**）；`sidecar_exit` 致命退出。`initial_cash` 取值：显式 `--config`/策略参数 > 券商 `cum_inout` > `StrategyConfig` 默认 100000；手续费以终端为准，`sim_trade_fills.commission` 记实际值，与 `fee()` 差异只对账提示。
+- **调度/会话**：单交易日；开盘前/午休启动等待，≥15:06 启动报错退出；处理完 15:00 bar + 最终券商刷新后 exit 0；Ctrl-C/SIGTERM 清理 sidecar；同一账户按 `locks/sim_trade_<account>.lock` 单实例互斥（`--dry-run` 不取锁/不连券商）；仅处理距当前 ≤4 分钟的刚完成 bar（午休/盘中晚启动不把旧 bar 当新决策发单，更早成交只进账本不补单）；`DataCoverageError` 在 bar 窗口内重试。循环 `--json` 每周期一行 NDJSON + 最后一行 `{"type":"summary",...}`；`--once --json` 输出单个对象（含 `cycle`/`orders`/`reconciliation`）。
+- **状态机**：`pending`（已落库待发）→ `accepted`（已报/待报/待撤）→ `partial` → `filled` / `cancelled` / `rejected` / `expired`；本地 `skipped`（`local_skip_reason` 见上）；`unknown`（传输异常，不重发）；`closed_unresolved` 仅语义保留。成交回报 `exec_type==15` 写入 `sim_trade_fills`（`exec_id` 唯一去重），并按成交回报聚合 `filled_qty/filled_vwap/commission`。对账：`held`（账本持仓）vs 券商持仓，带本地非终态/当日成交委托的 code 抑制误报；差异只告警不改账本。
+- **限制**：不做自动撤单/重试/补单/换仓，不改 `buy_sell_signals` 语义；真实成交与账本模拟成交（价格/数量/未成交）可能不同，以券商回报与对账为准；运行 `sim-trade` 当天不要并行手工运行 `buy`/`sell`；依赖 gm SDK 与终端版本（本轮验证 3.0.194 / 终端 3.23；`order_volume` 从后台线程调用需在目标环境做一次实盘冒烟）；模拟 ≠ 实盘。
+
 ## 账户侧与信号表契约
 
 | 表 | 用途 | 关键点 |
@@ -80,6 +98,8 @@ python -m dragon_quant sell --force
 | `review_account_positions` | 已平仓持仓 | 保存买入/卖出价、退出原因、持有天数、实现收益；`post_exit_max_return` / `post_exit_max_drawdown` / `post_exit_window_days` 为清仓后 5 个交易日的窗口指标（事后评估，不参与交易决策；窗口可越出回测区间；旧记录三列为 NULL，不回溯重算） |
 | `review_account_events` | 账户决策时间线 | 保存买入、卖出、持仓和空仓原因，供 UI 解释每日决策 |
 | `buy_sell_signals` | 实盘辅助买卖信号 | buy 记录买入、sell 按规则平仓；未平仓 code 唯一（部分唯一索引 `idx_buy_sell_open`），含最高浮盈/价、`qty`（买入日冻结）、半仓腿（`half_exit_date/price/qty/reason_*/signal_json`）、平仓原因与持有天数 |
+| `sim_trade_orders` | sim-trade 决策→委托映射 | 唯一键 `(trade_date, decision_ts, code, side)`；`leg`（buy/half_sell/sell）、`symbol`（SHSE./SZSE.）、`qty/ref_price`、`reason_code/reason_text/strategy_id`、`status`（pending/accepted/partial/filled/cancelled/rejected/expired/unknown/skipped）、`local_skip_reason`、`cl_ord_id/broker_order_id`、`filled_qty/filled_vwap/commission`、`reject_reason`、`raw_json` |
+| `sim_trade_fills` | sim-trade 券商成交回报 | `exec_id` 唯一去重；`order_id` 指向 `sim_trade_orders.id`；`exec_type==15` 成交；`price/volume/amount/commission/executed_at/raw_json` |
 
 > **边界**：`bs_*`（`bs_runs` / `bs_signals`）是 BS 策略假想回放的派生表，与
 > `buy_sell_signals` 完全隔离；`bs-eval` 不改实盘/回测行为、不写本表。契约见

@@ -309,6 +309,54 @@ CREATE INDEX IF NOT EXISTS idx_bs_signals_status ON bs_signals(eval_status, is_t
 CREATE INDEX IF NOT EXISTS idx_bs_signals_attempt ON bs_signals(is_terminal, last_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_bs_signals_run ON bs_signals(run_id);
 CREATE INDEX IF NOT EXISTS idx_bs_runs_created ON bs_runs(started_at);
+
+CREATE TABLE IF NOT EXISTS sim_trade_orders (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date        TEXT NOT NULL,
+    decision_ts       INTEGER NOT NULL,
+    code              TEXT NOT NULL,
+    name              TEXT,
+    symbol            TEXT NOT NULL,
+    side              TEXT NOT NULL,
+    leg               TEXT NOT NULL,
+    qty               INTEGER NOT NULL,
+    ref_price         REAL,
+    order_type        TEXT NOT NULL DEFAULT 'market',
+    reason_code       TEXT,
+    reason_text       TEXT,
+    strategy_id       TEXT,
+    status            TEXT NOT NULL,
+    local_skip_reason TEXT,
+    cl_ord_id         TEXT,
+    broker_order_id   TEXT,
+    filled_qty        INTEGER NOT NULL DEFAULT 0,
+    filled_vwap       REAL,
+    commission        REAL,
+    reject_reason     TEXT,
+    raw_json          TEXT,
+    created_at        TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at        TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(trade_date, decision_ts, code, side)
+);
+CREATE INDEX IF NOT EXISTS idx_sim_trade_orders_date
+    ON sim_trade_orders(trade_date, status);
+
+CREATE TABLE IF NOT EXISTS sim_trade_fills (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id          INTEGER NOT NULL,
+    trade_date        TEXT NOT NULL,
+    exec_id           TEXT NOT NULL UNIQUE,
+    exec_type         INTEGER,
+    price             REAL NOT NULL,
+    volume            INTEGER NOT NULL,
+    amount            REAL,
+    commission        REAL,
+    executed_at       TEXT,
+    raw_json          TEXT,
+    created_at        TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_sim_trade_fills_order
+    ON sim_trade_fills(order_id);
 """
 
 # 行业板块黑名单默认种子（行业板块为真实行业分类，默认无需屏蔽；

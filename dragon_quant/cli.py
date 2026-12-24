@@ -875,6 +875,80 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     sell_p.add_argument("--json", dest="json", action="store_true",
                         help="输出完整 JSON（含持仓归属与筛选结果）")
 
+    # sim-trade 子命令（模拟账户自动交易 + 配置）
+    sim_p = sub.add_parser(
+        "sim-trade",
+        help="模拟账户自动交易（掘金仿真 gm SDK）",
+        usage="dragon-quant sim-trade {run,config} [options]",
+        description="模拟交易：run 开启自动盯盘/交易；config 管理模拟账户配置（secrets/sim_trade.json）。",
+        epilog="""Examples:
+  dragon-quant sim-trade config set --account-id ID --token-stdin --strategy-id SID --endpoint 192.168.9.128:7001
+  dragon-quant sim-trade config show
+  dragon-quant sim-trade run --once --dry-run
+  dragon-quant sim-trade run --poll-seconds 60
+""",
+    )
+    sim_subs = sim_p.add_subparsers(dest="sim_trade_action", metavar="<action>")
+    sim_run = sim_subs.add_parser(
+        "run",
+        help="开启自动化模拟交易（默认常驻至收盘；--once 单周期）",
+        usage="dragon-quant sim-trade run [options]",
+        description="按 5 分钟 K 完成评估/下单，1 分钟心跳刷新券商与行情；收盘自动退出。",
+        epilog="""Examples:
+  dragon-quant sim-trade run --once --dry-run
+  dragon-quant sim-trade run --once
+  dragon-quant sim-trade run --poll-seconds 60
+""",
+    )
+    sim_run.add_argument("--once", action="store_true",
+                         help="只执行一个周期后退出（冒烟/外部调度）")
+    sim_run.add_argument("--dry-run", action="store_true",
+                         help="不连券商/不发单（仍写 buy_sell_signals，打印将发送的委托）")
+    sim_run.add_argument("--poll-seconds", type=int, default=60,
+                         help="盯盘心跳间隔秒数（默认60，≥5）")
+    sim_run.add_argument("--config", help="共享策略参数 JSON 文件")
+    sim_run.add_argument("--workspace", default=None, help="workspace 路径")
+    sim_run.add_argument("--strategy", default=None, help="策略 ID")
+    sim_run.add_argument("--json", dest="json", action="store_true",
+                         help="机器可读输出")
+    sim_run.add_argument("--account-id", default=None,
+                         help="掘金仿真账户 ID（覆盖配置/环境变量）")
+    sim_run.add_argument("--token", default=None,
+                         help="掘金 token（覆盖配置/环境变量；建议用 config set/env）")
+    sim_run.add_argument("--strategy-id", default=None,
+                         help="掘金终端策略 ID（覆盖配置/环境变量）")
+    sim_run.add_argument("--endpoint", default=None,
+                         help="掘金终端服务地址 HOST:PORT")
+    sim_run.add_argument("--sidecar-cmd", default=None,
+                         help="sidecar 启动命令（默认当前 python + jimeng_sidecar.py）")
+
+    sim_cfg = sim_subs.add_parser(
+        "config", help="模拟账户配置 set/show/clear",
+        usage="dragon-quant sim-trade config {set,show,clear} [options]")
+    sim_cfg_subs = sim_cfg.add_subparsers(dest="sim_trade_config_action", metavar="<action>")
+    cfg_set = sim_cfg_subs.add_parser(
+        "set", help="设置/局部更新模拟账户配置",
+        usage="dragon-quant sim-trade config set [options]")
+    cfg_set.add_argument("--account-id", default=None, help="掘金仿真账户 ID")
+    cfg_set.add_argument("--token", default=None,
+                         help="掘金 token（不推荐写进 shell history，可用 --token-stdin 或交互输入）")
+    cfg_set.add_argument("--token-stdin", action="store_true",
+                         help="从 stdin 读取 token（一行）")
+    cfg_set.add_argument("--strategy-id", default=None, help="掘金终端策略 ID")
+    cfg_set.add_argument("--endpoint", default=None,
+                         help="掘金终端服务地址 HOST:PORT")
+    cfg_set.add_argument("--sidecar-cmd", default=None,
+                         help="sidecar 启动命令（如 Docker 命令）")
+    cfg_set.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
+    cfg_show = sim_cfg_subs.add_parser(
+        "show", help="查看生效配置（token 掩码）",
+        usage="dragon-quant sim-trade config show [--json]")
+    cfg_show.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
+    cfg_clear = sim_cfg_subs.add_parser(
+        "clear", help="删除配置文件（不动数据库）",
+        usage="dragon-quant sim-trade config clear [--json]")
+    cfg_clear.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
+
     # bs-eval 子命令（离线批量回放 dragons_v2，生成假想买卖点）
     bs_p = sub.add_parser(
         "bs-eval",

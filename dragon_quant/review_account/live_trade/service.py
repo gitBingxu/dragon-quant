@@ -78,6 +78,26 @@ def run_buy(trade_date: str, source: str = "v2", verbose: bool = True,
     return result
 
 
+def run_cycle(trade_date: str, source: str = "v2",
+              strategy_params: Optional[dict] = None,
+              services=None, selection=None) -> dict:
+    """模拟交易单周期：一次回放同时结算买卖与当前 bar 新决策。
+
+    复用与 ``buy``/``sell`` 相同的策略/成交/费用与影子状态；不打印（由调用方
+    格式化），不修改 ``run_buy``/``run_sell`` 行为。
+    """
+    cfg = _make_config(source, strategy_params, selection)
+    runtime, resolver = _strategy_runtime(selection, cfg)
+    try:
+        result = _make_trader(cfg, source, services, runtime=runtime,
+                              resolver=resolver).cycle(trade_date)
+    finally:
+        closer = getattr(resolver, "close", None)
+        if callable(closer):
+            closer()
+    return result
+
+
 def run_sell(trade_date: str, source: str = "v2", verbose: bool = True,
              as_of: Optional[str] = None, strategy_params: Optional[dict] = None,
              force: bool = False, services=None, selection=None,

@@ -104,6 +104,163 @@ class LiveTrader:
         result["forced"] = forced
         return result
 
+    def cycle(self, trade_date: str) -> dict:
+        """模拟交易单周期：一次回放同时结算卖出/买入与当前 bar 新决策。
+
+        只支持当日实时（`--once` / 循环）；历史回放仍由 `buy`/`sell` 提供。
+        """
+        calendar, target, until = self._realtime_window(trade_date)
+        return self._run_cycle(trade_date, target, until, calendar)
+
+    def _realtime_window(self, day: str):
+        """当日实时窗口（复用 `_run` 的时段闸门与最新已完成 5 分钟 K 口径）。"""
+        datetime.strptime(day, "%Y-%m-%d")
+        now = _current_moment(SHANGHAI)
+        today = now.strftime("%Y-%m-%d")
+        if day != today:
+            raise ValueError("sim-trade 只支持当日实时盯盘；历史回放请用 buy/sell")
+        calendar = self.data.calendar(
+            calendar_start(day, self.cfg.candidate_lookback_days), day, include_today=True)
+        if day not in calendar:
+            raise ValueError(f"{day} 不是已确认的交易日")
+        time = now.strftime("%H:%M:%S")
+        in_session = ("09:30:00" <= time < "11:30:01"
+                      or "13:00:00" <= time < "15:06:00")
+        if not in_session:
+            if time < "09:30:00":
+                raise ValueError("当前尚未开盘（09:30 开始），请开盘后执行")
+            if "11:30:01" <= time < "13:00:00":
+                raise ValueError("当前午间休市（11:30–13:00），请 13:00 后执行")
+            raise ValueError("当前已收盘，请在交易时段执行")
+        target = int(now.timestamp() * 1000)
+        completed = [t for t in bar_times(day) if t <= target]
+        if not completed:
+            raise ValueError("尚无完整5分钟K（09:35 首根），请稍后执行")
+        return calendar, target, completed[-1]
+
+    def _run_cycle(self, day, target, until, calendar):
+        from dragon_quant.review_account.strategy.execution import (
+            is_half_sell, planned_buy_quantity, sell_quantity,
+        )
+
+        signals = signal_store.list_all_signals(source=self.source)
+        shadow = build_shadow_state(signals, self.cfg, day, as_of=target)
+        sentiment = load_market_sentiment(calendar, day, self.cfg)
+        shadow.sentiment_pct = sentiment
+        positions = shadow.positions
+        owner_map = {p.code: (getattr(p, "strategy_ref", None) or {}) for p in positions}
+        held_codes = {p.code for p in positions}
+        candidates, ctx = collect_candidates_ex(
+            calendar, day, self.cfg, candidate_loader(self.cfg.source))
+        candidate_codes = {c["code"] for c in candidates}
+        degraded: list[str] = []
+        usable_positions = self._usable(day, held_codes - candidate_codes, degraded, "持仓")
+        codes = candidate_codes | usable_positions
+        engine = SignalEngine(
+            self.cfg, positions=positions, held_codes=held_codes,
+            sentiment_pct=sentiment, account=shadow, evaluate_sells=True,
+            runtime=self.runtime, runtime_resolver=self.runtime_resolver)
+        buys, sells, details, decisions = [], [], [], []
+        quality = "strict_5min"
+        suspended, unavailable = set(), {}
+        for event in historical_events(day, candidates, codes, self.data, until=until):
+            suspended |= event.suspended
+            unavailable.update(event.unavailable)
+            if event.timestamp > target:
+                break
+            event.allow_buy = True
+            quality = self._quality(event.rows, quality)
+            result = engine.step(event)
+            buys.extend(result["buys"])
+            sells.extend(result["sells"])
+            details.extend(result["details"])
+            if event.timestamp != until:
+                continue
+            for order in result.get("pending") or []:
+                if order.get("created_at") != event.timestamp:
+                    continue
+                row = event.rows.get(order["stock_code"])
+                if row is None:
+                    continue
+                ref_price = row.get("bar_close")
+                side = order["side"]
+                if side == "BUY":
+                    qty = (planned_buy_quantity(self.cfg, ref_price, order.get("position_pct"))
+                           if ref_price else 0)
+                    leg = "buy"
+                else:
+                    position = next((p for p in engine.positions
+                                     if p.code == order["stock_code"]), None)
+                    if position is None:
+                        continue
+                    qty = sell_quantity(position, order["code"], self.cfg,
+                                        order.get("exit_fraction"))
+                    leg = ("half_sell" if is_half_sell(order["code"], order.get("exit_fraction"))
+                           else "sell")
+                ref = (order.get("strategy_ref")
+                       or (order.get("signal") or {}).get("strategy_ref") or {})
+                decisions.append({
+                    "code": order["stock_code"], "name": order.get("name", ""),
+                    "side": side, "leg": leg,
+                    "decision_ts": event.timestamp, "bar_ts": until,
+                    "reason_code": order["code"],
+                    "reason_text": order.get("reason_text", ""),
+                    "ref_price": ref_price, "qty": int(qty or 0),
+                    "position_pct": order.get("position_pct"),
+                    "exit_fraction": order.get("exit_fraction"),
+                    "strategy_id": (ref.get("strategy_id")
+                                    or getattr(self.runtime, "strategy_id", "")),
+                })
+        degraded.extend(self._unavailable_notes(suspended, unavailable))
+        for b in buys:
+            _, created = signal_store.insert_signal(
+                b["code"], b["name"], b["entry_date"], b["entry_price"],
+                b["reason_code"], b["reason_text"], b["signal"],
+                self.source, qty=b["qty"])
+            b["persisted"] = created
+        skipped_peaks = {b["code"] for b in buys if not b["persisted"]}
+        for s in sells:
+            if s["partial"]:
+                s["persisted"] = signal_store.half_close_signal(
+                    s["code"], s["exit_date"], s["exit_price"], s["qty"],
+                    s["reason_code"], s["reason_text"], s["signal"])
+            else:
+                s["persisted"] = signal_store.close_signal(
+                    s["code"], s["exit_date"], s["exit_price"],
+                    s["reason_code"], s["reason_text"], s["signal"], s["hold_days"])
+            s["strategy_id"] = ((s.get("signal") or {}).get("strategy_id")
+                                or (owner_map.get(s["code"]) or {}).get("strategy_id"))
+        for p in engine.positions:
+            if p.code not in skipped_peaks:
+                signal_store.update_signal_peaks(p.code, p.highest_return, p.highest_price)
+        held = [{"code": p.code, "name": p.name, "highest_return": p.highest_return,
+                 "highest_price": p.highest_price, "qty": p.qty,
+                 "took_profit_half": p.took_profit_half,
+                 "strategy_id": (getattr(p, "strategy_ref", None) or {}).get("strategy_id")}
+                for p in engine.positions]
+        return {
+            "ok": True, "mode": "cycle", "trade_date": day,
+            "as_of": target, "bar_ts": until,
+            "decisions": decisions, "buys": buys, "sells": sells,
+            "held": held, "details": details,
+            "sentiment_pct": sentiment, "data_quality": quality,
+            "degraded": degraded + list(ctx.get("degraded") or []),
+            "suspended_codes": sorted(suspended),
+            "unavailable_codes": {c: r for c, r in sorted(unavailable.items())
+                                  if r != UNAVAILABLE_SUSPENDED},
+            "fired_gate": engine.fired_gate,
+            "buy_eval_skipped": list(engine.buy_eval_skipped),
+            "ranking_mode": ctx["ranking_mode"],
+            "pool_source": ctx["pool_source"],
+            "fallback_reason": ctx["fallback_reason"],
+            "pool_empty": ctx["pool_empty"],
+            "prep_snapshot_date": ctx["prep_snapshot_date"],
+            "auction_rows": ctx["auction_rows"],
+            "priority_degraded": list(ctx.get("degraded") or []),
+            "reason_text": (f"周期完成：成交 {len(buys)} 买 / {len(sells)} 卖，"
+                            f"新决策 {len(decisions)} 笔"),
+        }
+
     # ── 数据分级：候选缺日K是买入前提缺失（抛错），持仓缺失则降级剔除 ──
 
     def _usable(self, day: str, codes: set[str], degraded: list[str], label: str) -> set[str]:

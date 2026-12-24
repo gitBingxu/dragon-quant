@@ -31,6 +31,7 @@ TOP_LEVEL_COMMANDS = (
     "factor",
     "buy",
     "sell",
+    "sim-trade",
     "vpa",
     "storage",
     "dashboard",
@@ -140,3 +141,8 @@ def test_g8_group_without_action_behavior_is_pinned(sandbox):
     assert factor_fin.returncode == 2
     assert factor_fin.stdout == ""
     assert "未知 factor fin 子命令" in factor_fin.stderr
+
+    sim_trade = runner().run_cli(["sim-trade"], sandbox=sandbox)
+    assert sim_trade.returncode == 2
+    assert sim_trade.stdout == ""
+    assert "sim-trade {run,config}" in sim_trade.stderr

@@ -4,8 +4,8 @@
   "parser_snapshot": {
     "source": "/tmp/dragon-quant-architecture-research/parser_dump.json",
     "sha256": "8a7543cac6438ee357f9cfd2f627ca78fe4f4c74d716c2afb15605760903d2a2",
-    "node_count": 78,
-    "top_level_count": 21,
+    "node_count": 84,
+    "top_level_count": 22,
     "nodes": [
       {
         "command": "scan",
@@ -828,6 +828,69 @@
           "--workspace",
           "-h"
         ]
+      },
+      {
+        "command": "sim-trade",
+        "flags": [
+          "--help",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade run",
+        "flags": [
+          "--account-id",
+          "--config",
+          "--dry-run",
+          "--endpoint",
+          "--help",
+          "--json",
+          "--once",
+          "--poll-seconds",
+          "--sidecar-cmd",
+          "--strategy",
+          "--strategy-id",
+          "--token",
+          "--workspace",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade config",
+        "flags": [
+          "--help",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade config set",
+        "flags": [
+          "--account-id",
+          "--endpoint",
+          "--help",
+          "--json",
+          "--sidecar-cmd",
+          "--strategy-id",
+          "--token",
+          "--token-stdin",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade config show",
+        "flags": [
+          "--help",
+          "--json",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade config clear",
+        "flags": [
+          "--help",
+          "--json",
+          "-h"
+        ]
       }
     ]
   },
@@ -1477,6 +1540,46 @@
           "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws7_retired_builtin_rejected_and_legacy_saved_selection_maps_on_read"
         ],
         "notes": "workspace/strategy 新命令：隔离沙箱真实子进程。"
+      },
+      "sim-trade": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st1_help_lists_run_and_config_actions"
+        ],
+        "notes": "sim-trade 动作组帮助。"
+      },
+      "sim-trade run": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st2_once_dry_run_json_persists_signal_and_plans_open_buy",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st3_once_dry_run_human_output",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st4_pre_open_rejected",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st5_missing_config_rejected_before_sidecar"
+        ],
+        "notes": "run --once --dry-run / 时间闸门 / 缺配置（真实 sidecar 由单测覆盖）。"
+      },
+      "sim-trade config": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions"
+        ],
+        "notes": "config 动作组。"
+      },
+      "sim-trade config set": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st7_config_set_rejects_bad_endpoint"
+        ],
+        "notes": "写 0600 配置 / 掩码 / 校验。"
+      },
+      "sim-trade config show": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions"
+        ],
+        "notes": "显示掩码与来源。"
+      },
+      "sim-trade config clear": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions"
+        ],
+        "notes": "删除配置。"
       }
     },
     "hidden_aliases": {

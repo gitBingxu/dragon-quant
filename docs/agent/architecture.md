@@ -61,6 +61,10 @@ dragon_quant/
 │   └── live_trade/              # 实盘辅助 buy/sell（纯信号记账）
 │       ├── __init__.py / main.py / service.py / trader.py / signal_engine.py / shadow.py
 │       └── storage.py
+├── sim_trade/                   # 自动模拟交易（sim-trade：掘金仿真 gm sidecar）
+│   ├── __init__.py / main.py / loop.py / config.py / broker.py / jimeng.py
+│   ├── jimeng_sidecar.py        # 独立脚本（stdlib + gm SDK；不 import dragon_quant）
+│   ├── gm_strategy_stub.py / storage.py
 ├── vpa/                         # 量价分析
 │   ├── __init__.py / main.py / engine.py / types.py / report.py / storage.py
 │   └── factors/                 # vol_amount / trend_verify / breakout / divergence
@@ -106,7 +110,7 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 > 每个顶层命令的实现在 `commands/<name>.py` 的 `handle(args, services)`（buy/sell 共用
 > `commands/buy_sell.py` 的 `handle_buy`/`handle_sell`）。测试与脚本应直接走
 > `commands.dispatch` 或命令模块的公共 helper，不存在第二个转发层。真实导航链是
-> `cli → commands → feature 门面 → feature 用例 → 实现`；顶层命令共 19 个（含 `dashboard` 长驻面板——查询为主、BS 派生数据经子进程生成、`premarket` 只读盘前上下文与 `bs-eval` 只读回放）；`app.py`（Composition Root）只是
+> `cli → commands → feature 门面 → feature 用例 → 实现`；顶层命令共 22 个（含 `dashboard` 长驻面板——查询为主、BS 派生数据经子进程生成、`premarket` 只读盘前上下文与 `bs-eval` 只读回放、`sim-trade {run,config}` 自动模拟交易——gm sidecar 子进程连掘金终端，`config` 动作不构造 provider）；`app.py`（Composition Root）只是
 > commands 按需调用的装配支路，不在链上多一跳。
 
 > **入口事实（实测）**：`python -m dragon_quant`（不带子命令）与 `-h` 一样**打印帮助并 exit 0**，
@@ -118,7 +122,8 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 > **模块公共入口**：`scan`（可调用包）；`review.main.run_review/review_dragon`；
 > `review_account.main`（`run_review_account` / `run_incremental_review_account` + `StrategyConfig` / `MarketData`）；
 > `review_account.prep.main`（`run_prep` + `format_advice_lines` / `format_candidate_lines`）；
-> `review_account.live_trade.main.run_buy/run_sell`；
+> `review_account.live_trade.main.run_buy/run_sell/run_cycle`；
+> `sim_trade.main.run_sim_trade`（sim-trade 用例；独立 `sim_trade.jimeng_sidecar` 只依赖 stdlib + gm SDK）；
 > `review_account.auction.main.run_auction/run_auction_recompute`；
 > `review_account.premarket.main.run_premarket`（只读盘前上下文，T0）；
 > `bs_eval.main.run_bs_eval`（BS 假想回放，写 `bs_*` 两表）；
@@ -164,6 +169,8 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 | `dragon_review_strict` | 严格口径 review 结果（侧表） | [review](review.md) |
 | `review_account_runs` / `_snapshots` / `_trades` / `_positions` / `_events` | 账户回测批次、每日快照、交割单、已平仓持仓、决策时间线 | [trading](trading.md) |
 | `buy_sell_signals` | 实盘辅助买卖信号（含半仓腿） | [trading](trading.md) |
+| `sim_trade_orders` | sim-trade 决策→委托映射（唯一键 + 本地/券商状态） | [trading](trading.md) |
+| `sim_trade_fills` | sim-trade 券商成交回报（exec_id 幂等去重） | [trading](trading.md) |
 | `bs_runs` | BS 回放批次元数据（策略/评测器版本、计数器、note） | [bs_eval](bs_eval.md) |
 | `bs_signals` | BS 假想买卖点一行一只龙头（双口径入场、买卖后 5 日窗口、半仓腿） | [bs_eval](bs_eval.md) |
 | `prep_assets` / `prep_snapshots` | 复盘原始资产与计算结果 | [prep-auction](prep-auction.md) |

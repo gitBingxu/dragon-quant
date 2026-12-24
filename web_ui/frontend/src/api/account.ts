@@ -49,6 +49,8 @@ export interface CreateAccountRunInput {
   /** 显式策略选择（覆盖保存选择）；省略时后端消费同一保存状态。 */
   strategy_id?: string;
   strategy_parameters?: Record<string, unknown>;
+  /** 是否启用自动命名个股行情缓存（true 自动命名并优先本地命中/按需补采）。 */
+  use_market_cache?: boolean;
 }
 
 export interface AccountSnapshot {

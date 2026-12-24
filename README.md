@@ -171,14 +171,16 @@ workspace 中保存策略选择并执行用户策略回测/研究；`--no-worksp
 做账户级模拟交易，输出权益曲线、回撤与买点统计——目标不是展示选股收益，而是让决策链可
 回放、可验证。见 [review](docs/agent/review.md) 与 [trading](docs/agent/trading.md)。
 
-BS 策略反复回测可显式启用命名行情缓存（默认关闭，未指定时完全走原路径）：
+BS 策略反复回测可显式启用命名行情缓存（CLI 默认关闭，未指定时完全走原路径）：
 
 ```bash
 dragon-quant review-account --from 20260622 --to 20261218 --market-cache bs-december
 dragon-quant review-account --from 20260622 --to 20261218 --market-cache bs-december --market-cache-only --json
 ```
 
-缓存文件为 `$DQ_DATA_DIR/cache/account-market/<NAME>.sqlite3`（首次真实访问惰性创建，可被现有缓存清理命令删除），固定创建时最新完整收盘交易日为研究截止日 `anchor_date`；晚于截止日的请求明确报错（重新采集用新名称），同一名称不无声覆盖已验证行情（数值/成员/观测状态冲突或陈旧截短响应会显式报错并保留旧视图；日K 已观测请求窗口按冻结视图分档，后续扩大补采不会改变此前窗口切片/首根口径），`--market-cache ""` 按非法名称拒绝而不静默走普通模式。`--market-cache-only` 只读、不联网/不写缓存，未知覆盖缺口与未验证边界外缺日K明确失败（不会当作停牌）。缓存不消费 `stock_daily` / 旧雪球/旧换手率数据，不改变普通账户回测、Web 或 `buy`/`sell`。语义与统计字段见 [trading](docs/agent/trading.md)。
+Web `/account`「生成回测记录」默认勾选「使用个股 K 线缓存」（每次弹窗打开初始化为 true，提交中禁用）：优先命中本地日K/5分钟K，缺失时经 TDX 校验自动补采，并按上海自然日与 15:05 收盘门限自动命名 `webui-YYYYMMDD-preclose` / `webui-YYYYMMDD-postclose`（同自然日同阶段跨策略、日期范围、初始资金共用；跨自然日或 15:05 后换新名称，不复用用户 CLI 自定义名称；不同名称的缓存文件相互隔离）；自动模式允许 calendar 将晚于已验证 `anchor_date` 的请求结束日收敛到该最近已收盘交易日（落库与显示名同普通 Web 按实际最后快照，保留 `requested_date_to`/`date_to_clamped`），无交易日明确报错；取消勾选则退回普通 `MarketData`（原有按日期 `DataCache` 行为）。该自动缓存仅覆盖「生成回测记录」全量入口，增量回测保持既有行为，其历史 `run_meta.market_cache` 只对应首次全量生成。
+
+缓存文件为 `$DQ_DATA_DIR/cache/account-market/<NAME>.sqlite3`（首次真实访问惰性创建，可被现有缓存清理命令删除），固定创建时最新完整收盘交易日为研究截止日 `anchor_date`；显式命名晚于截止日的请求明确报错（重新采集用新名称），同一名称不无声覆盖已验证行情（数值/成员/观测状态冲突或陈旧截短响应会显式报错并保留旧视图；日K 已观测请求窗口按冻结视图分档，后续扩大补采不会改变此前窗口切片/首根口径），`--market-cache ""` 按非法名称拒绝而不静默走普通模式。`--market-cache-only` 只读、不联网/不写缓存，未知覆盖缺口与未验证边界外缺日K明确失败（不会当作停牌）。缓存不消费 `stock_daily` / 旧雪球/旧换手率数据，不改变普通账户回测、CLI 默认路径或 `buy`/`sell`（CLI 原有 opt-in 语义不变）。语义与统计字段见 [trading](docs/agent/trading.md)。
 
 ### 数据与存储
 

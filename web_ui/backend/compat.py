@@ -228,17 +228,31 @@ def create_account_run(payload: dict, *, default_source: str,
         # 研究消融开关不得经普通账户生成入口开启。
         raise ValueError(
             "research_prep_bypass 仅限内部对照实验，不能作为账户参数")
-    result = run_account(
-        date_from=date_from,
-        date_to=date_to,
-        initial_cash=initial_cash,
-        source=source,
-        strategy_name=strategy_name,
-        verbose=False,
-        display_name=display_name,
-        strategy_params=params,
-        **({"selection": selection} if selection is not None else {}),
-    )
+
+    # KR2：仅 JSON true 启用自动命名行情缓存；false/省略保持普通 MarketData 路径，
+    # 且不向注入的调用方新增 kwargs（兼容旧调用签名）。null/字符串/数字等显式拒绝。
+    use_market_cache = False
+    if "use_market_cache" in payload:
+        raw_use_cache = payload.get("use_market_cache")
+        if not isinstance(raw_use_cache, bool):
+            raise ValueError("use_market_cache 必须是布尔值 true/false")
+        use_market_cache = raw_use_cache
+
+    run_kwargs = {
+        "date_from": date_from,
+        "date_to": date_to,
+        "initial_cash": initial_cash,
+        "source": source,
+        "strategy_name": strategy_name,
+        "verbose": False,
+        "display_name": display_name,
+        "strategy_params": params,
+    }
+    if selection is not None:
+        run_kwargs["selection"] = selection
+    if use_market_cache:
+        run_kwargs["use_market_cache"] = True
+    result = run_account(**run_kwargs)
     run = account.get_review_account_run(int(result["run_id"]))
     return {"data": run, "run_id": result["run_id"]}
 

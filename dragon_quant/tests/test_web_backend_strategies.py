@@ -507,3 +507,60 @@ def test_incremental_missing_or_invalid_ref_still_reaches_service():
                          json={}).json() == {"error": "missing run_id"}
     assert disabled.post("/api/account/runs/incremental",
                          json={"run_id": 999}).json() == {"error": "run not found"}
+
+
+def test_account_run_use_market_cache_payload_contract_and_lock(tmp_path):
+    """KR2：仅 JSON true 传 use_market_cache；false/省略不新增 kwargs；非 bool 400。"""
+    from web_ui.backend.deps import account_repository, run_account_backtest
+    from web_ui.backend.routers.account import _account_run_lock
+
+    captured = []
+
+    class _Account:
+        def get_review_account_run(self, run_id):
+            return {"id": run_id}
+
+    def sentinel(**kwargs):
+        captured.append(kwargs)
+        return {"run_id": 9}
+
+    app = create_app(DashboardSettings(workspace_path=str(tmp_path / "missing")))
+    app.dependency_overrides[run_account_backtest] = lambda: sentinel
+    app.dependency_overrides[account_repository] = lambda: _Account()
+    client = TestClient(app, base_url="http://localhost")
+    body = {"date_from": "2026-11-02", "date_to": "2026-11-06"}
+
+    # true：显式透传布尔 True；既有策略注入仍保留。
+    response = client.post("/api/account/runs",
+                           json={**body, "use_market_cache": True,
+                                 "strategy_name": "dragon_pullback_daily"})
+    assert response.status_code == 201, response.text
+    assert captured[-1].get("use_market_cache") is True
+    assert captured[-1]["strategy_name"] == "builtin:bs_optimized"
+
+    # false / 省略：走普通路径且不向注入调用方新增 kwargs。
+    for payload in ({**body, "use_market_cache": False}, body):
+        response = client.post("/api/account/runs", json=payload)
+        assert response.status_code == 201, response.text
+        assert "use_market_cache" not in captured[-1]
+
+    # 非 bool（字符串/数字/null/数组/对象）→ 400，不进入服务。
+    count = len(captured)
+    for bad in ("true", 1, 0, 1.0, None, [], ["true"], {}):
+        response = client.post("/api/account/runs",
+                               json={**body, "use_market_cache": bad})
+        assert response.status_code == 400, (bad, response.text)
+        assert "use_market_cache" in response.json()["error"]
+    assert len(captured) == count
+
+    # 单飞锁与跨站校验保持不变。
+    with _account_run_lock:
+        locked = client.post("/api/account/runs",
+                             json={**body, "use_market_cache": True})
+        assert locked.status_code == 409
+        assert locked.json() == {"error": "account run already in progress"}
+    evil = client.post("/api/account/runs",
+                       json={**body, "use_market_cache": True},
+                       headers={"Origin": "http://evil.example"})
+    assert evil.status_code == 400
+    assert len(captured) == count

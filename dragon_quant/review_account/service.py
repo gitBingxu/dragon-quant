@@ -144,7 +144,8 @@ def run_review_account(date_from: str,
                        selection=None,
                        use_worker=None,
                        market_cache: Optional[str] = None,
-                       market_cache_only: bool = False) -> dict:
+                       market_cache_only: bool = False,
+                       use_market_cache: bool = False) -> dict:
     """运行账户级交易模拟并持久化结果。
 
     ``services`` 为可选 M2 装配注入口：传入且其 ``providers`` 非空时，K 线
@@ -153,9 +154,18 @@ def run_review_account(date_from: str,
 
     ``selection`` 为 workspace 策略选择（:class:`dragon_quant.workspace.StrategySelection`）；
     省略时逐位复用内建规则（旧行为不变）。
+
+    ``use_market_cache=True`` 为 Web 自动模式：自动生成 ``webui-YYYYMMDD-preclose``
+    / ``webui-YYYYMMDD-postclose`` 命名缓存（15:05 收盘门限），并允许 calendar 将
+    请求结束日收敛到固定 anchor；与显式 ``market_cache`` / ``market_cache_only``
+    互斥。
     """
     if strategy_params is not None and not isinstance(strategy_params, dict):
         raise ValueError("strategy_params 必须是 JSON 对象")
+    if not isinstance(use_market_cache, bool):
+        raise ValueError("use_market_cache 必须是布尔值")
+    if use_market_cache and (market_cache is not None or market_cache_only):
+        raise ValueError("use_market_cache 不能与 market_cache / market_cache_only 同时使用")
     if market_cache_only and market_cache is None:
         raise ValueError("--market-cache-only 必须与 --market-cache NAME 同时使用")
     if market_cache is not None:
@@ -179,16 +189,22 @@ def run_review_account(date_from: str,
                                     "strategy_name": strategy_name, "initial_cash": initial_cash})
     runtime, resolver, strategy_ref = _build_strategy_runtime(
         selection, cfg, use_worker=use_worker)
+    cache_name = market_cache
+    if use_market_cache:
+        from dragon_quant.review_account.cached_market import auto_cache_name
+        cache_name = auto_cache_name()
     market = None
     try:
-        if market_cache is not None:
+        if cache_name is not None:
             from dragon_quant.review_account.cached_market import CachedAccountMarket
-            provider = None if market_cache_only else _kline_provider_from_services(services)
-            if not market_cache_only and provider is None:
+            only = bool(market_cache_only)
+            provider = None if only else _kline_provider_from_services(services)
+            if not only and provider is None:
                 from dragon_quant.infra.provider.tdx import TdxProvider
                 provider = TdxProvider()
-            market = CachedAccountMarket(name=market_cache, provider=provider,
-                                         only=bool(market_cache_only))
+            market = CachedAccountMarket(
+                name=cache_name, provider=provider, only=only,
+                clamp_calendar_end=use_market_cache)
             sim = AccountSimulator(cfg, data=market, runtime=runtime,
                                    runtime_resolver=resolver)
         else:

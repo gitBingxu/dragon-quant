@@ -129,3 +129,8 @@ main 决策选择 A：在获得独立信任来源前不做人工替代、不猜�
 - `npm test` → 175 pass, 0 fail；`git diff --check` 与新增文件尾空白检查 → 无输出。
 
 限制不变：按决策 A，真实 gm 3.0.194 无公开账户类型可信映射，真实 sidecar 返回 unverified fail-closed，真机无法通过 check/start/order_volume 发单；离线 fake 测试不代表真实仿真交易成功。
+
+## 2026-12-25 增量验证（DQ-LOCK-01）
+
+- 前置增强沿用默认关闭语义（BS 默认跳过关闭的 auction/factor）；`prepare_live_inputs` 绑定协作取消上下文、竞价 `require_verified=True`、批次失败/部分/证据失效不放行依赖买入且不构建依赖竞价的伪成功因子；健康持仓保护性卖出、status/stop 独立不变。
+- 持久化 day_prep 复用前重新核验 auction 批次完整性与因子值存在性；`sim-trade config set/clear` 用 `config` 资源锁覆盖读-合并-原子替换/清除。独立子进程回归见 `dragon_quant/tests/test_cli_resource_locks.py`。

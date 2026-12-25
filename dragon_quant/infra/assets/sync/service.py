@@ -13,6 +13,7 @@ M6 起按**分区**处理（``date`` / ``period`` / ``period_raw`` / ``static``�
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import shutil
@@ -47,6 +48,38 @@ DEFAULT_DATE_LIMIT = 30
 _MIN_FREE_BYTES = 16 * 1024 * 1024
 WARN_SHARD_BYTES = 16 * 1024 * 1024
 MAX_SHARD_BYTES = 32 * 1024 * 1024
+
+
+def _source_lock_spec(source_name: str, partition: str):
+    if source_name in ("prep", "prepsnap"):
+        return ("prep", partition)
+    if source_name in ("auction", "auctionsnap"):
+        return ("auction_v2", partition)
+    if source_name == "dragons":
+        return ("dragons", f"v2:{partition}")
+    if source_name == "factor":
+        if codec.partition_kind(partition) == "date":
+            return ("factor", partition)
+        return ("factor", f"static:{partition}")
+    if source_name == "fin":
+        return ("factor", f"fin:{partition}")
+    return None
+
+
+@contextlib.contextmanager
+def _partition_read_lock(source, partition: str, dry_run: bool):
+    """push 非 dry-run 时按目标资源持共享读锁，避免导出读到半写分区。"""
+    spec = None if dry_run else _source_lock_spec(
+        getattr(source, "name", ""), partition)
+    if spec is None:
+        yield
+        return
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+    from dragon_quant.infra.assets import db as assets_db
+
+    root = assets_db._assets_resource_root(getattr(source, "db_path", None))
+    with resource_lock(spec[0], spec[1], shared=True, root=root):
+        yield
 
 
 def _result(ok: bool, fatal: bool, failed: list, summary: dict) -> dict:
@@ -334,7 +367,8 @@ def _push_partition(backend, sources, *, state, watermarks, volatile,
         if not source_local:
             # 远端曾有该源条目、本地已无行 → 读取空结果，交给收缩保护判定
             # （绝不静默保留已消失的数据，也绝不静默删除）。
-            batch = source.read_partition(partition)
+            with _partition_read_lock(source, partition, dry_run):
+                batch = source.read_partition(partition)
             if batch.failed:
                 report.failed.extend(batch.failed)
                 report.dates.append({"partition": partition,
@@ -350,7 +384,8 @@ def _push_partition(backend, sources, *, state, watermarks, volatile,
             reused_sources.append(source.name)
             continue
         try:
-            batch = source.read_partition(partition)
+            with _partition_read_lock(source, partition, dry_run):
+                batch = source.read_partition(partition)
         except Exception as exc:
             report.failed.append({
                 "partition": partition, "kind": "source", "source": source.name,

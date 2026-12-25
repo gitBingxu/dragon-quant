@@ -139,10 +139,30 @@ def validate_for_run(cfg: SimAccountConfig) -> None:
             f"endpoint 格式应为 HOST:PORT（如 192.168.9.128:7001），当前: {cfg.endpoint!r}")
 
 
+def _config_lock_root(file_path: Path) -> Path:
+    """配置锁根：默认 DATA_DIR（secrets 的父目录）；显式测试路径用其父目录。"""
+    parent = Path(file_path).expanduser().parent
+    if parent.name == "secrets":
+        return parent.parent
+    return parent
+
+
 def save_config(updates: Mapping[str, str | None], *,
                 path: str | Path | None = None) -> tuple[Path, dict]:
-    """局部更新并原子写入（POSIX 0600）。只覆盖传入的非 None 字段。"""
+    """局部更新并原子写入（POSIX 0600）。只覆盖传入的非 None 字段。
+
+    读旧文件 → 合并 → 临时文件 + ``os.replace`` 全程持 ``config`` 资源锁，
+    避免并发 set 互相覆盖丢失更新。
+    """
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
     file_path = Path(path) if path is not None else config_path()
+    with resource_lock("config", "global", root=_config_lock_root(file_path)):
+        return _save_config_locked(updates, file_path=file_path)
+
+
+def _save_config_locked(updates: Mapping[str, str | None], *,
+                        file_path: Path) -> tuple[Path, dict]:
     existing = _read_file(file_path)
     merged = dict(existing)
     for key in FIELDS:
@@ -184,13 +204,19 @@ def save_config(updates: Mapping[str, str | None], *,
 
 
 def clear_config(*, path: str | Path | None = None) -> dict:
-    """删除配置文件（不存在也返回 ok=True）；不动数据库与其它文件。"""
+    """删除配置文件（不存在也返回 ok=True）；不动数据库与其它文件。
+
+    与 set 共用 ``config`` 资源锁（读取/合并/原子替换/清除互斥）。
+    """
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
     file_path = Path(path) if path is not None else config_path()
-    removed = False
-    if file_path.exists():
-        file_path.unlink()
-        removed = True
-    return {"ok": True, "path": str(file_path), "removed": removed}
+    with resource_lock("config", "global", root=_config_lock_root(file_path)):
+        removed = False
+        if file_path.exists():
+            file_path.unlink()
+            removed = True
+        return {"ok": True, "path": str(file_path), "removed": removed}
 
 
 def load_account_identity(*, env: Mapping[str, str] | None = None,

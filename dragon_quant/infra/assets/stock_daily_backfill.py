@@ -222,113 +222,119 @@ def backfill_stock_daily(args, services) -> dict:
             fetched=[], updated=[], skipped=[], failed=[], warnings=[],
             window=window_view)
 
-    providers = getattr(services, "providers", None)
-    tdx = getattr(providers, "tdx", None)
-    if tdx is None:
-        return _failure("无可用 tdx provider；请检查依赖与数据源配置", "env")
+    from contextlib import nullcontext
+    from dragon_quant.infra.storage.resource_locks import resource_lock
 
-    if not detected:
-        return _payload(
-            ok=True, dry_run=False, target_date=target_date,
-            latest_bar_date=latest_bar_date, lookback_days=days,
-            detected=[], missing=missing, stale=stale,
-            fetched=[], updated=[], skipped=[], failed=[], warnings=[],
-            window=window_view)
+    lock_ctx = (resource_lock("prep", target_date)
+                if not dry_run else nullcontext())
+    with lock_ctx:
+        providers = getattr(services, "providers", None)
+        tdx = getattr(providers, "tdx", None)
+        if tdx is None:
+            return _failure("无可用 tdx provider；请检查依赖与数据源配置", "env")
 
-    try:
-        raw_fetched = tdx.batch_get_daily_klines(
-            detected, days=STOCK_DAILY_DAYS, end_date=target_date)
-    except Exception as exc:  # transport 整体失败：不写库，exit 1
+        if not detected:
+            return _payload(
+                ok=True, dry_run=False, target_date=target_date,
+                latest_bar_date=latest_bar_date, lookback_days=days,
+                detected=[], missing=missing, stale=stale,
+                fetched=[], updated=[], skipped=[], failed=[], warnings=[],
+                window=window_view)
+
+        try:
+            raw_fetched = tdx.batch_get_daily_klines(
+                detected, days=STOCK_DAILY_DAYS, end_date=target_date)
+        except Exception as exc:  # transport 整体失败：不写库，exit 1
+            return _payload(
+                ok=False, dry_run=False, target_date=target_date,
+                latest_bar_date=latest_bar_date, lookback_days=days,
+                detected=detected, missing=missing, stale=stale,
+                fetched=[], updated=[], skipped=[], failed=[
+                    {"code": None, "reason": f"{type(exc).__name__}: {exc}",
+                     "kind": "transport"}],
+                warnings=[], window=window_view)
+
+        raw_fetched = raw_fetched if isinstance(raw_fetched, dict) else {}
+        from dragon_quant.infra.assets.stock_daily import price_basis_summary
+        converted = {
+            code: convert_daily_bars(raw_fetched.get(code), target_date)
+            for code in detected
+        }
+        converted = {code: bars for code, bars in converted.items() if bars}
+        fetched = [code for code in detected if code in converted]
+        skipped = [code for code in detected if code not in converted]
+
+        existing, corrupt_error = _read_existing(target_date)
+        warnings: list[str] = []
+        if corrupt_error is not None:
+            warnings.append("existing_payload_corrupt")
+        rows = dict(existing.get("rows") or {}) if isinstance(existing, dict) else {}
+        # partial 行没有池清单（requested_codes 是补采 codes），一律按扩池 20 根。
+        pool_scope: set[str] = set()
+        if isinstance(existing, dict) and existing.get("partial") is not True:
+            pool_scope = set(existing.get("requested_codes") or [])
+        limits = {code: (POOL_MAX_BARS if code in pool_scope
+                         else PLAN_CANDIDATE_MAX_BARS)
+                  for code in converted}
+        to_merge = {code: raw_fetched.get(code) for code in converted}
+        merged_rows = merge_daily_rows(rows, to_merge, target_date, limits=limits)
+
+        updated: list[str] = []
+        failed: list[dict] = []
+        ok = True
+        if fetched:
+            audit = {
+                "at": clock.now(SHANGHAI).isoformat(timespec="seconds"),
+                "lookback_days": days,
+                "target_date": target_date,
+                "requested": list(detected),
+                "returned": fetched,
+                "missing": skipped,
+            }
+            if corrupt_error is not None:
+                audit["previous_corrupt"] = corrupt_error
+            if isinstance(existing, dict):
+                payload = dict(existing)
+                payload["rows"] = merged_rows
+                payload["price_basis"] = price_basis_summary(merged_rows)
+                payload["backfill"] = audit
+            else:
+                payload = {
+                    "as_of": today,
+                    "trade_date": target_date,
+                    "requested_codes": list(detected),
+                    "returned_codes": fetched,
+                    "missing_codes": skipped,
+                    "rows": merged_rows,
+                    "price_basis": price_basis_summary(merged_rows),
+                    "coverage": {
+                        "requested": len(detected),
+                        "returned": len(fetched),
+                        "missing": skipped,
+                        "ratio": round(len(fetched) / len(detected), 4)
+                        if detected else None,
+                    },
+                    "truncated": False,
+                    "review_codes": [],
+                    "review_health": {"status": "ok", "note": None, "missing": []},
+                    "partial": True,
+                    "backfill": audit,
+                }
+            try:
+                assets_db.save_prep_assets(target_date, {"stock_daily": payload})
+                updated = fetched
+            except Exception as exc:  # 写库失败：整体回滚（save_prep_assets 单事务）
+                ok = False
+                failed.append({"code": None,
+                               "reason": f"{type(exc).__name__}: {exc}",
+                               "kind": "write"})
+
         return _payload(
-            ok=False, dry_run=False, target_date=target_date,
+            ok=ok, dry_run=False, target_date=target_date,
             latest_bar_date=latest_bar_date, lookback_days=days,
             detected=detected, missing=missing, stale=stale,
-            fetched=[], updated=[], skipped=[], failed=[
-                {"code": None, "reason": f"{type(exc).__name__}: {exc}",
-                 "kind": "transport"}],
-            warnings=[], window=window_view)
-
-    raw_fetched = raw_fetched if isinstance(raw_fetched, dict) else {}
-    from dragon_quant.infra.assets.stock_daily import price_basis_summary
-    converted = {
-        code: convert_daily_bars(raw_fetched.get(code), target_date)
-        for code in detected
-    }
-    converted = {code: bars for code, bars in converted.items() if bars}
-    fetched = [code for code in detected if code in converted]
-    skipped = [code for code in detected if code not in converted]
-
-    existing, corrupt_error = _read_existing(target_date)
-    warnings: list[str] = []
-    if corrupt_error is not None:
-        warnings.append("existing_payload_corrupt")
-    rows = dict(existing.get("rows") or {}) if isinstance(existing, dict) else {}
-    # partial 行没有池清单（requested_codes 是补采 codes），一律按扩池 20 根。
-    pool_scope: set[str] = set()
-    if isinstance(existing, dict) and existing.get("partial") is not True:
-        pool_scope = set(existing.get("requested_codes") or [])
-    limits = {code: (POOL_MAX_BARS if code in pool_scope
-                     else PLAN_CANDIDATE_MAX_BARS)
-              for code in converted}
-    to_merge = {code: raw_fetched.get(code) for code in converted}
-    merged_rows = merge_daily_rows(rows, to_merge, target_date, limits=limits)
-
-    updated: list[str] = []
-    failed: list[dict] = []
-    ok = True
-    if fetched:
-        audit = {
-            "at": clock.now(SHANGHAI).isoformat(timespec="seconds"),
-            "lookback_days": days,
-            "target_date": target_date,
-            "requested": list(detected),
-            "returned": fetched,
-            "missing": skipped,
-        }
-        if corrupt_error is not None:
-            audit["previous_corrupt"] = corrupt_error
-        if isinstance(existing, dict):
-            payload = dict(existing)
-            payload["rows"] = merged_rows
-            payload["price_basis"] = price_basis_summary(merged_rows)
-            payload["backfill"] = audit
-        else:
-            payload = {
-                "as_of": today,
-                "trade_date": target_date,
-                "requested_codes": list(detected),
-                "returned_codes": fetched,
-                "missing_codes": skipped,
-                "rows": merged_rows,
-                "price_basis": price_basis_summary(merged_rows),
-                "coverage": {
-                    "requested": len(detected),
-                    "returned": len(fetched),
-                    "missing": skipped,
-                    "ratio": round(len(fetched) / len(detected), 4)
-                    if detected else None,
-                },
-                "truncated": False,
-                "review_codes": [],
-                "review_health": {"status": "ok", "note": None, "missing": []},
-                "partial": True,
-                "backfill": audit,
-            }
-        try:
-            assets_db.save_prep_assets(target_date, {"stock_daily": payload})
-            updated = fetched
-        except Exception as exc:  # 写库失败：整体回滚（save_prep_assets 单事务）
-            ok = False
-            failed.append({"code": None,
-                           "reason": f"{type(exc).__name__}: {exc}",
-                           "kind": "write"})
-
-    return _payload(
-        ok=ok, dry_run=False, target_date=target_date,
-        latest_bar_date=latest_bar_date, lookback_days=days,
-        detected=detected, missing=missing, stale=stale,
-        fetched=fetched, updated=updated, skipped=skipped,
-        failed=failed, warnings=warnings, window=window_view)
+            fetched=fetched, updated=updated, skipped=skipped,
+            failed=failed, warnings=warnings, window=window_view)
 
 
 __all__ = ["COMMAND", "MAX_LOOKBACK_DAYS", "normalize_codes",

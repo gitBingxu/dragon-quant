@@ -359,6 +359,17 @@ def _handle_config(args, as_json: bool) -> None:
         else:
             print(f"❌ 模拟账户配置失败：{exc}", file=sys.stderr)
         sys.exit(1)
+    except Exception as exc:
+        from dragon_quant.commands._shared import is_lock_busy, lock_busy_payload
+
+        if not is_lock_busy(exc):
+            raise
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc),
+                              **lock_busy_payload(exc)}, ensure_ascii=False))
+        else:
+            print(f"❌ 模拟账户配置失败：{exc}", file=sys.stderr)
+        sys.exit(1)
 
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

@@ -708,6 +708,9 @@ def test_prepare_live_inputs_calls_auction_then_factor_and_flags_empty_build(mon
     calls = []
 
     class Outcome:
+        batch = {"batch_id": "b-test", "request_key": "r-test",
+                 "complete": True, "status": "success", "mode": "collect"}
+
         def __init__(self, payload, exit_code=0):
             self.payload = payload
             self.exit_code = exit_code
@@ -728,6 +731,12 @@ def test_prepare_live_inputs_calls_auction_then_factor_and_flags_empty_build(mon
                     for name in (kw.get("only") or ())}}]}
 
     monkeypatch.setattr(live_engine, "run_auction", fake_auction)
+    monkeypatch.setattr(
+        live_engine, "verify_auction_evidence",
+        lambda day, batch, **kw: {"ok": True, "complete": True,
+                                  "batch_id": (batch or {}).get("batch_id", "b-test"),
+                                  "request_key": (batch or {}).get("request_key", "r-test"),
+                                  "status": "success"})
     monkeypatch.setattr(live_engine, "factor_store", type("S", (), {
         "get_day_values": staticmethod(lambda *a, **k: {"values": {}})}))
     from dragon_quant.infra.factor import service as fservice
@@ -1876,12 +1885,20 @@ def test_f15_tdx_rolling_minute_fixture_and_auction_verified_open():
 def test_f15_factor_stale_rows_not_success_evidence(monkeypatch):
     from dragon_quant.review_account.live_trade import live_engine
     class Outcome:
+        batch = {"batch_id": "b-f15", "request_key": "r-f15",
+                 "complete": True, "status": "success", "mode": "collect"}
         payload = {"ok": True, "pool_empty": False,
                    "candidate_codes": ["600001"], "snapshot_saved_count": 1}
         exit_code = 0
         mode = "collect"
         warnings = []
     monkeypatch.setattr(live_engine, "run_auction", lambda **k: Outcome())
+    monkeypatch.setattr(
+        live_engine, "verify_auction_evidence",
+        lambda day, batch, **kw: {"ok": True, "complete": True,
+                                  "batch_id": (batch or {}).get("batch_id", "b-f15"),
+                                  "request_key": (batch or {}).get("request_key", "r-f15"),
+                                  "status": "success"})
     from dragon_quant.infra.factor import service as fservice
     def fake_build(**kw):
         return {"ok": True, "dates": [kw.get("date")], "build_ids": [1],

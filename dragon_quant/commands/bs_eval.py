@@ -41,6 +41,16 @@ def handle(args, services):
             services=services,
         )
     except Exception as exc:  # noqa: BLE001 - 运行期失败统一 exit 1
+        from dragon_quant.commands._shared import is_lock_busy, lock_busy_payload
+
+        if is_lock_busy(exc):
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(exc),
+                                  **lock_busy_payload(exc)},
+                                 ensure_ascii=False, indent=2))
+            else:
+                print(f"❌ bs-eval 失败：{exc}", file=sys.stderr)
+            raise SystemExit(1)
         print(f"❌ bs-eval 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         raise SystemExit(1)
 

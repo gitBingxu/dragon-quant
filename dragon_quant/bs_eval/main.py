@@ -79,6 +79,19 @@ def run_bs_eval(*, date_from: Optional[str] = None,
                 date_to: Optional[str] = None, limit: Optional[int] = None,
                 force: bool = False, source: str = "v2",
                 services=None, data=None, verbose: bool = True) -> dict:
+    """bs-eval 公共入口：CLI/Web 共用数据目录写锁串行写 bs_* 两表。"""
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    with resource_lock("bs_eval", "global"):
+        return _run_bs_eval_body(
+            date_from=date_from, date_to=date_to, limit=limit, force=force,
+            source=source, services=services, data=data, verbose=verbose)
+
+
+def _run_bs_eval_body(*, date_from: Optional[str] = None,
+                      date_to: Optional[str] = None, limit: Optional[int] = None,
+                      force: bool = False, source: str = "v2",
+                      services=None, data=None, verbose: bool = True) -> dict:
     """批量回放全部 ``dragons_v2`` 行并落库；返回批次汇总。"""
 
     if (source or "").lower() != "v2":

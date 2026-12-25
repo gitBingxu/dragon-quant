@@ -117,3 +117,17 @@ python -m dragon_quant factor fin status
 
 - `prep_review` 因子 `REVIEW_CONFIG_VERSION="review_baseline_v2"`、`REVIEW_CONFIG_HASH="5a259e87556e"`（与 review config 单一真源一致）；既有 definition 不重定义，旧 config_hash 快照按现有 fail-closed 机制不可比。
 - `stock_daily` 日 K 行新增 `price_basis`（新取回 `"none"`=不复权；旧数据缺失/`"qfq"` 记 `unknown`/旧口径），payload 增加 `price_basis` 摘要（`{"default","non_raw_codes"}`）；旧 QFQ/未知不与新 raw 混为同一序列（`merge_daily_rows` 整段替换、拒绝混合口径序列，且拉取不完整时不得静默丢旧非零 bar）；消费方在绝对开盘/收盘比较时须按 `price_basis` 显式降级：T+1 反馈 gap 优先用 `official_prev_close`（若存在），否则 gap 明确未知（`prev_close_basis_unknown`）并降级 `daily_price_basis_unknown`。`volume_ratio_5d` 因子仍为虚拟末笔匹配量比旧口径；真实 opening print 字段（`opening_*`）独立新增，未被重定义为旧因子名。
+
+## 2026-12-25 并发治理与上游竞价证据
+
+- 公共单日入口 `engine.build_date` 按 `factor:<trade_date>` 独占（区间调用逐日获取/释放；only/全量/workspace/报告都在锁内）；因子 SQL 写入口与 `engine.build_date` 同时持 `derived_guard` 共享，与 `assets purge-derived` 独占互斥。
+- 依赖 auction 源的因子构建额外持 `auction_v2:<trade_date>` 共享锁与上游发布协调；若 `auction_runs` 已有批次记录但不完整/失败/部分/失效/摘要不符，则不读取旧 `auction_snapshots` 冒充成功（旧库无批次记录仍保持历史离线兼容）。prep/live 的失败依赖不再产出伪成功因子。
+
+## 2026-12-25 主验收增量返修（F2/F5）
+
+- 因子直接写入口按明确资源互斥：`replace_factor_day`/`replace_sector_day`/`record_build_run` 持 `factor:<trade_date>` 独占 + 派生守护；`save_registry_snapshots`/`save_model_snapshot` 持 `factor:static:static-factor` 独占；`fin` 写入持 `fin:<date>`/`fin:fin-<period>`/`fin:finraw-<period>`/`fin:static-fin`，与 `assets push/pull` 对应共享/独占键一致。
+- 不同日期普通构建除静态注册表短事务外仍并行；静态 registry/model 写入冲突/恢复/导出支持显式共享-独占互斥。`engine.build_date` 遇锁 busy 直接上抛（不吞成 warning）。
+
+## 2026-12-25 增量修正 B1（purge 失效事务与竞价协调）
+
+- `assets purge-derived --apply` 持 `derived_guard` 独占；`auction` 采集/重算整轮持同一守护共享、`prep`/factor 写共享，形成共享-独占互斥。删除 `prep_snapshots` 与按请求 prep 日期失效关联 `auction_runs` 在同一 SQLite 事务内完成：任何回滚两者均不变，旧库无 `auction_runs` 兼容，非依赖批次与 `auction_assets`/`auction_snapshots`/历史行不动。只读 `plan_purge`/dry-run 仍无锁零副作用；不按日期逐个占句柄、不在 SQL 事务内等文件锁。

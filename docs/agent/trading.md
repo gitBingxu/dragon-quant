@@ -169,3 +169,17 @@ python -m dragon_quant sell --live --json
 - 严格 T-1：无法确认紧邻交易日时不使用更早快照充当昨日计划（11-20 不用 11-18）；`dragons.days[]` 区分 `empty`（scan 成功零真龙）与 `missing`（无 scan 记录）。
 - 真实 09:25 opening print 与 `auction`/`prep` 真实额比字段见 `prep-auction.md`；T+1 反馈缺真实额比但满足独立失效仍 `invalidated`，gap 达标且无独立负条件但量比未知 → `unknown`（`opening_ratio_unknown`）；日K价基未知且缺 `official_prev_close` 时 gap 未知 `prev_close_basis_unknown`。
 - `prep` 无 `--date` 默认今日盘后（非交易日/未过 16:40 拒绝并提示 `--date`，不重写旧快照）；premarket 对 `proven_gap=true` 或晚写/血缘冲突计划给 `plan_usable=false`、候选最多 `observe_only`；详见 `prep-auction.md` / `premarket.md`。
+
+## 2026-12-25 并发治理
+
+- 旧 `buy`/`sell`/`run_cycle` 共用 `signal_ledger:global` 锁，从读状态到最终信号写入全程持有（`--live` 只读计划不加锁）；超时默认 10s，CLI `--json` 输出 `error_type=lock_busy` + 脱敏 `lock` 字段并退出非零。
+- `sim-trade` 账户级运行/控制锁保留；`config set/clear` 用 `config:global`（5s）覆盖读取→合并→原子替换/清除；`prepare_live_inputs` 后台前置等待可协作取消、不把 exit 0 当成功，竞价/因子证据失效会重新核验；保护性卖出与 status/stop 独立。BS 参数/账户身份门禁/凭证不变。
+
+## 2026-12-25 主验收增量返修（F1/F2/F3）
+
+- `prepare_live_inputs` 竞价证据严格核验确切 `batch_id`、`request_key`、`mode=collect` 与当前快照摘要；无证据、二次读取失败、损坏、重算成功、被后续 `--force` 新成功替代均阻断依赖项买入并给 `degraded` 原因。因子构建期间/后再核验一次；无需 factor 的返回同样校验。
+- 持久化 `sim_trade_day_prep` 与运行中 `session.prep` 复用改为 `wait=False` 即时共享锁核验：绑定确切批次/快照/请求及全部已产出依赖因子的行数（不是保留某一行即放行）；被 force/重算/pull 等失效后清空会话前置并允许重新准备（主循环不等待长锁、不作网络获取），健康持仓保护性卖出/status/stop 独立；默认关闭竞价增强路径不引入强制校验。
+
+## 2026-12-25 增量修正 W1
+
+- 回归固化了四进程场景：两条同根 `auction`（一条持锁采集、一条等待）与两账户 `sim-trade start`；停第一个账户成功时持锁采集仍在运行，另一账户等待；放行后仅一次采集、一个成功批次，无任何订单，两账户均 `verified_stopped`。持久化 `day_prep` 与运行中 `session.prep` 在 force/重算/恢复后失效拒用，默认关闭增强不强制校验。

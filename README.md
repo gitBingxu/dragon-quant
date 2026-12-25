@@ -317,3 +317,12 @@ archived_md/         # 已落地的调研与技术方案
 - `prep` 无 `--date` 默认今日盘后（非交易日/未过 16:40 拒绝并提示显式 `--date`，不重写旧快照；`--recompute` 无日期仅锚定最近真实 prep 资产/快照日）；aux-only 日期不可重算、prep 和 auction 历史重算均写 `reconstructed` provenance 并保留原始记录时间。
 - `premarket`：`proven_gap=true` 时 `plan_usable=false`、候选最多 `observe_only`（`blocked_by=prep_not_strict_t_minus_1`）；缺足够日期证据 `strictness=unknown`；晚写/缺哈希/空 positions 血缘 fail closed（`prep_written_after_auction` / `prep_frozen_lineage_conflict`）。
 - 历史修复/写回：`scripts/repair_opening_prints.py` 支持 JSONL 证据导入与严格期望核对；`scripts/repair_stock_daily_raw.py` 支持 JSONL 离线 raw 导入与逐日缺失报告；`scripts/apply_snapshot_repair.py` 三路径显式、默认 dry-run、唯一范围+CAS/drift abort+单事务读回+幂等写回（main 执行真实写回）。
+
+## 2026-12-25 共享资源并发治理
+
+- 同一数据目录下的 `auction`/`prep`/`factor build`/`scan`/`review`/`assets` 回填与同步/`buy`/`sell`/`sim-trade config`/`review-account` 增量续算与删除/`bs-eval` 按资源日期/对象串行（锁在 `<DQ_DATA_DIR>/locks/`，等待预算分级：auction 60s、prep 180s、factor/scan 120s、信号 10s、配置 5s、续算立即 busy；busy 输出结构化 `lock_busy` 并非零退出）；独立日期/账户/只读查询并行，旧库只读命中与 dry-run 不建锁文件。
+- `assets.db` 新增本地竞价批次证据表 `auction_runs`（不进云端同步）；竞价失败/空盘口/行情缺失/证据失效不放行交易买入依赖，空池合法且清旧快照。设计与锁键表见 `docs/solutions/2026-12-25-cli-resource-locks.md`。
+
+## 2026-12-25 主验收返修补充
+
+- 交易前置严格校验确切竞价采集批次（batch_id/请求键/采集 mode/快照摘要/全部已产出依赖因子）；无证据、读失败、重算成功、被新 force 批次替代均阻断依赖买入；持久化/运行中 prep 同口径重新核验且不阻塞主循环。T-1 prep 快照内容变化使依赖 T 日批次失效，采集发布前复核。

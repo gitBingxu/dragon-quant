@@ -269,6 +269,20 @@ def run_incremental_review_account(base_run_id: int, *,
                                    verbose: bool = True,
                                    services=None,
                                    use_worker=None) -> dict:
+    """增量续算公共入口：按 run_id 立即 busy 串行（与删除互斥）。"""
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    with resource_lock("review_account_run", f"run:{base_run_id}",
+                       immediate=True):
+        return _run_incremental_review_account_body(
+            base_run_id, verbose=verbose, services=services,
+            use_worker=use_worker)
+
+
+def _run_incremental_review_account_body(base_run_id: int, *,
+                                         verbose: bool = True,
+                                         services=None,
+                                         use_worker=None) -> dict:
     """在基准 run 的最后收盘状态上继续交易，并把新快照**追加到同一条 run**。
 
     语义：A 截止到 10-10，增量就在 A 的权益曲线上续写 10-13 起的快照，更新

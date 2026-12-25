@@ -42,6 +42,20 @@ def handle_buy(args, services):
         else:
             print(f"⏸ 暂不执行买入：{e}", file=sys.stderr)
         sys.exit(1)
+    except Exception as exc:
+        from dragon_quant.commands._shared import is_lock_busy, lock_busy_payload
+
+        if not is_lock_busy(exc):
+            raise
+        if as_json:
+            print(json.dumps({"ok": False, "mode": "buy",
+                              "trade_date": trade_date or _resolve_trade_date(None),
+                              "error": str(exc),
+                              **lock_busy_payload(exc)},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(f"⏸ 暂不执行买入：{exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def handle_sell(args, services):
@@ -79,6 +93,20 @@ def handle_sell(args, services):
                               "error": str(e)}, ensure_ascii=False, indent=2))
         else:
             print(f"⏸ 暂不执行卖出：{e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        from dragon_quant.commands._shared import is_lock_busy, lock_busy_payload
+
+        if not is_lock_busy(exc):
+            raise
+        if as_json:
+            print(json.dumps({"ok": False, "mode": "sell",
+                              "trade_date": trade_date,
+                              "error": str(exc),
+                              **lock_busy_payload(exc)},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(f"⏸ 暂不执行卖出：{exc}", file=sys.stderr)
         sys.exit(1)
 
 

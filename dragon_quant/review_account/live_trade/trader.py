@@ -54,6 +54,14 @@ class LiveTrader:
                          only_strategy_id=only_strategy_id)
 
     def _run(self, day, clock, command, force=False, only_strategy_id=None):
+        from dragon_quant.infra.storage.resource_locks import resource_lock
+
+        with resource_lock("signal_ledger", "global"):
+            return self._run_locked(
+                day, clock, command, force=force,
+                only_strategy_id=only_strategy_id)
+
+    def _run_locked(self, day, clock, command, force=False, only_strategy_id=None):
         forced = False
         datetime.strptime(day, "%Y-%m-%d")
         if clock:
@@ -108,9 +116,13 @@ class LiveTrader:
         """模拟交易单周期：一次回放同时结算卖出/买入与当前 bar 新决策。
 
         只支持当日实时（`--once` / 循环）；历史回放仍由 `buy`/`sell` 提供。
+        与 buy/sell 共用同一信号账本锁（同线程重入安全）。
         """
-        calendar, target, until = self._realtime_window(trade_date)
-        return self._run_cycle(trade_date, target, until, calendar)
+        from dragon_quant.infra.storage.resource_locks import resource_lock
+
+        with resource_lock("signal_ledger", "global"):
+            calendar, target, until = self._realtime_window(trade_date)
+            return self._run_cycle(trade_date, target, until, calendar)
 
     def _realtime_window(self, day: str):
         """当日实时窗口（复用 `_run` 的时段闸门与最新已完成 5 分钟 K 口径）。"""

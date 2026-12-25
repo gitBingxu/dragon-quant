@@ -14,6 +14,51 @@
         "sqlite_autoindex_auction_assets_1"
       ]
     },
+    "auction_runs": {
+      "columns": [
+        "id",
+        "batch_id",
+        "trade_date",
+        "source",
+        "mode",
+        "request_key",
+        "request_json",
+        "input_digest",
+        "status",
+        "candidate_codes_json",
+        "candidate_count",
+        "saved_json",
+        "saved_count",
+        "empty_json",
+        "empty_count",
+        "failed_json",
+        "failed_count",
+        "quote_missing_json",
+        "quote_missing_count",
+        "failure_json",
+        "snapshot_saved_count",
+        "snapshot_ok",
+        "snapshot_digest",
+        "publish_error",
+        "empty_pool",
+        "exit_code",
+        "result_mode",
+        "result_payload_json",
+        "render_names_json",
+        "warnings_json",
+        "started_at",
+        "finished_at",
+        "invalidated_at",
+        "invalidated_reason",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "idx_auction_runs_date_status",
+        "idx_auction_runs_request",
+        "sqlite_autoindex_auction_runs_1"
+      ]
+    },
     "auction_snapshots": {
       "columns": [
         "id",

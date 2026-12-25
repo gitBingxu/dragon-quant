@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 from typing import Iterable, Optional
 
@@ -35,6 +37,42 @@ _FACTOR_VALUE_COLUMNS = (
     "trade_date, code, factor_name, factor_version, value, available_at, "
     "source, source_scan_id, source_meta_json"
 )
+
+
+def _factor_write_guard(keys_fn):
+    """因子写入口：持有 derived_guard 共享 + 明确 factor 资源键独占。"""
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            from dragon_quant.infra.storage.resource_locks import (
+                multiple_resource_locks,
+            )
+
+            try:
+                bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+                arguments = bound.arguments
+                db_path = arguments.get("db_path")
+            except (TypeError, ValueError):
+                arguments = kwargs
+                db_path = kwargs.get("db_path")
+            keys = keys_fn(arguments)
+            specs = [("derived_guard", "global", True)]
+            specs.extend(("factor", str(key), False)
+                         for key in sorted(set(keys)) if key)
+            with multiple_resource_locks(
+                    specs, root=assets_db._assets_resource_root(db_path)):
+                return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def _row_trade_date_key(arguments):
+    trade_date = arguments.get("trade_date")
+    return [trade_date] if trade_date else []
+
+
+def _static_factor_key(_arguments):
+    return ["static:static-factor"]
 
 
 def _loads(text, default):
@@ -60,6 +98,7 @@ def _open_write(db_path=None):
 # ─── 因子值长表 ────────────────────────────────────────────────────────────
 
 
+@_factor_write_guard(_row_trade_date_key)
 def replace_factor_day(trade_date: str, factor_name: str, factor_version: str,
                        rows: Iterable[dict], *, db_path=None) -> int:
     """整日整因子原子替换，返回写入行数。
@@ -310,6 +349,7 @@ def list_value_dates(date_from: str, date_to: str, *, db_path=None) -> set[str]:
 # ─── 模型快照（P2 决策接入）────────────────────────────────────────────────
 
 
+@_factor_write_guard(_static_factor_key)
 def save_model_snapshot(model_name: str, model_version: str, params: dict,
                         factor_versions: dict, *, db_path=None) -> int:
     """写入模型快照；同一 ``(model_name, model_version)`` 已存在则 DO NOTHING。
@@ -387,6 +427,7 @@ def get_model_snapshot(model_name: str, model_version: Optional[str] = None, *,
 # ─── 注册表快照 / build 审计 ───────────────────────────────────────────────
 
 
+@_factor_write_guard(_static_factor_key)
 def save_registry_snapshots(rows: Iterable[dict], *, db_path=None) -> int:
     """写入因子元数据快照；同一 (name, version) 已存在则 DO NOTHING。
 
@@ -498,6 +539,7 @@ def resolve_versions(names: Iterable[str], *, db_path=None) -> dict[str, str]:
     return resolved
 
 
+@_factor_write_guard(_row_trade_date_key)
 def record_build_run(trade_date: str, report: dict, *, started_at: Optional[str] = None,
                      finished_at: Optional[str] = None, db_path=None) -> int:
     """写入一次 build 审计报告，返回自增 id。"""
@@ -553,6 +595,7 @@ def list_build_runs(*, trade_date: Optional[str] = None, limit: int = 20,
 # ─── 主板块快照 ────────────────────────────────────────────────────────────
 
 
+@_factor_write_guard(_row_trade_date_key)
 def replace_sector_day(trade_date: str, rows: Iterable[dict], *, db_path=None) -> int:
     """整日原子替换主板块快照（DELETE 当日 → 批量 INSERT），返回写入行数。"""
     payload = list(rows)

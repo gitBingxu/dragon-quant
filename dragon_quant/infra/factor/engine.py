@@ -796,17 +796,13 @@ def _now_str() -> str:
     return clock.now(SHANGHAI).strftime(TS_FORMAT)
 
 
-def build_date(trade_date: str, *, names: Optional[Iterable[str]] = None,
-               db_path=None, calendar: Iterable[str] = (),
-               services=None, specs: Optional[Iterable] = None) -> dict:
-    """构建某交易日全部（或指定）因子，写审计报告，返回报告 dict。
-
-    - 逐因子隔离：单因子失败不中断，状态进 ``factors``；
-    - 区间调用方（service）逐日独立调用本函数，逐日独立事务；
-    - ``services`` 透传到财务源（当日观测自动补采使用注入的 provider）。
-    """
+def _build_date_body(trade_date: str, *, names: Optional[Iterable[str]] = None,
+                     db_path=None, calendar: Iterable[str] = (),
+                     services=None, specs: Optional[Iterable] = None,
+                     _cache_override: Optional[dict] = None) -> dict:
+    """构建单日因子主体（由 :func:`build_date` 在资源锁内调用）。"""
     started_at = _now_str()
-    cache: dict = {}
+    cache: dict = dict(_cache_override or {})
     # names=None = 构建当前注册表全部因子（「全量物化 + 显式消费」：构建全部
     # 不代表策略/模型使用全部；default_enabled 仅保留为废弃元数据）。
     specs = resolve_specs(names, enabled_only=False, specs=specs)
@@ -831,6 +827,10 @@ def build_date(trade_date: str, *, names: Optional[Iterable[str]] = None,
         registry_inserted = fstore.save_registry_snapshots(
             specs, versions, valid_from_overrides=fin_valid_from, db_path=db_path)
     except Exception as exc:
+        from dragon_quant.infra.storage.lock import LockBusy
+
+        if isinstance(exc, LockBusy):
+            raise
         warnings.append(f"注册表写入失败: {type(exc).__name__}: {exc}")
 
     tz_warning = timezone_warning()
@@ -887,3 +887,68 @@ def build_date(trade_date: str, *, names: Optional[Iterable[str]] = None,
         report["build_id"] = None
         report["ok"] = False
     return report
+
+
+def build_date(trade_date: str, *, names: Optional[Iterable[str]] = None,
+               db_path=None, calendar: Iterable[str] = (),
+               services=None, specs: Optional[Iterable] = None) -> dict:
+    """公共单日因子计算入口：按交易日锁 + 衍生守护，报告同锁内写入。
+
+    - 逐因子隔离：单因子失败不中断，状态进 ``factors``；
+    - 区间调用方（service）逐日独立调用本函数，逐日独立事务/逐日释放；
+    - ``services`` 透传到财务源；
+    - 依赖 auction 源的因子构建持有 auction_v2 共享锁与上游发布协调；
+      若上游批次证据已存在但失败/部分/失效/摘要不符，则不读取旧快照冒充成功。
+    """
+    from dragon_quant.infra.assets import db as assets_db
+    from dragon_quant.infra.storage.resource_locks import multiple_resource_locks
+
+    try:
+        resolved_specs = resolve_specs(names, enabled_only=False, specs=specs)
+    except Exception:
+        resolved_specs = list(specs) if specs is not None else list(FACTOR_SPECS)
+    needs_auction = any(getattr(spec, "source", None) == "auction"
+                        for spec in resolved_specs)
+    specs_arg = resolved_specs if specs is not None or names is not None else None
+
+    root = assets_db._assets_resource_root(db_path)
+    lock_specs = [("derived_guard", "global", True)]
+    if needs_auction:
+        lock_specs.append(("auction_v2", trade_date, True))
+    lock_specs.append(("factor", trade_date, False))
+
+    override = None
+    with multiple_resource_locks(lock_specs, root=root):
+        if needs_auction:
+            try:
+                latest_run = assets_db.latest_auction_run(
+                    trade_date, "v2", readonly=True, db_path=db_path)
+            except Exception:
+                latest_run = None
+            if latest_run is not None:
+                checked = None
+                try:
+                    checked = assets_db.get_current_auction_batch(
+                        trade_date, source="v2", db_path=db_path)
+                except Exception:
+                    checked = None
+                if not checked or not checked.get("complete"):
+                    reasons = (checked or {}).get("complete_reasons") or [
+                        "auction_evidence_unverifiable"]
+                    override = {
+                        ("auction", trade_date): {
+                            "status": "missing_source",
+                            "reason": "auction_evidence_invalid: "
+                                      + ",".join(str(item) for item in reasons),
+                            "snapshot_date": trade_date,
+                            "snapshot_version": None,
+                            "snapshot_created_at": None,
+                            "rows_by_code": {},
+                            "codes": (),
+                            "corrupt_rows": [],
+                            "as_of": None,
+                        }
+                    }
+        return _build_date_body(
+            trade_date, names=names, db_path=db_path, calendar=calendar,
+            services=services, specs=specs_arg, _cache_override=override)

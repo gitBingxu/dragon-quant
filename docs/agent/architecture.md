@@ -188,3 +188,9 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 - **`assets.db`（独立库）**：数据资产仓（prep + auction + factor + fin + dragons 镜像），与 `dragon.db` 物理隔离，防止不可再生资产被 `storage clear --all` 连带清理；`storage status` 展示 dragon.db / assets.db / 旧 prep.db 体积。
 
 > **存储层重构（2026-10-20）**：旧 `prep.db`（`prep_assets`/`prep_snapshots`）与 dragon.db 的遗留 `auction_snapshots` 表保留但**不再读写、不自动迁移、不 DROP**。需要保留历史时按 README「持久化」段的手工迁移片段操作。
+
+## 2026-12-25 共享资源并发治理
+
+- 共享数据锁统一门面在 `infra/storage/resource_locks.py`（`resource_lock` / `multiple_resource_locks`）；底层原语在 `infra/storage/lock.py`（无等待 `process_lock` 兼容 research/sim-trade 账户运行锁）。按实际存储根 + 资源键 + 日期/对象 ID 加锁，锁文件在 `<实际根>/locks/<resource>__<id>.lock` 且稳定不删除；固定锁序与有界等待/协作取消/结构化 busy 诊断见 [方案](../solutions/2026-12-25-cli-resource-locks.md)。
+- `assets.db` 新增本地运行协调表 `auction_runs`（仅写路径惰性建表、不进云端同步；`schema.TABLE_NAMES` 仍为 15 张可同步资产表，`COORDINATION_TABLES=("auction_runs",)`）。表清单增加 `auction_runs`：竞价批次证据（request/input digest、状态 running/success/partial/failed/interrupted、候选/保存/空/失败/行情缺失、发布摘要、失效标记）。
+- 独立日期/只读查询仍并行；`assets purge-derived` 通过 `derived_guard` 独占与 prep/factor 共享写互斥；`DataCache._persist` 同目录临时文件 + `os.replace`。

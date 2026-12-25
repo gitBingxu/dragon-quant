@@ -16,7 +16,7 @@ python -m dragon_quant assets backfill-dragons [--from D] [--to D] [--dry-run] [
 python -m dragon_quant assets backfill-stock-daily [--dry-run] [--days N] [--codes A,B] [--json]
 python -m dragon_quant assets purge-derived [--apply --yes] [--json]
 
-- 目标（**M6 全表同步**）：把 `assets.db` **全部 15 张表**的行级数据资产备份到 S3 兼容对象存储（Cloudflare R2 主选 / Backblaze B2 备选），粒度到行/身份键，不做整库文件直传；`dragon.db` 不同步，旧 `prep.db` 与 dragon.db 遗留竞价表不自动纳入（需先按 README 手工迁移）。行情缓存 / Cookie 不同步。
+- 目标（**M6 全表同步**）：把 `assets.db` **全部 15 张可同步表**的行级数据资产备份到 S3 兼容对象存储（本地运行协调表 `auction_runs` 不同步）（Cloudflare R2 主选 / Backblaze B2 备选），粒度到行/身份键，不做整库文件直传；`dragon.db` 不同步，旧 `prep.db` 与 dragon.db 遗留竞价表不自动纳入（需先按 README 手工迁移）。行情缓存 / Cookie 不同步。
 - **dragons 镜像同步（`dragons:mirror`）**：date 分区、`volatile=True`（review 回写只 UPDATE 不刷新 `created_at`，水位不前进），push 每次强制重读、内容哈希判等保证无变化时零 blob PUT；`status.summary.tables` 覆盖 15 表，`not_synced` 保持 `{}`。
 - **恢复与收敛（`dragons` 专属）**：唯一受支持的恢复路径是 `assets pull --target-dir`（隔离恢复）；若确需就地 pull，收敛命令是 `assets backfill-dragons --prune`（**不是**裸 backfill）。`--prune` 只删「`dragon.db.dragons_v2` 中不存在」的镜像行——源库是权威、dragons 行可重建，不存在误删不可再生资产的风险。`--dry-run` 区分 `missing_rows`（源有镜像无）与 `orphan_rows`（源无镜像有）。主库 `pull --force` 禁令继续适用。
 - **同步单元注册表**：`infra/assets/sync/tables.py` 的 `TableSpec` 驱动 13 张新表（`prep_snapshots` / `auction_snapshots` / `dragons` / 5 张 `factor_*` / 5 张 `fin_*`；`fin_report_files` 拆成元数据 `fin:report_files` 与原始 blob `fin:report_raw` 两个单元）；`prep_assets` / `auction_assets` 两个既有适配器行为零变化。
@@ -74,3 +74,17 @@ python -m dragon_quant assets backfill-stock-daily --codes 600001,000002
 - `prep_assets` 新增独立 `asset_type="auction_opening_prints"`（真实 09:25 opening print 证据）与 `"auction_prep_lineage"`（auction 采集时冻结的严格 T-1 prep 血缘）。二者属于 `prep:*` 通用分片同步范围，随既有 `assets push/pull` 导出/恢复（`export_prep_assets`/`restore_prep_assets` 按 (trade_date, asset_type) 透传），无需新表/schema/云适配。`AUX_PREP_ASSET_TYPES` 仅作伴随证据：`get_prep_assets(include_aux=False)` 默认排除、`list_prep_asset_dates` 排除 aux-only 日期（`prep --recompute` 无日期锚定也据此不误选）。
 - 唯一写入口：`db.merge_auction_opening_prints`（单事务 per-code merge，已有效记录不被失败/冲突覆盖；有效记录冲突保留已确认值并把摘要写入 payload `conflicts`）；只读批量 `get_auction_opening_prints` / `list_auction_opening_prints` / `get_prep_asset_readonly`（`mode=ro` 零 DDL，供 premarket/auction 只读路径）。历史修复脚本 `scripts/repair_opening_prints.py`、`scripts/repair_stock_daily_raw.py` 默认 dry-run 且默认拒绝默认真实数据目录，仅在隔离 `DQ_DATA_DIR` 显式 `--apply` 写入指定日期范围，支持已采 JSON/JSONL 证据离线导入；终审写回使用 `scripts/apply_snapshot_repair.py`（三路径显式、默认 dry-run、严格范围/CAS/drift abort、单事务读回校验与幂等）。
 - 日历/健康投影（`web_ui` `prep_view`）将 `auction_opening_prints`/`auction_prep_lineage` 视为非 prep 资产，不把 opening-only 日期误计为完整复盘（真实 11-19 仍缺 prep）；`_prepare_assets` 同样不把辅助资产 `as_of` 当复盘事实可用性错误。
+
+## 2026-12-25 共享资源并发治理与 `auction_runs`
+
+- 同步锁（`assets_sync.lock`）保留；额外按目标资源协调：`push` 非 dry-run 逐分区持共享读锁并在单连接只读事务内导出（导出分区一致）；`pull --apply` 写入 prep/auction/factor/dragons 等恢复入口使用业务资源锁并失效受影响的竞价批次证据；dry-run 不建锁文件。
+- `assets backfill-dragons` 按 `dragons:v2:<date>` 与 scan/review 主库+镜像写互斥；`backfill-stock-daily` 非 dry-run 按 `prep:<target_date>` 与 prep 同日协调；`assets purge-derived --apply` 持 `derived_guard` 独占，与 prep/factor 写入口互斥（真实 I/O 与 busy 结构化区分，见 [方案](../solutions/2026-12-25-cli-resource-locks.md)）。
+- `assets.db` 本地协调表 `auction_runs` 不进入任何同步单元（`TABLE_NAMES` 仍为 15 张可同步表；`COORDINATION_TABLES=("auction_runs",)`）；旧库只读查询/快照命中不建表、不建锁文件，写路径才惰性建表。
+
+## 2026-12-25 主验收增量返修（F4/F5/AS7）
+
+- 同步静态因子/fin 分区键与构建/直接写共用互斥：`factor:static:static-factor`、`fin:<date>`、`fin:fin-<period>`、`fin:finraw-<period>`、`fin:static-fin`；`push` 导出共享读锁与恢复独占锁一致。`auction_runs` 确认仅本地协调、不进入同步表/单元/恢复产物；AS7 仅允许预期稳定资源锁路径（`locks/<resource>__<id>.lock`）并保留无其他文件断言。
+
+## 2026-12-25 增量修正 B1 / W1
+
+- `purge-derived --apply` 删除 `prep_snapshots` 与失效依赖该 prep 日期的竞价批次同事务完成，旧库无 `auction_runs` 兼容，只读 dry-run 不加锁无副作用；与 `auction` 采集/重算由 `derived_guard` 共享-独占守护协调。

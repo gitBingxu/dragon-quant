@@ -14,6 +14,8 @@
 SQL 规则只有一份：``infra/storage/dragons_rows.py``（表名参数化，两库共用）。
 """
 
+import functools
+import inspect
 import json
 import sys
 from typing import Optional
@@ -25,6 +27,24 @@ from dragon_quant.review.strict_metrics import (
     PARTIAL_REASONS,
 )
 from dragon_quant.scan.storage import review_strict
+
+
+def _dragon_write_lock(fn):
+    """按 (source, trade_date) 串行化龙头主库 + 镜像写（锁外镜像契约不变）。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        from dragon_quant.infra.storage.resource_locks import resource_lock
+
+        try:
+            bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+            trade_date = bound.arguments.get("trade_date") or bound.arguments.get(
+                "scan_date_fmt") or bound.arguments.get("scan_date") or ""
+            source = str(bound.arguments.get("source") or "v2").lower()
+        except (TypeError, ValueError):
+            trade_date, source = "", "v2"
+        with resource_lock("dragons", f"{source}:{trade_date}"):
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _mirror_write(label: str, source: str, action) -> None:
@@ -40,6 +60,7 @@ def _mirror_write(label: str, source: str, action) -> None:
               "（可运行 assets backfill-dragons 修复）", file=sys.stderr)
 
 
+@_dragon_write_lock
 def save_dragons(trade_date: str, dragons: list[dict], version: str = "",
                  source: str = "v2"):
     """保存或更新 dragons（UPSERT，不覆盖 review 字段）。
@@ -82,6 +103,7 @@ def get_dragon_meta(trade_date: str, code: str, source: str = "v2") -> Optional[
         conn.close()
 
 
+@_dragon_write_lock
 def delete_pending_dragons_not_in(trade_date: str, keep_codes: set[str], source: str = "v2") -> int:
     """删除某 trade_date 下不在 keep_codes 内且 review_status='pending' 的记录。
 
@@ -104,6 +126,7 @@ def delete_pending_dragons_not_in(trade_date: str, keep_codes: set[str], source:
     return deleted
 
 
+@_dragon_write_lock
 def rebuild_dragons_for_date(
     trade_date: str,
     *,
@@ -245,7 +268,7 @@ def get_dragons(trade_date: str, source: str = "v2") -> list[dict]:
             f"FROM {t['dragons']} WHERE trade_date = ? ORDER BY composite_score DESC",
             (trade_date,),
         ).fetchall()
-        
+
         return [
             {
                 "code": r[0], "name": r[1], "scan_id": r[2], "rank": r[3],
@@ -437,6 +460,7 @@ def get_dragons_by_date(trade_date: str,
         conn.close()
 
 
+@_dragon_write_lock
 def update_dragon_review(trade_date: str, code: str,
                          buy_date: Optional[str] = None,
                          buy_price: Optional[float] = None,
@@ -479,6 +503,7 @@ def update_dragon_review(trade_date: str, code: str,
         _mirror_write("update_dragon_review", source, _mirror)
 
 
+@_dragon_write_lock
 def save_dual_review(trade_date: str, code: str, *,
                      loose: dict,
                      strict: Optional[dict] = None,

@@ -183,3 +183,7 @@ web_ui.serve / routers.bs → bs_runner.BsRunner（标准库 only）
 
 - **字段语义（2026-11-05 返工）**：`sell_max_return_hold_days` 保持「卖出日到窗口最高价的天数」，
   不再改作窗口长度；窗口有效 bar 数单独写 `sell_post_exit_window_days`。
+
+## 2026-12-25 并发治理
+
+- `run_bs_eval` 公共入口按 `bs_eval:global` 持有数据目录写锁（CLI 与 Web `BsRunner` 子进程共用），串行写 `bs_runs`/`bs_signals`；Web 进程内单飞 `BsRunner` 保留，忙时子进程失败输出结构化 `lock_busy` 并非零退出。

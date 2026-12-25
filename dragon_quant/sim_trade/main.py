@@ -833,6 +833,38 @@ def _prep_identity(session) -> str:
     return session.prep_identity
 
 
+def _validate_prep_evidence(day: str, prep: dict) -> tuple[bool, str]:
+    """校验前置结果仍绑定当前有效批次/快照/已产出依赖因子（不阻塞主循环）。"""
+    if not isinstance(prep, dict):
+        return False, "prep_invalid"
+    if prep.get("auction_required") is True:
+        try:
+            from dragon_quant.review_account.live_trade.live_engine import (
+                verify_auction_evidence,
+            )
+
+            checked = verify_auction_evidence(
+                day, {"batch_id": prep.get("batch_id"),
+                      "request_key": prep.get("request_key")},
+                request_key=prep.get("request_key"), wait=False)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"auction_verify_error:{type(exc).__name__}:{exc}"
+        if not checked.get("ok"):
+            return False, "auction_" + str(checked.get("reason"))
+    if prep.get("factor_required") is True and prep.get("factor_ok") is True:
+        try:
+            from dragon_quant.review_account.live_trade.live_engine import (
+                verify_factor_evidence,
+            )
+
+            checked = verify_factor_evidence(day, prep.get("factor"))
+        except Exception as exc:  # noqa: BLE001
+            return False, f"factor_verify_error:{type(exc).__name__}:{exc}"
+        if not checked.get("ok"):
+            return False, str(checked.get("reason"))
+    return True, ""
+
+
 def _load_persisted_prep(session, day: str) -> None:
     if session.dry_run or session.prep is not None:
         return
@@ -851,6 +883,12 @@ def _load_persisted_prep(session, day: str) -> None:
         saved.pop("_persisted", None)
         saved.pop("_persisted_ok", None)
         saved.pop("_persisted_buy_allowed", None)
+        # 失效应重新核验：绑定确切 batch/请求/快照与全部已产出依赖因子。
+        valid, reason = _validate_prep_evidence(day, saved)
+        if not valid:
+            session.degraded.append(
+                f"prep_persisted_evidence_invalidated: {reason}")
+            return
         saved["persisted"] = True
         session.prep = saved
         session.last_prep = saved
@@ -915,6 +953,14 @@ def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
     job["thread"].join(timeout=1.0)
     result = job.get("result") or {"ok": False, "buy_allowed": False,
                                    "degraded": ["prep_empty_result"]}
+    if (result.get("buy_allowed") and result.get("ok")
+            and not result.get("cancelled")):
+        valid, reason = _validate_prep_evidence(session.trade_day, result)
+        if not valid:
+            result = {**result, "ok": False, "buy_allowed": False,
+                      "degraded": [
+                          *(result.get("degraded") or []),
+                          f"prep_evidence_invalidated: {reason}"]}
     session.last_prep = result
     session.prep_job = None
     if result.get("buy_allowed") and result.get("ok") and not result.get("cancelled"):
@@ -941,7 +987,16 @@ def _maybe_prep(session, now: datetime) -> dict:
     _poll_prep_job(session)
     time_str = now.strftime("%H:%M:%S")
     if session.prep is not None and session.prep.get("buy_allowed"):
-        return session.prep
+        valid, reason = _validate_prep_evidence(session.trade_day, session.prep)
+        if valid:
+            return session.prep
+        session.degraded.append(f"session_prep_evidence_invalidated: {reason}")
+        session.last_prep = {
+            **session.prep, "ok": False, "buy_allowed": False,
+            "degraded": [*(session.prep.get("degraded") or []),
+                         f"prep_evidence_invalidated: {reason}"],
+        }
+        session.prep = None
     if time_str < "09:25:00" or time_str >= "15:00:00":
         return _prep_status(session)
     if session.prep_attempts >= 3:
@@ -1005,7 +1060,7 @@ def _prep_summary(prep_status: dict) -> dict:
                      "degraded", "dry_run", "auction", "factor",
                      "factor_dates", "auction_failed_codes", "persisted",
                      "running", "auction_required", "factor_required",
-                     "auction_skipped", "factor_skipped")}
+                     "auction_skipped", "factor_skipped", "batch_id")}
 
 
 def _session_window_label(time_str: str) -> str:

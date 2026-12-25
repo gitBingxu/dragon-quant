@@ -158,6 +158,16 @@ def _run_sync(action: str, args, backend) -> AssetsOutcome:
             command, _failure(command, str(exc), type(exc).__name__), 2,
             completed=False)
     except Exception as exc:  # 配置/网络之外的意外错误也按配置错误退出
+        from dragon_quant.infra.storage.lock import LockBusy
+        from dragon_quant.infra.storage.resource_locks import lock_busy_payload
+
+        if isinstance(exc, LockBusy):
+            return AssetsOutcome(
+                command,
+                _failure(command, str(exc), "lock")
+                | {"failed": [{"reason": str(exc), "kind": "lock",
+                               "lock": lock_busy_payload(exc)}]},
+                1, completed=False)
         return AssetsOutcome(
             command, _failure(command, f"{type(exc).__name__}: {exc}"), 2,
             completed=False)
@@ -215,6 +225,16 @@ def _run_backfill(args) -> AssetsOutcome:
         return AssetsOutcome(
             command, {"ok": False, "error": str(exc)}, 2, completed=False)
     except Exception as exc:       # 库不可用（schema / IO）
+        from dragon_quant.infra.storage.lock import LockBusy
+        from dragon_quant.infra.storage.resource_locks import lock_busy_payload
+
+        if isinstance(exc, LockBusy):
+            return AssetsOutcome(
+                command,
+                {"ok": False, "command": command,
+                 "failed": [{"date": None, "reason": str(exc),
+                             "kind": "lock", "lock": lock_busy_payload(exc)}]},
+                1, completed=True)
         return AssetsOutcome(
             command, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 2,
             completed=False)
@@ -240,6 +260,15 @@ def _run_backfill_stock_daily(args, services) -> AssetsOutcome:
     try:
         result = backfill_stock_daily(args, services)
     except Exception as exc:  # 未预期错误按环境错误处理（不吞成成功）
+        from dragon_quant.infra.storage.lock import LockBusy
+        from dragon_quant.infra.storage.resource_locks import lock_busy_payload
+
+        if isinstance(exc, LockBusy):
+            return AssetsOutcome(
+                command, {"ok": False, "command": command,
+                          "failed": [{"reason": str(exc), "kind": "lock",
+                                      "lock": lock_busy_payload(exc)}]},
+                1, completed=False)
         return AssetsOutcome(
             command, {"ok": False, "command": command,
                       "failed": [{"reason": f"{type(exc).__name__}: {exc}",
@@ -287,6 +316,10 @@ def _run_purge_derived(args) -> AssetsOutcome:
 
     from dragon_quant.infra.assets.sync.errors import LockBusyError
     from dragon_quant.infra.assets.sync.state import ProcessLock, default_paths
+    from dragon_quant.infra.storage.lock import LockBusy
+    from dragon_quant.infra.storage.resource_locks import (
+        lock_busy_payload, resource_lock,
+    )
 
     lock = ProcessLock(default_paths().lock_path)
     try:
@@ -296,7 +329,13 @@ def _run_purge_derived(args) -> AssetsOutcome:
             {"reason": f"进程锁被占用: {exc}", "kind": "lock"}]})
         return AssetsOutcome(command, payload, 1, completed=False)
     try:
-        result = maintenance.apply_purge(plan)
+        with resource_lock("derived_guard", "global"):
+            result = maintenance.apply_purge(plan)
+    except LockBusy as exc:
+        payload.update({"ok": False, "failed": [
+            {"reason": str(exc), "kind": "lock",
+             "lock": lock_busy_payload(exc)}]})
+        return AssetsOutcome(command, payload, 1, completed=False)
     finally:
         lock.release()
 

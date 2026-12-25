@@ -164,3 +164,7 @@
   - `scripts/repair_stock_daily_raw.py`：`--import-evidence` 导入已采 raw 日K JSON/JSONL（离线不联网；覆盖 `existing_rows ∪ requested_codes`、保留旧窗口日期与元数据、同日 raw 替换、仅删除源 `missing_dates` 明确且旧 `volume==amount==0` 的伪 bar；非零缺失/未覆盖整段保旧并标 `unknown` + 报告 errors/uncovered）；无 import 时保留原 `batch_get_daily_klines(end_date=date)`（不复权 NONE）路径与逐日 raw_repair 审计。
   - `scripts/apply_snapshot_repair.py`：显式三路径 `--baseline/--final/--target`（互不相同/正确类型/默认拒绝默认真实路径）；默认 dry-run 只读；expected delta 仅允许已批准范围（prep_assets stock_daily/dragons 11-19..12-18 既有行、auction_opening_prints 11-12..12-18 新行、prep_snapshots/auction_snapshots v2 既有行），其余表/行/删除/越界即 abort；目标键须等于 baseline 或 final，drift abort 全量不写；单事务 `BEGIN IMMEDIATE` 更新/插入（既有行保留 target id、新行自动 id）、提交前逐键读回 + `quick_check`、幂等 noop；只输出范围/数量/键摘要。
 - 主要测试 owner：`dragon_quant/tests/test_prep_snapshot_repair.py`、`dragon_quant/tests/test_snapshot_repair_rework.py`（F1-F5/W1-W6/N1 回归与安全写回 fixture：dry-run/冲突回滚/越界拒绝/幂等/其他表不变），以及更新的 `test_review_*`、`test_auction_*`、`test_premarket_*`、`test_prep*`、`test_cli.py`、`test_provider_tdx.py`、`test_stock_daily_backfill.py`、`test_skill_content.py`。E2E/golden 只按批准行为变更更新。
+
+## 2026-12-25 共享资源并发治理测试
+
+- 资源锁门面/原语见 `infra/storage/resource_locks.py` 与 `infra/storage/lock.py`；真实子进程回归 `tests/test_cli_resource_locks.py`（隔离 HOME/DQ_DATA_DIR、禁网假数据，覆盖跨进程等待/崩溃/取消/竞价 SingleFlight/失败空池/旧库只读无锁/配置合并/run_id 续算删除立即 busy/镜像锁/purge 互斥/bs-eval/DataCache 原子写）。

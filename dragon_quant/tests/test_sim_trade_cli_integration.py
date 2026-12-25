@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -190,3 +191,195 @@ def test_real_cli_worker_duplicate_start_config_and_preopen_status(tmp_path):
             _run_cli(["sim-trade", "stop", "--json"], env, timeout=20)
         except Exception:  # noqa: BLE001
             pass
+
+
+def test_w1_two_auctions_two_accounts_shared_root_single_collect_and_stop(tmp_path):
+    """W1 核心场景：同根两条 auction + 两账户 sim-trade；单次采集、无订单、停止确认。"""
+    env = _base_env(tmp_path)
+    data_dir = tmp_path / "data"
+    base = tmp_path
+    extra = """
+    import time
+    from pathlib import Path
+    from datetime import timedelta
+    class MovingClock(FixedClock):
+        init = time.monotonic()
+        def now(self, tz=None):
+            return super().now(tz) + timedelta(seconds=time.monotonic() - self.init)
+        def monotonic(self):
+            return time.monotonic()
+    runtime_clock.set_clock(MovingClock(
+        datetime.fromisoformat("2026-09-07T09:25:57+08:00")))
+    from dragon_quant.infra.provider import data
+    from dragon_quant.tests.test_auction_service import ITEMS, _quote
+    from dragon_quant.review_account.auction import collect as c
+    from dragon_quant.review_account import market
+    import dragon_quant.infra.storage.lock as lk
+    root = Path(os.environ["DQ_DATA_DIR"]).parent
+    c._trade_calendar = lambda s: ["2026-09-04", "2026-09-07"]
+    market.collect_candidates_ex = lambda *a, **kw: (
+        [{"code": k, "name": k} for k in ["600001", "600002"]],
+        {"pool_source": "prep"})
+    def fetch(codes, services):
+        (root / ("fetch-" + str(os.getpid()))).touch()
+        for _ in range(900):
+            if (root / "proceed").exists():
+                break
+            time.sleep(0.025)
+        else:
+            raise RuntimeError("offline test timeout")
+        return {k: _quote(k) for k in codes}, {}
+    c._fetch_auction_quotes = fetch
+    data.get_auction = lambda code, **kw: ITEMS
+    orig_try = lk.try_lock
+    def tracked_try(handle, **kw):
+        ok = orig_try(handle, **kw)
+        if not ok and "auction_v2" in str(getattr(handle, "name", "")):
+            (root / ("wait-" + os.environ.get("DQ_JIMENG_ACCOUNT_ID", "x"))).touch()
+        return ok
+    lk.try_lock = tracked_try
+"""
+    site = base / "site" / "sitecustomize.py"
+    text = site.read_text(encoding="utf-8")
+    assert "if not _skip:" in text
+    site.write_text(text.rstrip() + extra, encoding="utf-8")
+
+    cfg = base / "cfg.json"
+    cfg.write_text(json.dumps({"auction_ranking_enabled": True}), encoding="utf-8")
+    calls_log = base / "calls"
+    env["DQ_FAKE_SIDECAR_LOG"] = str(calls_log)
+
+    def account_env(account: str) -> dict:
+        return {**env, "DQ_JIMENG_ACCOUNT_ID": account}
+
+    def wait_for(predicate, timeout: float, message: str):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        raise AssertionError(message)
+
+    def launch_auction() -> subprocess.Popen:
+        return subprocess.Popen(
+            [sys.executable, "-B", "-m", "dragon_quant", "auction", "--json"],
+            cwd=str(REPO), env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    active: set[str] = set()
+    auctions: list[subprocess.Popen] = []
+    try:
+        cron1 = launch_auction()
+        auctions.append(cron1)
+        wait_for(lambda: list(base.glob("fetch-*")), 12.0,
+                 "cron1 未持锁进入采集")
+        cron2 = launch_auction()
+        auctions.append(cron2)
+
+        accounts = ("dqsim1", "dqsim2")
+        for acct in accounts:
+            active.add(acct)
+            started = _run_cli(
+                ["sim-trade", "start", "--strategy", "builtin:bs_optimized",
+                 "--config", str(cfg), "--poll-seconds", "5", "--json"],
+                account_env(acct), timeout=25)
+            assert started.returncode == 0, (started.stdout, started.stderr)
+            payload = _json_stdout(started)
+            assert payload["ok"] is True and payload["state"] == "running"
+
+        wait_for(lambda: (base / "wait-dqsim2").exists(), 12.0,
+                 "dqsim2 未在竞价锁等待")
+        assert len(list(base.glob("fetch-*"))) == 1
+        assert cron1.poll() is None
+
+        stopped1 = _run_cli(
+            ["sim-trade", "stop", "--account-id", "dqsim1", "--json"],
+            account_env("dqsim1"), timeout=20)
+        assert stopped1.returncode == 0, (stopped1.stdout, stopped1.stderr)
+        stop1_payload = _json_stdout(stopped1)
+        assert stop1_payload["ok"] is True
+        assert stop1_payload["verified_stopped"] is True
+        active.discard("dqsim1")
+        # stop 第一个账户成功时 cron1 仍持锁，另一个账户等待中
+        assert cron1.poll() is None
+        assert len(list(base.glob("fetch-*"))) == 1
+
+        (base / "proceed").touch()
+        for proc in auctions:
+            out, err = proc.communicate(timeout=12)
+            assert proc.returncode == 0, (out, err)
+            payload = _json_stdout(subprocess.CompletedProcess(
+                [sys.executable], 0, stdout=out, stderr=err))
+            assert payload["ok"] is True
+            assert payload["candidate_codes"] == 2
+
+        # 只有一次采集；最终只有一个成功批次且消费同一快照
+        assert len(list(base.glob("fetch-*"))) == 1
+        db_path = data_dir / "assets.db"
+        deadline = time.monotonic() + 8.0
+        rows = []
+        while time.monotonic() < deadline:
+            if db_path.exists():
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    rows = conn.execute(
+                        "SELECT status, candidate_count, snapshot_saved_count "
+                        "FROM auction_runs WHERE trade_date='2026-09-07'").fetchall()
+                finally:
+                    conn.close()
+            if rows:
+                break
+            time.sleep(0.05)
+        assert rows == [("success", 2, 2)], rows
+
+        # dqsim2 复用成功批次（后台前置就绪）且无任何订单
+        def prep_ready() -> bool:
+            st = _run_cli(
+                ["sim-trade", "status", "--account-id", "dqsim2", "--json"],
+                account_env("dqsim2"), timeout=15)
+            if st.returncode != 0:
+                return False
+            data = _json_stdout(st)
+            prep = (data.get("business") or {}).get("prep") or {}
+            return bool(prep.get("ok") and prep.get("buy_allowed"))
+
+        wait_for(prep_ready, 12.0, "dqsim2 前置未复用成功批次")
+        assert len(list(base.glob("fetch-*"))) == 1
+        orders = []
+        if calls_log.exists():
+            for line in calls_log.read_text(encoding="utf-8").splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("method") == "order_volume":
+                    orders.append(row)
+        assert orders == []
+        assert data_dir.exists() and not (data_dir / "assets.db").is_dir()
+
+        stopped2 = _run_cli(
+            ["sim-trade", "stop", "--account-id", "dqsim2", "--json"],
+            account_env("dqsim2"), timeout=20)
+        assert stopped2.returncode == 0, (stopped2.stdout, stopped2.stderr)
+        stop2_payload = _json_stdout(stopped2)
+        assert stop2_payload["ok"] is True
+        assert stop2_payload["verified_stopped"] is True
+        active.discard("dqsim2")
+    finally:
+        (base / "proceed").touch()
+        for proc in auctions:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+        for acct in list(active):
+            try:
+                _run_cli(["sim-trade", "stop", "--account-id", acct, "--json"],
+                         account_env(acct), timeout=20)
+            except Exception:  # noqa: BLE001
+                pass

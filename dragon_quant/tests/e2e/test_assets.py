@@ -1006,8 +1006,18 @@ def test_as7_pull_apply_target_dir_row_merge_conflict_force_and_null_fill():
         assert_stderr_contains(
             result, "恢复：restored=20 skipped=0 已判定冲突=0 source=remote")
 
-        # Restored target database: 15 physical tables, same row counts, raw filled.
-        assert sqlite_tables(target_db) == sorted(PHYSICAL_TABLES)
+        # Restored target database: 15 synced asset tables + local coordination
+        # auction_runs (lazy write-path schema); same row counts, raw filled.
+        assert sqlite_tables(target_db) == sorted([*PHYSICAL_TABLES, "auction_runs"])
+        assert sqlite_count(target_db, "auction_runs") == 0
+        # auction_runs 仅本地协调，不进入任何同步单元/manifest
+        from dragon_quant.infra.assets import schema as assets_schema
+        from dragon_quant.infra.assets.sync import tables as sync_tables
+        assert "auction_runs" in assets_schema.COORDINATION_TABLES
+        assert "auction_runs" not in assets_schema.TABLE_NAMES
+        assert "auction_runs" not in {
+            spec.table for spec in sync_tables.TABLE_SPECS}
+        assert "auction_runs" not in set(SYNC_UNITS)
         for table, expected in golden("pull_target_counts.json").items():
             assert sqlite_count(target_db, table) == expected, table
         rows = sqlite_rows(target_db, "fin_report_files")
@@ -1023,8 +1033,28 @@ def test_as7_pull_apply_target_dir_row_merge_conflict_force_and_null_fill():
         assert not (target.data_dir / "assets_sync.lock").exists()
         assert not (restore / "assets_sync").exists()
         assert not (restore / "assets_sync.lock").exists()
-        assert {name for name in list_files(restore)} <= {
+        assert {name for name in list_files(restore)
+                if not name.startswith("locks/")} <= {
             "assets.db", "assets.db-wal", "assets.db-shm"}
+        allowed_locks = {
+            "locks/derived_guard__global.lock",
+            "locks/prep_input__2026-10-21.lock",
+            "locks/prep__2026-10-21.lock",
+            "locks/auction_v2__2026-10-21.lock",
+            "locks/dragons__v2_2026-10-21.lock",
+            "locks/factor__2026-10-21.lock",
+            "locks/factor__static_static-factor.lock",
+            "locks/factor__fin_2026-10-21.lock",
+            "locks/factor__fin_fin-2026-06-30.lock",
+            "locks/factor__fin_finraw-2026-06-30.lock",
+            "locks/factor__fin_static-fin.lock",
+        }
+        actual_locks = {name for name in list_files(restore)
+                        if name.startswith("locks/")}
+        assert actual_locks
+        assert actual_locks <= allowed_locks
+        assert all(name.endswith(".lock") for name in actual_locks)
+        assert not any(name.endswith(".tmp") for name in list_files(restore))
 
         # Row-level conflict: same identity, different value → exit 1, unchanged.
         exec_sql(

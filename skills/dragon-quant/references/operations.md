@@ -150,6 +150,11 @@ auction: auction_dim_direction,auction_dim_liquidity,auction_dim_supply,auction_
 
 **禁止**：把缺失/`missing_source` 当作 0 或中性分；把「已构建」说成「策略/模型已使用」。
 
+## 共享资源锁与 busy 诊断（2026-12-25）
+
+- 同一数据目录的 `auction`/`prep`/`factor build`/`scan`/`review`/`assets` 回填与恢复/`buy`/`sell`/`sim-trade config`/`review-account` 增量续算与删除/`bs-eval` 按资源键串行；独立日期/账户/只读查询可并行。等待超时（auction 60s、prep 180s、factor/scan 120s、信号 10s、配置 5s、续算立即 busy）会返回非零并输出结构化 `lock_busy`（含 resource/identifier/owner，不含凭据）；如实报告忙态，不自动删锁文件、不绕过锁重复执行。
+- 竞价失败/部分/空盘口/行情缺失/证据失效时不放行依赖竞价或因子前置的买入；`--live` 只读计划、status/stop、保护性卖出不受前置阻塞；空池是合法结果（无候选不建库/不改旧结果），不当作看空。
+
 ## 报告保存
 
 - 报告**默认对话交付**，不写仓库；只有用户明确要求保存时才写用户指定路径，写前确认。

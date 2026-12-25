@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from datetime import datetime
 from typing import Optional
@@ -1022,10 +1023,148 @@ def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
             "quote_evidence": quote_evidence}
 
 
+def verify_auction_evidence(day: str, batch, *, request_key=None,
+                            wait: bool = True, cancel=None) -> dict:
+    """校验竞价前置证据：绑定确切 batch_id、请求键、采集 mode 与当前快照完整性。
+
+    无证据/损坏/旧记录/批次被新成功替代/请求不符均返回 ok=False（未知不当作成功）。
+    ``wait=False`` 供交易主循环使用：立即尝试共享锁，不等待、不阻塞卖出/停止。
+    """
+    from dragon_quant.infra.assets import db as assets_db
+    from dragon_quant.infra.storage.lock import LockBusy
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    def _fail(reason: str) -> dict:
+        bid = batch.get("batch_id") if isinstance(batch, dict) else None
+        return {"ok": False, "complete": False, "reason": reason,
+                "batch_id": bid}
+
+    if not isinstance(batch, dict):
+        return _fail("auction_evidence_missing")
+    batch_id = batch.get("batch_id")
+    if not isinstance(batch_id, str) or not batch_id:
+        return _fail("auction_batch_id_missing")
+    expected_request = request_key
+    if expected_request is None:
+        expected_request = batch.get("request_key")
+
+    lock_kwargs = {"root": assets_db._assets_resource_root()}
+    if wait:
+        lock_kwargs.update({"cancel": cancel})
+    else:
+        lock_kwargs.update({"timeout": 0, "immediate": True})
+    try:
+        with resource_lock("auction_v2", day, shared=True, **lock_kwargs):
+            try:
+                run = assets_db.get_auction_run(batch_id, readonly=True)
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"auction_evidence_read_error: {type(exc).__name__}: {exc}")
+            if not isinstance(run, dict):
+                return _fail("auction_batch_not_found")
+            if run.get("batch_id") != batch_id:
+                return _fail("auction_batch_mismatch")
+            if run.get("invalidated_at"):
+                return _fail("auction_evidence_invalidated")
+            if run.get("status") != "success":
+                return _fail(f"auction_batch_status_{run.get('status')}")
+            if run.get("mode") != "collect":
+                return _fail("auction_mode_not_collect")
+            run_request = run.get("request_key")
+            if not isinstance(run_request, str) or not run_request:
+                return _fail("auction_request_key_missing")
+            if expected_request is not None and expected_request != run_request:
+                return _fail("auction_request_mismatch")
+            snapshot_digest = run.get("snapshot_digest")
+            if not isinstance(snapshot_digest, str) or not snapshot_digest:
+                return _fail("auction_snapshot_digest_missing")
+            try:
+                current = assets_db.get_current_auction_batch(
+                    day, source="v2", request_key=run_request, mode="collect",
+                    batch_id=batch_id)
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"auction_evidence_read_error: {type(exc).__name__}: {exc}")
+            if not isinstance(current, dict) or not current.get("complete"):
+                reasons = (current or {}).get("complete_reasons") or [
+                    "auction_batch_unavailable"]
+                return _fail("auction_batch_unverified: " + ",".join(
+                    str(item) for item in reasons))
+            if current.get("batch_id") != batch_id:
+                return _fail("auction_batch_superseded")
+            if current.get("current_snapshot_digest") != snapshot_digest:
+                return _fail("auction_snapshot_digest_mismatch")
+            return {
+                "ok": True, "complete": True,
+                "batch_id": batch_id, "request_key": run_request,
+                "status": run.get("status"),
+                "snapshot_digest": snapshot_digest,
+            }
+    except LockBusy:
+        return _fail("auction_lock_busy")
+    except Exception as exc:  # noqa: BLE001
+        return _fail(f"auction_evidence_verify_error: {type(exc).__name__}: {exc}")
+
+
+def verify_factor_evidence(day: str, factor) -> dict:
+    """校验前置因子证据：全部已产出且被依赖的因子行仍在（不保留单行放行）。"""
+    if not isinstance(factor, dict):
+        return {"ok": False, "reason": "factor_evidence_missing"}
+    if factor.get("ok") is not True:
+        return {"ok": False, "reason": "factor_not_ok"}
+    produced_by = factor.get("produced_by")
+    if not isinstance(produced_by, dict) or not produced_by:
+        return {"ok": False, "reason": "factor_produced_missing"}
+    expected = {}
+    for name, rows in produced_by.items():
+        try:
+            count = int(rows)
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "factor_produced_invalid"}
+        if not name or count <= 0:
+            return {"ok": False, "reason": "factor_produced_invalid"}
+        expected[str(name)] = count
+    try:
+        from dragon_quant.infra.factor import storage as factor_store
+
+        queried = factor_store.get_day_values(day, names=sorted(expected))
+        values = (queried.get("values") if isinstance(queried, dict) else {}) or {}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False,
+                "reason": f"factor_values_read_error: {type(exc).__name__}: {exc}"}
+    counts = {name: 0 for name in expected}
+    for row in values.values() if isinstance(values, dict) else []:
+        if not isinstance(row, dict):
+            continue
+        for name in expected:
+            if name in row and row[name] is not None:
+                counts[name] += 1
+    missing = {name: (have, need) for name, need in expected.items()
+               if (have := counts.get(name, 0)) < need}
+    if missing:
+        return {"ok": False,
+                "reason": "factor_values_missing: " + ",".join(
+                    f"{name}={have}/{need}" for name, (have, need)
+                    in sorted(missing.items()))}
+    return {"ok": True, "produced_by": dict(expected)}
+
+
 def prepare_live_inputs(day: str, *, services=None,
                         workspace_config=None, cancel=None,
                         cfg=None, auction_enabled=None,
                         factor_enabled=None) -> dict:
+    """实时前置公共入口：绑定协作取消上下文后调用实现（等待锁可中断）。"""
+    from dragon_quant.infra.storage.resource_locks import cancellation_scope
+
+    with cancellation_scope(cancel):
+        return _prepare_live_inputs_body(
+            day, services=services, workspace_config=workspace_config,
+            cancel=cancel, cfg=cfg, auction_enabled=auction_enabled,
+            factor_enabled=factor_enabled)
+
+
+def _prepare_live_inputs_body(day: str, *, services=None,
+                              workspace_config=None, cancel=None,
+                              cfg=None, auction_enabled=None,
+                              factor_enabled=None) -> dict:
     """实时前置：仅在对应增强开启时执行 auction → factor（只走公共用例）。
 
     默认无 ``cfg`` 时保持旧行为（两项都必需）；传入 ``cfg`` 后按
@@ -1081,10 +1220,23 @@ def prepare_live_inputs(day: str, *, services=None,
             "auction_optional_disabled: 竞价排序/否决未启用，跳过竞价前置")
     else:
         try:
-            outcome = run_auction(pool="prep", days=None, services=services)
+            auction_kwargs = {"pool": "prep", "days": None, "services": services}
+            try:
+                params = inspect.signature(run_auction).parameters
+                accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD
+                                 for p in params.values())
+                if accepts_kw or "require_verified" in params:
+                    auction_kwargs["require_verified"] = True
+                if accepts_kw or "cancel" in params:
+                    auction_kwargs["cancel"] = cancel
+            except (TypeError, ValueError):
+                pass
+            outcome = run_auction(**auction_kwargs)
             payload = dict(getattr(outcome, "payload", None) or {})
             mode = getattr(outcome, "mode", "collect")
             exit_code = int(getattr(outcome, "exit_code", 0) or 0)
+            batch = getattr(outcome, "batch", None)
+            batch_info = dict(batch) if isinstance(batch, dict) else None
             result["auction"] = {
                 "mode": mode, "exit_code": exit_code, "ok": bool(payload.get("ok")),
                 "pool_empty": bool(payload.get("pool_empty")),
@@ -1096,8 +1248,30 @@ def prepare_live_inputs(day: str, *, services=None,
                 "quote_missing": payload.get("quote_missing"),
                 "warnings": list(getattr(outcome, "warnings", None) or []),
                 "error": payload.get("error"),
+                "batch_id": (batch_info or {}).get("batch_id"),
+                "batch_status": (batch_info or {}).get("status"),
+                "batch_complete": (batch_info or {}).get("complete"),
             }
             auction_ok = (exit_code == 0 and payload.get("ok") is not False)
+            if batch_info is not None:
+                if batch_info.get("batch_id"):
+                    result["batch_id"] = batch_info.get("batch_id")
+                if batch_info.get("request_key"):
+                    result["request_key"] = batch_info.get("request_key")
+            # 严格证据校验：无证据/损坏/请求不符/被替代均不得放行；不使用旧 test-only 分支。
+            verified = verify_auction_evidence(
+                day, batch_info, wait=True, cancel=cancel) if batch_info else {
+                    "ok": False, "complete": False,
+                    "reason": "auction_evidence_missing"}
+            if not verified.get("ok"):
+                auction_ok = False
+                result["degraded"].append(
+                    "auction_batch_unverified: " + str(verified.get("reason")))
+            else:
+                result["batch_id"] = verified.get("batch_id")
+                result["request_key"] = verified.get("request_key")
+                if not (exit_code == 0 and payload.get("ok") is not False):
+                    auction_ok = False
             failed = payload.get("failed") or []
             quote_missing = payload.get("quote_missing")
             blocked: set[str] = set()
@@ -1134,6 +1308,21 @@ def prepare_live_inputs(day: str, *, services=None,
                 f"auction_failed: {type(exc).__name__}: {exc}")
     if _cancelled():
         return _finish_cancelled("after_auction")
+    if need_auction and not result["auction_ok"]:
+        result["factor"] = {
+            "ok": False, "skipped": True,
+            "reason": "auction_unavailable",
+            "degraded": ["factor_dependent_on_failed_auction"],
+        }
+        result["factor_ok"] = False
+        result["factor_empty"] = True
+        result["factor_dates"] = []
+        result["degraded"].append(
+            "factor_skipped_auction_unavailable: auction 未形成可核验完整批次，"
+            "不构建依赖竞价的因子冒充成功")
+        result["ok"] = False
+        result["buy_allowed"] = False
+        return result
     if not need_factor:
         result["factor_ok"] = True
         result["factor_empty"] = False
@@ -1226,9 +1415,31 @@ def prepare_live_inputs(day: str, *, services=None,
                 result["raw"][f"factor_{hday}"] = {
                     "ok": False, "error": f"{type(exc).__name__}: {exc}"}
     except Exception as exc:  # noqa: BLE001
+        if _cancelled():
+            return _finish_cancelled("factor_cancelled")
         result["factor"] = {"error": f"{type(exc).__name__}: {exc}"}
         result["degraded"].append(
             f"factor_failed: {type(exc).__name__}: {exc}")
+    if _cancelled():
+        return _finish_cancelled("after_factor")
+    # 依赖竞价的前置：因子构建期间/之后若上游批次证据失效，必须重新核验。
+    # 仅对真实 run_auction 批次（带 batch_id）复查；旧/测试替身无证据字段保持原契约。
+    if need_auction and result.get("auction_ok"):
+        try:
+            checked = verify_auction_evidence(
+                day, {"batch_id": result.get("batch_id"),
+                      "request_key": result.get("request_key")},
+                request_key=result.get("request_key"), wait=True, cancel=cancel)
+            if not checked.get("ok"):
+                result["auction_ok"] = False
+                result["degraded"].append(
+                    "auction_evidence_invalidated_during_prep: "
+                    + str(checked.get("reason"))
+                    + "（拒绝放行依赖竞价的买入）")
+        except Exception as exc:  # noqa: BLE001
+            result["auction_ok"] = False
+            result["degraded"].append(
+                f"auction_evidence_recheck_failed: {type(exc).__name__}: {exc}")
     # 明确空池（auction ok + 空池）不算前置故障；非空池但 build 无数据必须阻断买入。
     if need_auction:
         empty_ok = bool(result["auction_ok"] and result["auction_empty"]

@@ -44,12 +44,12 @@
 | 实验列表 | dragon-quant research experiments list | --run-id --limit --cursor --json | T0 | human/json | 只读已存报告，不重算 |
 | 实验详情 | dragon-quant research experiments show | --experiment-id --run-id --json | T0 | human/json | 只读已存报告，不重算 |
 | 运行对照实验 | dragon-quant research experiments run | --run-id --confirm --sell-rule --strategy-param --json | T1 | human/json | 必须真实 run_id 与 --confirm；未知 sell-rule 报错；单飞 |
-| 自动模拟交易启动 | dragon-quant sim-trade start | --workspace --strategy --config --poll-seconds --json | T1 | human/json | 仅仿真账户；独立子进程；确认取得账户锁/租约并登录正确账户才 running；重复就绪幂等、starting 未就绪不新开；锁/预留占用或未知时不覆盖；15:00 后拒绝；跨日不自动重启 |
-| 自动模拟交易状态 | dragon-quant sim-trade status | --account-id --json | T0 | human/json | 只读零 mkdir/零写入；无需 token（只解析 account_id，不校验/输出 token 值）；不构造 provider；区分 starting/running/stopping/stopped/completed/failed/stale/unmanaged |
+| 自动模拟交易启动 | dragon-quant sim-trade start | --workspace --strategy --config --poll-seconds --json | T1 | human/json | 仅仿真账户；独立子进程；确认取得账户锁/租约、登录正确账户与仿真证据才 running；重复就绪幂等（不同策略/参数报 strategy_mismatch，不把旧实例说成新策略）；锁/预留占用或未知时不覆盖；盘前未确认只等待不下单；15:00 后拒绝；跨日不自动重启 |
+| 自动模拟交易状态 | dragon-quant sim-trade status | --account-id --json | T0 | human/json | 只读零 mkdir/零写入；无需 token（只解析 account_id，不校验/输出 token 值）；不构造 provider；区分 starting/running/stopping/stopped/completed/failed/stale/unmanaged；展示 process_ready 与 business_status/tradable/本地策略/参数指纹/缺失/隔夜与在途提醒 |
 | 自动模拟交易停止 | dragon-quant sim-trade stop | --account-id --json | T1 | human/json | 协作停止当前实例；不撤单不清仓；仅目标记录终态且账户锁/专属租约释放且 verified_stopped=true 时报已停止；目标缺失/被替换、锁/租约未知、无 PID/PID 重用、标记异常均 pending |
-| 自动模拟交易核对 | dragon-quant sim-trade check | --json | T0 | human/json | 只读登录+账户身份/原始字段校验；可能较慢；不下单不写账本；锁忙报 busy |
+| 自动模拟交易核对 | dragon-quant sim-trade check | --workspace --strategy --config --json | T0 | human/json | 只读登录+账户身份/仿真证据/原始字段校验；可能较慢；不下单不写账本；锁忙报 busy；策略身份按当前选择/有效参数计算不拿历史记录冒充；任一身份/仿真失败列 issues |
 | 模拟账户配置查看 | dragon-quant sim-trade config show | --json | T0 | human/json | 仅 token 掩码与来源；不构造 provider |
-| 模拟账户配置更新 | dragon-quant sim-trade config set | --account-id --token-stdin --strategy-id --endpoint --sidecar-cmd --json | T1 | human/json | 局部更新；token 经由安全无回显 stdin（--token-stdin），不进入聊天/argv/日志 |
+| 模拟账户配置更新 | dragon-quant sim-trade config set | --account-id --token-stdin --strategy-id --endpoint --sidecar-cmd --json | T1 | human/json | 局部更新；token 仅经安全无回显 stdin/getpass（--token-stdin），不接受 --token argv；不进入聊天/日志 |
 <!-- routes:end -->
 
 ## 关键约定

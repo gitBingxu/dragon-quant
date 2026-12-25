@@ -35,7 +35,47 @@ from dragon_quant.review_account.strategy.runtime import (
 )
 from dragon_quant.workspace.factors import _parse_available_at
 
+#: 兼容导出名：live 不再强制打开任何排序增强（与回测默认逐位一致）。
 LIVE_DEFAULT_KEYS = ("auction_ranking_enabled", "factor_ranking_enabled")
+
+
+def _empty_quote_evidence() -> dict:
+    return {
+        "evaluated": False,
+        "attempted": 0,
+        "ok": 0,
+        "unavailable": 0,
+        "stale": 0,
+        "failed": 0,
+        "empty": False,
+        "skipped_reason": None,
+        "failures": [],
+    }
+
+
+def _record_quote(evidence: dict, code: str, side: str,
+                  outcome: str, reason: str = "") -> None:
+    evidence["attempted"] = int(evidence.get("attempted") or 0) + 1
+    if outcome == "ok":
+        evidence["ok"] = int(evidence.get("ok") or 0) + 1
+        return
+    key = "stale" if outcome == "stale" else "unavailable"
+    evidence[key] = int(evidence.get(key) or 0) + 1
+    evidence["failed"] = int(evidence.get("failed") or 0) + 1
+    evidence.setdefault("failures", []).append({
+        "code": str(code or ""), "side": str(side or ""),
+        "outcome": key,
+        "reason": str(reason or ("stale_quote" if key == "stale"
+                                 else "quote_unavailable")),
+    })
+
+
+def _mark_quote_once(evidence: dict, state: list, code: str, side: str,
+                     outcome: str, reason: str = "") -> None:
+    if state[0]:
+        return
+    state[0] = True
+    _record_quote(evidence, code, side, outcome, reason)
 
 
 def explicit_parameter_keys(strategy_params: Optional[dict],
@@ -48,17 +88,18 @@ def explicit_parameter_keys(strategy_params: Optional[dict],
 
 def build_live_config(source: str, strategy_params: Optional[dict],
                       selection=None) -> StrategyConfig:
-    """live 配置：竞价排序/因子排序默认开启（显式覆盖优先）；不改历史路径。"""
-    explicit = explicit_parameter_keys(strategy_params, selection)
-    merged = {**(strategy_params or {})}
+    """live 配置与回测共享同一 StrategyConfig 默认值（不再强制开启排序增强）。
+
+    优先级：显式 strategy_params > builtin 选择参数 > StrategyConfig 默认。
+    显式 ``auction_ranking_enabled``/``factor_ranking_enabled`` 仍照常生效。
+    """
+    merged = {}
     if selection is not None and selection.descriptor.source == "builtin":
-        merged = {**selection.parameters, **merged}
+        merged = {**selection.parameters, **(strategy_params or {})}
+    elif strategy_params:
+        merged = {**strategy_params}
     cfg = StrategyConfig(source=source)
     merged = {**cfg.to_json_dict(), **merged, "source": source}
-    if "auction_ranking_enabled" not in explicit:
-        merged["auction_ranking_enabled"] = True
-    if "factor_ranking_enabled" not in explicit:
-        merged["factor_ranking_enabled"] = True
     return StrategyConfig.from_dict(merged)
 
 
@@ -352,18 +393,24 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
     degraded = list(context.get("degraded") or [])
     details: list[dict] = []
     intents: list[dict] = []
+    quote_evidence = _empty_quote_evidence()
     if has_sell_intent:
+        quote_evidence["skipped_reason"] = "sell_priority"
         return {"intents": [], "details": [], "degraded": degraded,
-                "skipped_reason": "sell_priority"}
+                "skipped_reason": "sell_priority",
+                "quote_evidence": quote_evidence}
     if view and view.get("block_all"):
         degraded.append(f"buy_blocked_by_account: {view.get('block_reason') or 'account_blocked'}")
+        reason = view.get("block_reason") or "account_blocked"
+        quote_evidence["skipped_reason"] = reason
         return {"intents": [], "details": [], "degraded": degraded,
-                "skipped_reason": view.get("block_reason") or "account_blocked"}
+                "skipped_reason": reason, "quote_evidence": quote_evidence}
     if view and view.get("block_new_buys"):
         reason = view.get("block_reason") or "reconciliation_block"
         degraded.append(f"buy_blocked_by_reconciliation_or_risk: {reason}")
+        quote_evidence["skipped_reason"] = reason
         return {"intents": [], "details": [], "degraded": degraded,
-                "skipped_reason": reason}
+                "skipped_reason": reason, "quote_evidence": quote_evidence}
     account_state_obj = (view or {}).get("account_state")
     if account_state_obj is None:
         initial = float(getattr(cfg, "initial_cash", 100000.0))
@@ -394,13 +441,20 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
             allow_buy = False
             fired_gates = [*fired_gates, "sold_today"]
     if not allow_buy:
+        quote_evidence["skipped_reason"] = "risk_gate"
         return {"intents": [], "details": [], "degraded": degraded,
                 "fired_gate": list(fired_gates),
-                "skipped_reason": "risk_gate"}
+                "skipped_reason": "risk_gate",
+                "quote_evidence": quote_evidence}
     candidates = list(context.get("candidates") or [])
     if not candidates:
+        quote_evidence["evaluated"] = True
+        quote_evidence["empty"] = True
+        quote_evidence["skipped_reason"] = "pool_empty"
         return {"intents": [], "details": [], "degraded": degraded,
-                "fired_gate": list(fired_gates), "skipped_reason": "pool_empty"}
+                "fired_gate": list(fired_gates), "skipped_reason": "pool_empty",
+                "quote_evidence": quote_evidence}
+    quote_evidence["evaluated"] = True
     held_codes = {getattr(p, "code", "") for p in account_state_obj.positions or []}
     held_codes |= {p.get("code", "") for p in ((view or {}).get("positions") or [])
                    if isinstance(p, dict)}
@@ -412,7 +466,12 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
                 held_codes.add(o.get("code", ""))
     held_codes.discard("")
     remaining_slots = max(0, int(cfg.max_positions) - len(held_codes))
+    remaining_quota = max(0, int(cfg.max_daily_buys) - int(
+        getattr(account_state_obj, "buys_today", 0) or 0))
+    selection_slots = 1 if remaining_slots > 0 and (
+        plan_only or remaining_quota > 0) else 0
     blocked_codes = set(blocked_codes or ())
+    qualified: list[dict] = []
     for cand in candidates:
         code = cand.get("code", "")
         if not code:
@@ -435,12 +494,18 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
             degraded.append(f"{code} 竞价数据失败/未验证，阻止新买")
             continue
         if cand.get("unavailable"):
+            _record_quote(quote_evidence, code, "BUY", "unavailable",
+                          "unavailable")
             continue
-        if remaining_slots <= 0:
+        if selection_slots <= 0:
+            reason_code = "max_positions" if remaining_slots <= 0 else "daily_buy_limit"
+            reason_text = ("已达最大持仓数（含已有持仓与在途买入）"
+                           if remaining_slots <= 0 else
+                           f"当日买入次数已达上限 {cfg.max_daily_buys}")
             details.append({"code": code, "name": cand.get("name", ""),
                             "rank": cand.get("rank"), "passed": False,
-                            "reason_code": "max_positions",
-                            "reason_text": "已达最大持仓数（含已有持仓与在途买入）",
+                            "reason_code": reason_code,
+                            "reason_text": reason_text,
                             "signal": None, "observed_at": None,
                             "phase": None, "data_quality": None})
             continue
@@ -464,6 +529,8 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
                 else:
                     row = _bar_row(data, code, day, now_ms, bar_ts)
         except DataCoverageError as exc:
+            _record_quote(quote_evidence, code, "BUY", "unavailable",
+                          "quote_unavailable")
             details.append({"code": code, "name": cand.get("name", ""),
                             "rank": cand.get("rank"), "passed": False,
                             "reason_code": "unavailable",
@@ -483,6 +550,8 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
             try:
                 minutes = data.minutes(code, day, now_ms)
             except DataCoverageError as exc:
+                _record_quote(quote_evidence, code, "BUY", "unavailable",
+                              "quote_unavailable")
                 degraded.append(f"{code} 最新分钟不可用：{exc}")
                 details.append({"code": code, "name": cand.get("name", ""),
                                 "rank": cand.get("rank"), "passed": False,
@@ -495,7 +564,15 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
             ref_price = float(latest.close)
             observed_at = int(latest.timestamp)
             row["observed_at"] = observed_at
+        stale_quote = False
+        if not plan_only:
+            max_age = int(getattr(cfg, "quote_max_age_seconds", 60) or 60) * 1000
+            if (observed_at <= 0 or observed_at > now_ms + 1000
+                    or now_ms - observed_at > max_age):
+                stale_quote = True
         if not math.isfinite(ref_price) or ref_price <= 0:
+            _record_quote(quote_evidence, code, "BUY", "stale",
+                          "stale_quote")
             details.append({"code": code, "name": cand.get("name", ""),
                             "rank": cand.get("rank"), "passed": False,
                             "reason_code": "stale_quote",
@@ -503,6 +580,10 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
                             "observed_at": observed_at, "phase": row.get("phase"),
                             "data_quality": row.get("data_quality")})
             continue
+        if stale_quote:
+            _record_quote(quote_evidence, code, "BUY", "stale", "stale_quote")
+        else:
+            _record_quote(quote_evidence, code, "BUY", "ok")
         intraday = row.get("intraday_bars") or []
         if phase == "open" or plan_only:
             intraday = []  # 开盘规则不需要 5 分钟窗口
@@ -524,61 +605,97 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
                        or getattr(runtime, "strategy_id", ""))
         if strategy_id and "strategy_id" not in strategy_ref:
             strategy_ref = {**strategy_ref, "strategy_id": strategy_id}
-        if plan_only:
-            qty = planned_buy_quantity(cfg, ref_price, position_pct)
-        else:
-            avail = (view or {}).get("available_cash")
-            if avail is None:
-                # 未确认券商：仅按显式/配置本金给出指示性计划，不声称可执行
-                qty = planned_buy_quantity(cfg, ref_price, position_pct)
-            else:
-                scale = float(delevel or 1.0)
-                if getattr(cfg, "sentiment_sizing_enabled", False) and \
-                        context.get("sentiment_pct") is not None:
-                    scale *= max(0.0, float(context.get("sentiment_pct")))
-                if position_pct is not None and 0 < float(position_pct) < 100:
-                    scale *= float(position_pct) / 100.0
-                qty = buy_quantity(
-                    max(0.0, float(avail) / 1.01), equity, ref_price, cfg,
-                    budget_scale=scale)
-        if qty <= 0:
-            details.append({**detail, "passed": False,
-                            "reason_code": "insufficient_cash",
-                            "reason_text": "可用资金/仓位预算不足一手",
-                            "signal": None})
-            continue
-        confirmed = bool(not plan_only and broker_confirmed)
-        status = "planned" if plan_only else (
-            "confirmed" if confirmed else "indicative")
-        intents.append({
-            "account_id": (view or {}).get("account_id", ""),
-            "code": code, "name": cand.get("name", ""),
-            "side": "BUY", "leg": "buy",
-            "decision_ts": int(now_ms),
-            "decision_time": datetime.fromtimestamp(
-                int(now_ms) / 1000, SHANGHAI).isoformat(),
-            "bar_ts": int(row.get("bar_timestamp") or now_ms),
-            "observed_at": observed_at,
-            "ref_price": ref_price, "qty": int(qty),
-            "position_pct": position_pct, "exit_fraction": None,
-            "strategy_id": strategy_id, "strategy_ref": strategy_ref,
-            "reason_code": detail.get("reason_code", ""),
-            "reason_text": detail.get("reason_text", ""),
-            "phase": row.get("phase"), "window": phase,
-            "data_quality": row.get("data_quality"),
-            "status": status, "confirmed": confirmed,
-            "entry_priority": cand.get("entry_priority"),
-            "priority": int(signal.get("priority") or 0),
+        qualified.append({
+            "candidate": cand, "detail": detail, "row": row,
+            "code": code, "ref_price": ref_price, "observed_at": observed_at,
+            "signal": signal, "payload": payload,
+            "position_pct": position_pct, "strategy_ref": strategy_ref,
+            "strategy_id": strategy_id,
         })
-        remaining_slots -= 1
-    intents.sort(key=lambda d: rank_key(
-        {"code": d["reason_code"], "priority": d.get("priority", 0),
-         "signal": {"position_pct": d.get("position_pct")}},
-        _candidate_for(d, candidates),
+    # 先对所有策略通过的信号作共享排序；选出最优后才做实时资金/数量检查，
+    # 最优不足一手时本轮不补买次优标的。
+    qualified.sort(key=lambda item: rank_key(
+        {"code": item["detail"].get("reason_code", ""),
+         "priority": int(item["signal"].get("priority") or 0),
+         "signal": {"position_pct": item.get("position_pct")}},
+        item["candidate"],
         bool(getattr(cfg, "auction_ranking_enabled", False)),
         bool(getattr(cfg, "factor_ranking_enabled", False))))
+    if qualified:
+        selected = qualified[0] if selection_slots > 0 else None
+        if selected is not None:
+            position_pct = selected["position_pct"]
+            ref_price = selected["ref_price"]
+            if plan_only:
+                qty = planned_buy_quantity(cfg, ref_price, position_pct)
+            else:
+                avail = (view or {}).get("available_cash")
+                if avail is None:
+                    # 未确认券商：仅按显式/配置本金给出指示性计划，不声称可执行
+                    qty = planned_buy_quantity(cfg, ref_price, position_pct)
+                else:
+                    scale = float(delevel or 1.0)
+                    if getattr(cfg, "sentiment_sizing_enabled", False) and \
+                            context.get("sentiment_pct") is not None:
+                        scale *= max(0.0, float(context.get("sentiment_pct")))
+                    if position_pct is not None and 0 < float(position_pct) < 100:
+                        scale *= float(position_pct) / 100.0
+                    qty = buy_quantity(
+                        max(0.0, float(avail) / 1.01), equity, ref_price, cfg,
+                        budget_scale=scale)
+            if qty <= 0:
+                detail = selected["detail"]
+                detail["passed"] = False
+                detail["reason_code"] = "insufficient_cash"
+                detail["reason_text"] = "可用资金/仓位预算不足一手"
+                detail["signal"] = None
+            else:
+                signal = selected["signal"]
+                detail = selected["detail"]
+                confirmed = bool(not plan_only and broker_confirmed)
+                status = "planned" if plan_only else (
+                    "confirmed" if confirmed else "indicative")
+                difference_reasons: list[str] = []
+                if not plan_only:
+                    planned_qty = planned_buy_quantity(cfg, ref_price, position_pct)
+                    if int(qty) != int(planned_qty):
+                        difference_reasons.append("capital_or_reserve_constraint")
+                    if float((view or {}).get("reserved_cash") or 0.0) > 0:
+                        difference_reasons.append("inflight_cash_reserve")
+                intent = {
+                    "account_id": (view or {}).get("account_id", ""),
+                    "code": selected["code"], "name": selected["candidate"].get("name", ""),
+                    "side": "BUY", "leg": "buy",
+                    "decision_ts": int(now_ms),
+                    "decision_time": datetime.fromtimestamp(
+                        int(now_ms) / 1000, SHANGHAI).isoformat(),
+                    "bar_ts": int(selected["row"].get("bar_timestamp") or now_ms),
+                    "observed_at": selected["observed_at"],
+                    "ref_price": ref_price, "qty": int(qty),
+                    "planned_qty": planned_buy_quantity(cfg, ref_price, position_pct),
+                    "position_pct": position_pct, "exit_fraction": None,
+                    "strategy_id": selected["strategy_id"],
+                    "strategy_ref": selected["strategy_ref"],
+                    "reason_code": detail.get("reason_code", ""),
+                    "reason_text": detail.get("reason_text", ""),
+                    "phase": selected["row"].get("phase"), "window": phase,
+                    "data_quality": selected["row"].get("data_quality"),
+                    "status": status, "confirmed": confirmed,
+                    "entry_priority": selected["candidate"].get("entry_priority"),
+                    "priority": int(signal.get("priority") or 0),
+                    "difference_reasons": difference_reasons,
+                }
+                intents.append(intent)
+        for position, item in enumerate(qualified[1:], start=2):
+            detail = item["detail"]
+            details.append({
+                **detail, "passed": False, "reason_code": "ranked_out",
+                "reason_text": (
+                    f"排序第 {position}，本决策时点按回测规则只取最优一只，未入选"),
+            })
     return {"intents": intents, "details": details, "degraded": degraded,
-            "fired_gate": list(fired_gates)}
+            "fired_gate": list(fired_gates),
+            "quote_evidence": quote_evidence}
 
 
 def _candidate_for(intent: dict, candidates: list[dict]) -> dict:
@@ -636,16 +753,23 @@ def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
     intents: list[dict] = []
     errors: list[dict] = []
     peak_updates: list[dict] = []
+    quote_evidence = _empty_quote_evidence()
     rows = list((view or {}).get("ledger_positions_rows") or [])
     if not rows:
+        quote_evidence["evaluated"] = True
+        quote_evidence["empty"] = True
         return {"intents": [], "details": [], "degraded": degraded,
                 "errors": errors, "peak_updates": peak_updates,
-                "data_quality": "strict_1min"}
+                "data_quality": "strict_1min",
+                "quote_evidence": quote_evidence}
+    quote_evidence["evaluated"] = True
     account = _account_dict(view)
     sellable = (view or {}).get("sellable") or {}
     broker_confirmed = bool((view or {}).get("broker_confirmed"))
     blocked_exit = set((view or {}).get("exit_blocked_codes") or [])
     for prow in rows:
+        code = prow.get("code", "") if isinstance(prow, dict) else ""
+        quote_done = [False]
         try:
             code = prow["code"]
             ref = prow.get("strategy_ref") or {}
@@ -668,6 +792,8 @@ def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
                 minutes = data.minutes(code, day, now_ms)
                 five = [] if track_only else data.five_min_bars(code, day, now_ms)
             except DataCoverageError as exc:
+                _mark_quote_once(quote_evidence, quote_done, code, "SELL",
+                                 "unavailable", "quote_unavailable")
                 degraded.append(f"{code} 行情不可用，跳过卖出评估/峰值更新：{exc}")
                 details.append({"code": code, "side": "SELL", "passed": False,
                                 "reason_code": "unavailable",
@@ -675,8 +801,18 @@ def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
                 continue
             current = minutes[-1]
             last_eval = int(prow.get("last_eval_bar_ts") or 0)
+            max_age = int(getattr(cfg, "quote_max_age_seconds", 60) or 60) * 1000
+            stale_quote = bool(
+                current.timestamp <= 0 or current.timestamp > now_ms + 1000
+                or now_ms - current.timestamp > max_age)
+            if stale_quote:
+                _mark_quote_once(quote_evidence, quote_done, code, "SELL",
+                                 "stale", "stale_quote")
             if current.timestamp <= last_eval:
                 # 同一已完成 bar 不重复评估/推进峰值（多次 --once/poll<60s）
+                if not stale_quote:
+                    _mark_quote_once(quote_evidence, quote_done, code, "SELL",
+                                     "ok")
                 continue
             entry_ts = int(prow.get("entry_ts") or 0)
             entry_price = float(prow["entry_price"] or 0.0)
@@ -756,11 +892,14 @@ def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
                     row["intraday_bars"] = ibars
                     row["data_quality"] = "strict_5min" if ibars else "strict_1min"
                 except DataCoverageError as exc:
+                    _mark_quote_once(quote_evidence, quote_done, code,
+                                     "SELL", "unavailable", "row_unavailable")
                     degraded.append(f"{code} 无法构造行，跳过卖出评估：{exc}")
                     details.append({"code": code, "side": "SELL", "passed": False,
                                     "reason_code": "unavailable",
                                     "reason_text": str(exc)})
                     continue
+                _mark_quote_once(quote_evidence, quote_done, code, "SELL", "ok")
                 try:
                     rt = _runtime_for_position(pos, runtime, runtime_resolver, cfg)
                     signal = rt.evaluate_exit(
@@ -843,6 +982,8 @@ def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
                                         "reason_code": reason_code,
                                         "reason_text": signal.get("reason_text", ""),
                                         "qty": int(qty)})
+            if not quote_done[0]:
+                _mark_quote_once(quote_evidence, quote_done, code, "SELL", "ok")
             if not eval_ok:
                 # 策略失败不消费本分钟：保留 last_eval/峰值以便重试（不推进前视）
                 continue
@@ -866,7 +1007,10 @@ def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
                     "had_intent": bool(had_intent),
                 })
         except Exception as exc:  # noqa: BLE001 - 单 code 隔离，不阻断其它持仓
-            code = prow.get("code", "") if isinstance(prow, dict) else ""
+            code = (prow.get("code", "") if isinstance(prow, dict) else "")
+            if not quote_done[0]:
+                _mark_quote_once(quote_evidence, quote_done, code, "SELL",
+                                 "unavailable", "sell_eval_exception")
             errors.append({"code": code,
                            "error": f"{type(exc).__name__}: {exc}"})
             degraded.append(f"{code} 卖出处理异常：{type(exc).__name__}: {exc}")
@@ -874,20 +1018,45 @@ def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
     intents.sort(key=lambda d: d["side"] != "SELL")
     return {"intents": intents, "details": details, "degraded": degraded,
             "errors": errors, "peak_updates": peak_updates,
-            "data_quality": "strict_1min"}
+            "data_quality": "strict_1min",
+            "quote_evidence": quote_evidence}
 
 
 def prepare_live_inputs(day: str, *, services=None,
-                        workspace_config=None, cancel=None) -> dict:
-    """实时前置：真实 auction.run_auction → factor.build（只走公共用例）。
+                        workspace_config=None, cancel=None,
+                        cfg=None, auction_enabled=None,
+                        factor_enabled=None) -> dict:
+    """实时前置：仅在对应增强开启时执行 auction → factor（只走公共用例）。
+
+    默认无 ``cfg`` 时保持旧行为（两项都必需）；传入 ``cfg`` 后按
+    ``auction_ranking_enabled/auction_veto_enabled`` 与 ``factor_ranking_enabled``
+    决定前置，关闭的增强不再阻断 BS 默认路径；启用但缺数据仍阻断买入。
 
     ``cancel`` 为可选 Event/可调用中止信号；在子步骤之间协作取消，取消后不再
     启动后续耗时构建，返回 ``ok=False`` / ``prep_cancelled``。
     """
+    if auction_enabled is None:
+        if cfg is None:
+            need_auction = True
+        else:
+            need_auction = bool(
+                getattr(cfg, "auction_ranking_enabled", False)
+                or getattr(cfg, "auction_veto_enabled", False))
+    else:
+        need_auction = bool(auction_enabled)
+    if factor_enabled is None:
+        need_factor = True if cfg is None else bool(
+            getattr(cfg, "factor_ranking_enabled", False))
+    else:
+        need_factor = bool(factor_enabled)
     result = {
         "day": day, "ok": False, "auction_ok": False, "auction_empty": False,
         "auction": {}, "auction_failed_codes": [], "factor_ok": False,
         "factor": {}, "factor_dates": [], "factor_empty": True,
+        "auction_required": bool(need_auction),
+        "factor_required": bool(need_factor),
+        "auction_skipped": not need_auction,
+        "factor_skipped": not need_factor,
         "degraded": [], "raw": {},
     }
     def _cancelled() -> bool:
@@ -905,60 +1074,77 @@ def prepare_live_inputs(day: str, *, services=None,
         return result
     if _cancelled():
         return _finish_cancelled("before_auction")
-    try:
-        outcome = run_auction(pool="prep", days=None, services=services)
-        payload = dict(getattr(outcome, "payload", None) or {})
-        mode = getattr(outcome, "mode", "collect")
-        exit_code = int(getattr(outcome, "exit_code", 0) or 0)
-        result["auction"] = {
-            "mode": mode, "exit_code": exit_code, "ok": bool(payload.get("ok")),
-            "pool_empty": bool(payload.get("pool_empty")),
-            "candidate_codes": payload.get("candidate_codes"),
-            "snapshot_saved_count": payload.get("snapshot_saved_count"),
-            "snapshots": payload.get("snapshots"),
-            "failed": payload.get("failed"),
-            "failed_count": len(payload.get("failed") or []),
-            "quote_missing": payload.get("quote_missing"),
-            "warnings": list(getattr(outcome, "warnings", None) or []),
-            "error": payload.get("error"),
-        }
-        auction_ok = (exit_code == 0 and payload.get("ok") is not False)
-        failed = payload.get("failed") or []
-        quote_missing = payload.get("quote_missing")
-        blocked: set[str] = set()
-        for item in failed if isinstance(failed, list) else []:
-            if isinstance(item, dict) and item.get("code"):
-                blocked.add(str(item["code"]))
-            elif isinstance(item, str) and item:
-                blocked.add(item)
-        if isinstance(payload.get("failed_codes"), list):
-            blocked |= {str(x) for x in payload["failed_codes"] if x}
-        if isinstance(quote_missing, list):
-            for item in quote_missing:
+    if not need_auction:
+        result["auction_ok"] = True
+        result["auction_empty"] = False
+        result["degraded"].append(
+            "auction_optional_disabled: 竞价排序/否决未启用，跳过竞价前置")
+    else:
+        try:
+            outcome = run_auction(pool="prep", days=None, services=services)
+            payload = dict(getattr(outcome, "payload", None) or {})
+            mode = getattr(outcome, "mode", "collect")
+            exit_code = int(getattr(outcome, "exit_code", 0) or 0)
+            result["auction"] = {
+                "mode": mode, "exit_code": exit_code, "ok": bool(payload.get("ok")),
+                "pool_empty": bool(payload.get("pool_empty")),
+                "candidate_codes": payload.get("candidate_codes"),
+                "snapshot_saved_count": payload.get("snapshot_saved_count"),
+                "snapshots": payload.get("snapshots"),
+                "failed": payload.get("failed"),
+                "failed_count": len(payload.get("failed") or []),
+                "quote_missing": payload.get("quote_missing"),
+                "warnings": list(getattr(outcome, "warnings", None) or []),
+                "error": payload.get("error"),
+            }
+            auction_ok = (exit_code == 0 and payload.get("ok") is not False)
+            failed = payload.get("failed") or []
+            quote_missing = payload.get("quote_missing")
+            blocked: set[str] = set()
+            for item in failed if isinstance(failed, list) else []:
                 if isinstance(item, dict) and item.get("code"):
                     blocked.add(str(item["code"]))
                 elif isinstance(item, str) and item:
                     blocked.add(item)
-        result["auction_failed_codes"] = sorted(blocked)
-        result["auction_ok"] = auction_ok
-        result["auction_empty"] = bool(payload.get("pool_empty"))
-        if not auction_ok:
-            result["degraded"].append(
-                f"auction_unavailable: {payload.get('error') or 'exit_code=' + str(exit_code)}")
-            if failed:
+            if isinstance(payload.get("failed_codes"), list):
+                blocked |= {str(x) for x in payload["failed_codes"] if x}
+            if isinstance(quote_missing, list):
+                for item in quote_missing:
+                    if isinstance(item, dict) and item.get("code"):
+                        blocked.add(str(item["code"]))
+                    elif isinstance(item, str) and item:
+                        blocked.add(item)
+            result["auction_failed_codes"] = sorted(blocked)
+            result["auction_ok"] = auction_ok
+            result["auction_empty"] = bool(payload.get("pool_empty"))
+            if not auction_ok:
                 result["degraded"].append(
-                    f"auction_snapshot_failures: {len(failed)}（损坏/未验证/失败快照）")
-        elif result["auction_empty"]:
-            result["degraded"].append("auction_pool_empty: 当日竞价候选池为空")
-        if blocked and auction_ok:
+                    f"auction_unavailable: {payload.get('error') or 'exit_code=' + str(exit_code)}")
+                if failed:
+                    result["degraded"].append(
+                        f"auction_snapshot_failures: {len(failed)}（损坏/未验证/失败快照）")
+            elif result["auction_empty"]:
+                result["degraded"].append("auction_pool_empty: 当日竞价候选池为空")
+            if blocked and auction_ok:
+                result["degraded"].append(
+                    f"auction_per_code_unavailable: {','.join(sorted(blocked))}（阻止对应标的新买）")
+        except Exception as exc:  # noqa: BLE001
+            result["auction"] = {"error": f"{type(exc).__name__}: {exc}"}
             result["degraded"].append(
-                f"auction_per_code_unavailable: {','.join(sorted(blocked))}（阻止对应标的新买）")
-    except Exception as exc:  # noqa: BLE001
-        result["auction"] = {"error": f"{type(exc).__name__}: {exc}"}
-        result["degraded"].append(
-            f"auction_failed: {type(exc).__name__}: {exc}")
+                f"auction_failed: {type(exc).__name__}: {exc}")
     if _cancelled():
         return _finish_cancelled("after_auction")
+    if not need_factor:
+        result["factor_ok"] = True
+        result["factor_empty"] = False
+        result["degraded"].append(
+            "factor_optional_disabled: 因子排序未启用，跳过因子前置")
+        result["ok"] = bool(result["auction_ok"]) if need_auction else True
+        result["buy_allowed"] = bool(result["ok"])
+        if need_auction and result["auction_ok"] and result["auction_empty"]:
+            result["degraded"].append(
+                "auction_empty: 当日无候选，不产生买入计划（明确空池，非数据损坏）")
+        return result
 
     # 因子构建：今日只构建 auction 系（无 scan 不用全量）+ workspace 因子；
     # 历史候选日按需构建（前置候选日期），并检查实际产出（不以 ok 掩盖无数据）。
@@ -1044,13 +1230,17 @@ def prepare_live_inputs(day: str, *, services=None,
         result["degraded"].append(
             f"factor_failed: {type(exc).__name__}: {exc}")
     # 明确空池（auction ok + 空池）不算前置故障；非空池但 build 无数据必须阻断买入。
-    empty_ok = bool(result["auction_ok"] and result["auction_empty"]
-                    and result["factor_empty"]
-                    and not result["auction_failed_codes"])
-    result["ok"] = bool(result["auction_ok"]) and (
-        bool(result["factor_ok"]) or empty_ok)
+    if need_auction:
+        empty_ok = bool(result["auction_ok"] and result["auction_empty"]
+                        and result["factor_empty"]
+                        and not result["auction_failed_codes"])
+        result["ok"] = bool(result["auction_ok"]) and (
+            bool(result["factor_ok"]) or empty_ok)
+    else:
+        result["ok"] = bool(result["factor_ok"])
     result["buy_allowed"] = bool(result["ok"])
-    if result["auction_ok"] and result["auction_empty"] and result["factor_empty"]:
+    if (need_auction and result["auction_ok"] and result["auction_empty"]
+            and result["factor_empty"]):
         result["degraded"].append(
             "auction_empty: 当日无候选，不产生买入计划（明确空池，非数据损坏）")
     return result

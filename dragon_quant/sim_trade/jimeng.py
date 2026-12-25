@@ -39,6 +39,13 @@ class JimengSidecarBroker:
         self.protocol_version = None
         self.gm_version = ""
         self.login_result: dict = {}
+        self.simulation_evidence: dict = {}
+        self.capabilities: list = []
+
+    REQUIRED_CAPABILITIES = frozenset({
+        "simulation_evidence_v1",
+        "trading_dates_v1",
+    })
 
     # ── 启动/关闭 ─────────────────────────────────────────────────────────
     def _command(self) -> list[str]:
@@ -101,8 +108,17 @@ class JimengSidecarBroker:
                     "sdk_missing",
                     "sidecar 未安装掘金 gm SDK",
                     str(hello.get("detail") or ""))
+            caps = hello.get("capabilities")
+            capabilities = [str(c) for c in caps] if isinstance(caps, list) else []
+            missing = sorted(self.REQUIRED_CAPABILITIES - set(capabilities))
+            if missing:
+                raise BrokerError(
+                    "sidecar_outdated",
+                    "sidecar 版本过旧，缺少必要能力：" + ", ".join(missing),
+                    "请按当前代码重新构建 docker/jimeng-sidecar 镜像并更新 sidecar_cmd")
             self.protocol_version = int(hello.get("protocol") or 0)
             self.gm_version = str(hello.get("gm_version") or "")
+            self.capabilities = capabilities
             result = self.request("login", {
                 "account_id": self._config.account_id,
                 "token": self._config.token,
@@ -110,6 +126,8 @@ class JimengSidecarBroker:
                 "endpoint": self._config.endpoint,
             }, timeout=self._login_timeout)
             self.login_result = result or {}
+            evidence = self.login_result.get("simulation_evidence")
+            self.simulation_evidence = dict(evidence) if isinstance(evidence, dict) else {}
         except BaseException:
             self.close()
             raise
@@ -210,6 +228,20 @@ class JimengSidecarBroker:
                     str(error.get("detail") or ""))
 
     # ── BrokerPort 方法 ───────────────────────────────────────────────────
+    def get_simulation_evidence(self) -> dict:
+        """sidecar 登录时上报的仿真证据（未验证时为明确 unverified 结构）。"""
+        return dict(self.simulation_evidence or {})
+
+    def get_trading_dates(self, start_date: str, end_date: str,
+                          exchange: str = "SHSE") -> list[str]:
+        result = self.request("get_trading_dates", {
+            "start_date": start_date,
+            "end_date": end_date,
+            "exchange": exchange,
+        })
+        dates = result.get("dates")
+        return [str(item) for item in dates] if isinstance(dates, list) else []
+
     def get_cash(self) -> dict:
         result = self.request("get_cash")
         cash = result.get("cash")

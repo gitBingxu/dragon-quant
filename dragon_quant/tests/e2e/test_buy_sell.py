@@ -91,11 +91,12 @@ def sandbox(case_id: str, *, now: str = NOW):
 
 def run_cli(box: EnvSandbox, args: list[str], *,
             scenario: Path = SCENARIO, timeout: int = 120,
-            clock_mode: str = "runtime"):
+            clock_mode: str = "runtime", input_text: str | None = None):
     overrides = {"DQ_E2E_SCENARIO": str(scenario),
                  "DQ_E2E_CLOCK_MODE": clock_mode}
     return runner().run_cli(
-        args, sandbox=box, timeout=timeout, env_override=overrides)
+        args, sandbox=box, timeout=timeout, env_override=overrides,
+        input_text=input_text)
 
 
 def seed_sentiment(box: EnvSandbox, position_pct: float) -> None:

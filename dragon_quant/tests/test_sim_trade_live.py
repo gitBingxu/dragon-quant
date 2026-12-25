@@ -132,6 +132,33 @@ class FakeBroker:
         self.seq = 0
         self.calls: list[dict] = []
         self.cash_account_id = "acct-test"
+        self.simulation_mode = "simulate"
+        self.day = DAY
+        self.fill_price = 10.02
+
+    def get_simulation_evidence(self):
+        mode = self.simulation_mode
+        if mode == "missing":
+            return {}
+        if mode == "unverified":
+            return {"schema": 1, "account_id": self.cash_account_id,
+                    "source": "unverified", "account_type": "unverified",
+                    "channel_type": "unknown", "channel_id": "",
+                    "reason": "unverified_fixture"}
+        if mode == "live":
+            return {"schema": 1, "account_id": self.cash_account_id,
+                    "source": "gm_account_channel", "account_type": "live",
+                    "channel_type": "Type_Live", "channel_id": "chan-live",
+                    "reason": ""}
+        if mode == "mismatch":
+            return {"schema": 1, "account_id": "other-account",
+                    "source": "gm_account_channel", "account_type": "simulate",
+                    "channel_type": "Type_Simulate", "channel_id": "chan-sim",
+                    "reason": ""}
+        return {"schema": 1, "account_id": self.cash_account_id,
+                "source": "gm_account_channel", "account_type": "simulate",
+                "channel_type": "Type_Simulate", "channel_id": "chan-sim",
+                "reason": ""}
 
     def set_positions(self, positions):
         self.positions = positions
@@ -178,22 +205,22 @@ class FakeBroker:
             "order_id": f"BO-{self.seq}",
             "symbol": symbol, "side": 1 if side == "BUY" else 2,
             "status": status, "volume": volume, "price": price,
-            "filled_volume": filled, "filled_vwap": 10.02 if filled else 0.0,
+            "filled_volume": filled, "filled_vwap": self.fill_price if filled else 0.0,
             "filled_commission": 5.0 if filled else 0.0,
             "ord_rej_reason_detail": reject,
-            "created_at": f"{DAY} 09:31:00",
+            "created_at": f"{self.day} 09:31:00",
         }
         self.orders.append(order)
         if filled:
             exec_id = f"E-{self.seq}"
-            px = 10.02
+            px = self.fill_price
             self.execs.append({
                 "account_id": self.cash_account_id,
                 "cl_ord_id": order["cl_ord_id"], "order_id": order["order_id"],
                 "exec_id": exec_id, "symbol": symbol,
                 "side": order["side"], "exec_type": 15, "price": px,
                 "volume": filled, "amount": px * filled, "commission": 5.0,
-                "created_at": f"{DAY} 09:31:01",
+                "created_at": f"{self.day} 09:31:01",
             })
             code = symbol.split(".")[-1]
             fee = 5.0
@@ -256,8 +283,11 @@ class _StepClock:
 
 def _run_cli_like(*, clock, data, broker, prep_fn=None, dry_run=False,
                   once=False, poll_seconds=60, max_iterations=None,
-                  strategy_params=None, out_lines=None):
-    _seed_prep()
+                  strategy_params=None, out_lines=None, seed_prep=True):
+    if seed_prep:
+        _seed_prep()
+    if strategy_params is None:
+        strategy_params = {"require_rising_ma5": False}
     clock_state = {"advance": None}
 
     def sleep_fn(_seconds):
@@ -265,7 +295,7 @@ def _run_cli_like(*, clock, data, broker, prep_fn=None, dry_run=False,
 
     return sim_main.run_sim_trade(
         once=once, dry_run=dry_run, poll_seconds=poll_seconds,
-        strategy_params=strategy_params or {"require_rising_ma5": False},
+        strategy_params=strategy_params,
         services=None, selection=None,
         cli_overrides=_cfg_overrides() if not dry_run else None,
         env={}, as_json=True, out=(out_lines or []).append,
@@ -1460,7 +1490,7 @@ def test_f11_precheck_max_positions_cash_cap_and_unreflected_reserve():
         trade_date=DAY, decision_ts=at(DAY, "09:30"), code="600001",
         name="样本", symbol="SHSE.600001", side="BUY", leg="buy", qty=100,
         ref_price=10.0, account_id="acct-test", client_order_id="CL-RES")
-    snap = {"identity_ok": True,
+    snap = {"identity_ok": True, "simulation_ok": True,
             "cash": _confirmed_cash(available=5000.0, nav=100000.0,
                                     order_frozen=1000.0),
             "positions": [], "orders": [], "exec_reports": []}
@@ -1474,8 +1504,8 @@ def test_f12_cum_inout_deposit_no_false_drawdown_and_unknown_blocks():
     _clear()
     obs = int(datetime.fromisoformat(f"{DAY}T09:31:30+08:00").timestamp() * 1000)
     def view_with(cash, explicit=None):
-        snap = {"identity_ok": True, "cash": cash, "positions": [],
-                "orders": [], "exec_reports": []}
+        snap = {"identity_ok": True, "simulation_ok": True, "cash": cash,
+                "positions": [], "orders": [], "exec_reports": []}
         return ledger.build_account_view("acct-test", DAY, snap, obs,
                                          explicit_initial_cash=explicit)
     v1 = view_with(_confirmed_cash(available=100000.0, nav=100000.0,
@@ -1898,6 +1928,11 @@ class _RawRecoverBroker:
         self.orders = list(orders or [])
         self.execs = list(execs or [])
         self.cash_account = cash_account
+    def get_simulation_evidence(self):
+        return {"schema": 1, "account_id": self.cash_account,
+                "source": "gm_account_channel", "account_type": "simulate",
+                "channel_type": "Type_Simulate", "channel_id": "chan-sim",
+                "reason": ""}
     def connect(self): pass
     def close(self): pass
     def get_cash(self):
@@ -1908,7 +1943,7 @@ class _RawRecoverBroker:
     def get_execution_reports(self): return list(self.execs)
 
 
-def test_residual_public_recover_raw_contract_confirm_and_rejected_partial():
+def test_residual_public_recover_raw_contract_confirm_and_rejected_partial(monkeypatch):
     from dragon_quant.infra.clock import FixedClock
     _clear()
     # 1) 公开入口 run_recover：原始券商委托经单一契约校验后关联 accepted
@@ -1999,8 +2034,9 @@ def test_residual_public_recover_raw_contract_confirm_and_rejected_partial():
         args = argparse.Namespace(
             order_id=oid_cli, broker_order_id="B-CLI", cl_ord_id=None,
             confirm_not_sent=False, note="", account_id="acct-test",
-            token="tok-secret-1234", strategy_id="strat-1",
+            token=None, strategy_id="strat-1",
             endpoint="127.0.0.1:7001", sidecar_cmd=None, json=True)
+        monkeypatch.setenv("DQ_JIMENG_TOKEN", "tok-secret-1234")
         sim_cmd._handle_recover(args, as_json=True)
     finally:
         if monkeypatch_broker is not None:

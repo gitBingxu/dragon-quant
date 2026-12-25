@@ -103,10 +103,10 @@ def test_st10_status_stop_check_missing_config_readonly_and_closed_start():
         saved = run_cli(box, [
             "sim-trade", "config", "set",
             "--account-id", "acct-e2e-closed",
-            "--token", "tok-secret-1234",
+            "--token-stdin",
             "--strategy-id", "strat-1",
             "--endpoint", "127.0.0.1:7001", "--json",
-        ])
+        ], input_text="tok-secret-1234\n")
         assert saved.returncode == 0, saved.stderr
         before = _relative_tree(box.data_dir)
         closed = run_cli(box, ["sim-trade", "start", "--json"])
@@ -173,12 +173,12 @@ def test_st6_config_set_show_clear_masks_token_and_permissions():
         saved = run_cli(box, [
             "sim-trade", "config", "set",
             "--account-id", "0508a3cf-ff54-11f1-adb7-00163e022aa6",
-            "--token", "tok-secret-1234",
+            "--token-stdin",
             "--strategy-id", "strat-eb773e",
             "--endpoint", "192.168.9.128:7001",
             "--sidecar-cmd", "docker run --rm -i --pull=never dq-gm-sidecar:gm-3.0.194",
             "--json",
-        ])
+        ], input_text="tok-secret-1234\n")
         assert saved.returncode == 0, saved.stderr
         payload = json.loads(saved.stdout)
         assert payload["token_set"] is True and payload["token_mask"] == "****1234"
@@ -212,8 +212,9 @@ def test_st6_config_set_show_clear_masks_token_and_permissions():
 def test_st7_config_set_rejects_bad_endpoint():
     with sandbox("sim-st7", now=ST_OPEN) as box:
         result = run_cli(box, [
-            "sim-trade", "config", "set", "--token", "t",
-            "--endpoint", "not-an-endpoint", "--json"])
+            "sim-trade", "config", "set", "--token-stdin",
+            "--endpoint", "not-an-endpoint", "--json"],
+            input_text="t\n")
         assert result.returncode == 1
         payload = json.loads(result.stdout)
         assert payload["ok"] is False

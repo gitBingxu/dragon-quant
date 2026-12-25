@@ -62,15 +62,9 @@ def _selection_dict(selection) -> Optional[dict]:
 
 
 def _resolve_selection(workspace, strategy_name):
-    from dragon_quant.workspace.config import resolve_workspace_path
+    from dragon_quant.sim_trade.strategy_identity import resolve_sim_selection
 
-    looks_like_id = bool(strategy_name and ":" in strategy_name)
-    if not (workspace or looks_like_id
-            or resolve_workspace_path(None) is not None):
-        return None
-    from dragon_quant.workspace.main import resolve_selection
-    return resolve_selection(explicit_workspace=workspace,
-                             explicit_strategy_id=strategy_name)
+    return resolve_sim_selection(workspace, strategy_name)
 
 
 def _build_services():

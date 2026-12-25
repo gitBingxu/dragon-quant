@@ -133,7 +133,7 @@ def validate_for_run(cfg: SimAccountConfig) -> None:
         raise SimConfigError(
             "缺少模拟账户配置：" + "、".join(missing) +
             "；请先运行 `dragon-quant sim-trade config set "
-            "--account-id ... --token ... --strategy-id ... --endpoint HOST:PORT`")
+            "--account-id ... --token-stdin --strategy-id ... --endpoint HOST:PORT`")
     if not _ENDPOINT_RE.match(cfg.endpoint):
         raise SimConfigError(
             f"endpoint 格式应为 HOST:PORT（如 192.168.9.128:7001），当前: {cfg.endpoint!r}")

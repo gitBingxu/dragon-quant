@@ -871,8 +871,11 @@
       {
         "command": "sim-trade check",
         "flags": [
+          "--config",
           "--help",
           "--json",
+          "--strategy",
+          "--workspace",
           "-h"
         ]
       },

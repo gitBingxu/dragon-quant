@@ -26,6 +26,9 @@ from dragon_quant.sim_trade.broker import (
     project_code,
 )
 from dragon_quant.sim_trade.loop import SHANGHAI
+from dragon_quant.sim_trade.trust import (
+    SIMULATION_BLOCK_REASONS, broker_simulation_status,
+)
 
 #: 委托终态集合（终态不可回退；数量/费用可补全）。
 TERMINAL = frozenset({"filled", "cancelled", "rejected", "expired", "skipped"})
@@ -36,9 +39,43 @@ INFLIGHT_EXPLAIN = frozenset({"accepted", "partial"})
 
 _FLOW_BLOCK_REASONS = frozenset({
     "account_identity_missing", "account_identity_mismatch", "broker_unavailable",
-})
+} | set(SIMULATION_BLOCK_REASONS))
 #: 人工恢复时券商委托/成交时间与本地提交时间的允许时钟/精度偏差（2 分钟）。
 RECOVERY_TS_TOLERANCE_MS = 120_000
+
+
+def buy_order_occupies_daily_quota(order: dict, day: str) -> bool:
+    """买入委托是否占用当日买入额度/去重（按委托 id 去重）。
+
+    - 在途（pending/accepted/partial/unknown/closed_unresolved）占用；
+    - 终态 filled 或任何已有真实成交（filled_qty>0，包括部成后 cancelled/expired/
+      rejected）占用；
+    - 零成交的 cancelled/expired/rejected/skipped 释放。
+    """
+    if not isinstance(order, dict):
+        return False
+    if order.get("side") != "BUY" or str(order.get("trade_date") or "") != str(day):
+        return False
+    status = str(order.get("status") or "")
+    if status in NONTERMINAL or status == "filled":
+        return True
+    return int(order.get("filled_qty") or 0) > 0
+
+
+def daily_buy_orders(orders: list[dict], day: str) -> list[dict]:
+    """当日占用买入额度/去重的去重后委托列表（同一 id 只算一次）。"""
+    seen: set = set()
+    kept: list[dict] = []
+    for order in orders or []:
+        if not buy_order_occupies_daily_quota(order, day):
+            continue
+        key = order.get("id")
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        kept.append(order)
+    return kept
 
 
 def _finite(value) -> Optional[float]:
@@ -758,6 +795,7 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
             "cash": cash, "positions": [], "orders": [], "exec_reports": [],
             "diagnostics": diagnostics, "applied_fill_ids": [],
             "identity_ok": False, "identity_error": "account_identity_missing",
+            "simulation_ok": False, "simulation_error": "account_identity_missing",
         }
     if broker_account != str(account_id):
         diagnostics.append(
@@ -770,8 +808,26 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
             "cash": cash, "positions": [], "orders": [], "exec_reports": [],
             "diagnostics": diagnostics, "applied_fill_ids": [],
             "identity_ok": False, "identity_error": "account_identity_mismatch",
+            "simulation_ok": False, "simulation_error": "account_identity_mismatch",
         }
     _resolve_issue(account_id, "account_identity")
+    simulation_ok, simulation_reason, simulation_source = (
+        broker_simulation_status(broker, account_id))
+    if not simulation_ok:
+        diagnostics.append(f"{simulation_reason}:券商仿真证据未通过校验")
+        _record_issue(
+            account_id, "simulation", simulation_reason, code="*",
+            permanent=False,
+            detail={"configured": account_id,
+                    "source": simulation_source,
+                    "reason": simulation_reason})
+        return {
+            "cash": cash, "positions": [], "orders": [], "exec_reports": [],
+            "diagnostics": diagnostics, "applied_fill_ids": [],
+            "identity_ok": True, "identity_error": None,
+            "simulation_ok": False, "simulation_error": simulation_reason,
+        }
+    _resolve_issue(account_id, "simulation")
 
     positions: list[dict] = []
     raw_positions = list(broker.get_positions() or [])
@@ -1112,6 +1168,8 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
         "applied_fill_ids": applied["applied_fill_ids"],
         "identity_ok": True,
         "identity_error": None,
+        "simulation_ok": True,
+        "simulation_error": None,
     }
 
 
@@ -1169,6 +1227,14 @@ def reconcile(account_id: str, snapshot: dict, *,
                            "detail": broker_error, "permanent": False,
                            "retryable": True})
         diagnostics.append(f"broker_unavailable: {broker_error}")
+    if snapshot and snapshot.get("identity_ok", True):
+        if snapshot.get("simulation_ok") is False:
+            sim_err = (snapshot.get("simulation_error")
+                       or "simulation_evidence_unverified")
+            unresolved.append({"code": "*", "reason": sim_err,
+                               "detail": "券商仿真账户证据未验证（禁止发单）",
+                               "permanent": False, "retryable": True})
+            diagnostics.append(f"{sim_err}:simulation_evidence")
     if snapshot and not snapshot.get("identity_ok", True):
         err = snapshot.get("identity_error") or "account_identity_mismatch"
         unresolved.append({"code": "*", "reason": err,
@@ -1421,7 +1487,13 @@ def build_account_view(account_id: str, day: str, snapshot: Optional[dict],
     cash = snapshot.get("cash") or {}
     identity_ok = bool(snapshot) and snapshot.get("identity_ok") is not False and (
         str(cash.get("account_id") or "") == str(account_id))
-    broker_confirmed = identity_ok and not broker_error
+    simulation_ok = bool(identity_ok and snapshot.get("simulation_ok") is True)
+    simulation_error = (None if simulation_ok
+                        else (snapshot.get("simulation_error")
+                              or ("simulation_evidence_missing"
+                                  if not snapshot.get("simulation_ok")
+                                  else None)))
+    broker_confirmed = identity_ok and simulation_ok and not broker_error
     available = cash.get("available") if broker_confirmed else None
     nav = cash.get("nav") if broker_confirmed else None
     if nav is None and available is not None:
@@ -1457,11 +1529,7 @@ def build_account_view(account_id: str, day: str, snapshot: Optional[dict],
     positions_rows = storage.list_ledger_positions(account_id, status="open")
     positions = [ledger_to_position(r) for r in positions_rows]
     orders = storage.list_orders(account_id=account_id)
-    today_orders = [o for o in orders if o["trade_date"] == day]
-    buys_today = sum(
-        1 for o in today_orders
-        if o["side"] == "BUY" and o["status"] in
-        {"pending", "accepted", "partial", "filled", "unknown", "closed_unresolved"})
+    buys_today = len(daily_buy_orders(orders, day))
     local_reserved = 0.0
     for o in orders:
         if o["side"] == "BUY" and o["status"] in NONTERMINAL:
@@ -1495,13 +1563,17 @@ def build_account_view(account_id: str, day: str, snapshot: Optional[dict],
         and u.get("reason") not in ("unknown_order", "closed_unresolved",
                                     "broker_unavailable")}
     flow_block_reason = flow.get("flow_block_reason") if flow_block else None
-    block_all = bool(rec.get("block_all")) or (identity_ok is False) or bool(broker_error)
+    block_all = (bool(rec.get("block_all")) or (identity_ok is False)
+                 or bool(broker_error) or (identity_ok and not simulation_ok))
     block_new_buys = bool(rec.get("block_new_buys")) or flow_block or block_all
     block_reason = None
     if block_all:
         block_reason = (snapshot.get("identity_error") or
                         ("broker_unavailable" if broker_error else
-                         "account_identity_unverified"))
+                         (simulation_error if identity_ok else
+                          "account_identity_unverified")))
+        if block_reason is None:
+            block_reason = "account_identity_unverified"
     elif flow_block:
         block_reason = flow_block_reason
     elif rec.get("block_new_buys"):
@@ -1534,6 +1606,9 @@ def build_account_view(account_id: str, day: str, snapshot: Optional[dict],
         "reserved_cash": reserved_cash,
         "reserve_basis": reserve_basis,
         "broker_confirmed": broker_confirmed,
+        "identity_ok": identity_ok,
+        "simulation_ok": simulation_ok,
+        "simulation_error": simulation_error,
         "broker_positions": broker_positions,
         "ledger_positions_rows": positions_rows,
         "positions": positions,
@@ -1676,6 +1751,10 @@ def _snapshot_account_id(snapshot: Optional[dict], account_id: str) -> str:
         raise ValueError(
             f"券商快照账户身份未验证：目标账户 {account_id} vs 快照账户 "
             f"{snap_account or '缺失'}")
+    if snapshot.get("simulation_ok") is False:
+        raise ValueError(
+            "券商快照仿真证据未验证："
+            f"{snapshot.get('simulation_error') or 'simulation_evidence_unverified'}")
     return snap_account
 
 

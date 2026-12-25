@@ -572,6 +572,26 @@ def test_worker_config_mismatch_and_redaction_without_token_leak():
         class NoTradeData(FakeLiveData):
             def calendar(self, day):
                 return ["2026-09-04"]
+
+        class _NonTradeBroker:
+            def __init__(self, account_id):
+                self.account_id = account_id
+            def connect(self): pass
+            def close(self): pass
+            def get_simulation_evidence(self):
+                return {"schema": 1, "account_id": self.account_id,
+                        "source": "gm_account_channel", "account_type": "simulate",
+                        "channel_type": "Type_Simulate", "channel_id": "chan-sim",
+                        "reason": ""}
+            def get_trading_dates(self, *, start_date, end_date):
+                return ["2026-09-04", "2026-09-10"]
+            def get_cash(self):
+                return {"account_id": self.account_id, "available": 100000.0,
+                        "nav": 100000.0}
+            def get_positions(self): return []
+            def get_orders(self): return []
+            def get_execution_reports(self): return []
+            def order_volume(self, **kwargs): return []
         lines3: list[str] = []
         env3 = dict(env2)
         env3.update({
@@ -583,7 +603,8 @@ def test_worker_config_mismatch_and_redaction_without_token_leak():
         code3 = worker.execute(
             env=env3, data=NoTradeData(), out=lines3.append,
             clock_obj=FixedClock(
-                datetime.fromisoformat("2026-09-07T09:30:00+08:00")))
+                datetime.fromisoformat("2026-09-07T09:30:00+08:00")),
+            broker_factory=lambda: _NonTradeBroker(account3))
         assert code3 == 1
         assert "不是已确认的交易日" in "\n".join(lines3)
         record3, _ = lifecycle._read_json(lifecycle.record_path(account3))
@@ -659,6 +680,12 @@ class _FakeCheckBroker:
     def get_cash(self):
         return {"account_id": "other" if self.identity_mismatch else self.account_id,
                 "available": 100000.0, "nav": 100000.0}
+
+    def get_simulation_evidence(self):
+        return {"schema": 1, "account_id": self.account_id,
+                "source": "gm_account_channel", "account_type": "simulate",
+                "channel_type": "Type_Simulate", "channel_id": "chan-sim",
+                "reason": ""}
 
     def get_positions(self):
         return list(self.positions)
@@ -896,7 +923,15 @@ def _write_manual_record(account: str, *, run_id: str, state: str = "running",
         "startup_deadline_at": deadline or "2026-09-07T10:30:00+08:00",
         "stop_requested": False, "stopped_at": None,
         "trade_date": "2026-09-07", "log_path": "", "error": "",
-        "stage": state, "cycles": 0, "frozen": {},
+        "stage": state, "cycles": 0,
+        "frozen": {
+            "config": {
+                "account_id": account,
+                "strategy_id": "strat-1",
+                "endpoint": "127.0.0.1:7001",
+                "sidecar_cmd": "",
+            },
+        },
     }
     record.update(extra)
     lifecycle._atomic_write_json(lifecycle.record_path(account), record)
@@ -1624,6 +1659,59 @@ def test_f9_read_only_account_identity_and_secret_in_frozen_config(
             assert calls == []
             assert not lifecycle.record_path(account).exists()
     finally:
+        _unfreeze(prev)
+
+
+def test_duplicate_start_checks_existing_strategy_selection(tmp_path):
+    prev = _freeze("2026-09-07T09:30:00+08:00")
+    account = "acct-lc-dup-strategy"
+    launcher = _Launcher(_helper_script(tmp_path), "running")
+    try:
+        started = lifecycle.start_run(
+            _cfg(account), poll_seconds=60,
+            strategy_params={"require_rising_ma5": False},
+            launcher=launcher, startup_timeout=5.0)
+        assert started["ok"] is True and started["state"] == "running"
+        assert started["local_strategy_id"] == "builtin:bs_optimized"
+        assert started["strategy_params_hash"]
+        assert started["process_ready"] is True
+        same = lifecycle.start_run(
+            _cfg(account), poll_seconds=60,
+            strategy_params={"require_rising_ma5": False},
+            launcher=launcher, startup_timeout=5.0)
+        assert same["ok"] is True and same["already_running"] is True
+        assert same["run_id"] == started["run_id"]
+        diff = lifecycle.start_run(
+            _cfg(account), poll_seconds=60,
+            strategy_params={"require_rising_ma5": True},
+            launcher=launcher, startup_timeout=5.0)
+        assert diff["ok"] is False
+        assert diff["strategy_mismatch"] is True
+        assert diff["run_id"] == started["run_id"]
+        assert len(launcher.spawned) == 1
+        assert diff["existing_strategy_id"] == "builtin:bs_optimized"
+        assert diff["existing_params_hash"] == started["strategy_params_hash"]
+        st = lifecycle.status_account(account)
+        assert st["state"] == "running"
+        assert st["local_strategy_id"] == "builtin:bs_optimized"
+        assert st["process_ready"] is True
+        assert st["strategy_params_hash"] == started["strategy_params_hash"]
+        for changed in (_cfg(account, strategy_id="strat-2"),
+                        _cfg(account, endpoint="127.0.0.1:7002")):
+            mismatch_cfg = lifecycle.start_run(
+                changed, poll_seconds=60,
+                strategy_params={"require_rising_ma5": False},
+                launcher=launcher, startup_timeout=5.0)
+            assert mismatch_cfg["ok"] is False
+            assert mismatch_cfg["config_mismatch"] is True
+            assert mismatch_cfg["strategy_mismatch"] is False
+            assert mismatch_cfg["run_id"] == started["run_id"]
+            assert len(launcher.spawned) == 1
+        stopped = lifecycle.stop_account(account, timeout=5.0)
+        assert stopped["ok"] is True and stopped["verified_stopped"] is True
+        assert stopped["pending_stop"] is False
+    finally:
+        launcher.cleanup()
         _unfreeze(prev)
 
 

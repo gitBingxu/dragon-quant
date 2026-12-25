@@ -39,12 +39,19 @@ from dragon_quant.sim_trade.config import (
 )
 from dragon_quant.sim_trade.jimeng import JimengSidecarBroker
 from dragon_quant.sim_trade.loop import SHANGHAI, in_session, session_phase
+from dragon_quant.sim_trade.strategy_identity import (
+    resolve_sim_selection, strategy_identity,
+)
+from dragon_quant.sim_trade.trust import (
+    SIMULATION_BLOCK_REASONS, broker_simulation_status,
+    check_broker_simulation, public_simulation_evidence,
+)
 
 # 兼容 commands/sim_trade.py 的导入面
 __all__ = [
     "BrokerError", "SimConfigError", "SimTradeBusy", "run_sim_trade",
     "run_recover", "run_check", "load_account_identity", "load_config",
-    "save_config", "clear_config", "show_config",
+    "save_config", "clear_config", "show_config", "resolve_sim_selection",
 ]
 
 _STATUS_LABEL = {
@@ -68,6 +75,14 @@ _SKIP_LABEL = {
     "max_positions": "已达最大持仓数（含已有持仓与在途买入）",
     "account_identity_missing": "券商账户身份缺失，禁止发单/账本写入",
     "account_identity_mismatch": "券商账户身份不一致，禁止发单/账本写入",
+    "simulation_evidence_missing": "缺少券商仿真证据，禁止发单",
+    "simulation_evidence_invalid": "券商仿真证据格式非法，禁止发单",
+    "simulation_evidence_unverified": "券商仿真证据未验证，禁止发单",
+    "simulation_evidence_account_mismatch": "仿真证据账户不一致，禁止发单",
+    "simulation_account_live": "券商账户为实盘账户，禁止发单",
+    "simulation_channel_unverified": "券商账户渠道类型无法证明为仿真，禁止发单",
+    "trading_day_unconfirmed": "交易日尚未确认，禁止下单",
+    "non_trading_day": "非交易日，禁止下单",
     "broker_unavailable": "券商状态不可用",
     "account_blocked": "账户身份/券商状态未验证，禁止发单",
     "exit_blocked_conflict": "该标的存在未解决冲突/在途委托，退出暂缓",
@@ -199,9 +214,11 @@ def _duplicate_reason(account_id: str, day: str, code: str, side: str,
         if o["status"] in ("pending", "accepted", "partial", "unknown",
                            "closed_unresolved"):
             return "in_flight_order"
-        if side == "BUY" and o["trade_date"] == day and o["status"] in (
-                "filled", "rejected"):
-            return "duplicate_order_today"
+        if side == "BUY" and o["trade_date"] == day:
+            if o["status"] == "filled" or int(o.get("filled_qty") or 0) > 0:
+                return "duplicate_order_today"
+            if o["status"] == "rejected":
+                return "duplicate_order_today"
     return None
 
 
@@ -232,8 +249,11 @@ def _precheck(intent: dict, *, view: dict, fresh_now: datetime, cfg,
                 if o["status"] in ("pending", "accepted", "partial", "unknown",
                                    "closed_unresolved"):
                     return "in_flight_order", qty
-                if side == "BUY" and o.get("status") in ("filled", "rejected"):
-                    return "duplicate_order_today", qty
+                if side == "BUY" and o.get("trade_date") == day:
+                    if (o.get("status") == "filled"
+                            or int(o.get("filled_qty") or 0) > 0
+                            or o.get("status") == "rejected"):
+                        return "duplicate_order_today", qty
     else:
         dup = _duplicate_reason(account_id, day, code, side)
         if dup:
@@ -401,15 +421,17 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
             "account_identity_missing", "account_identity_mismatch",
             "account_identity_unverified", "broker_unavailable",
             "account_blocked", "account_identity",
-        }
+        } | set(SIMULATION_BLOCK_REASONS)
         if skip in hard_block:
-            # 账户身份/券商不可信：不落任何新委托/跳过行，仅输出阻断结果
+            # 账户身份/仿真证据/券商不可信：不落任何新委托/跳过行，仅输出阻断结果
             results.append({
                 "id": None, "account_id": account_id, "trade_date": day,
                 "decision_ts": decision_ts, "code": code, "name": intent.get("name", ""),
                 "side": side, "leg": intent.get("leg") or "", "qty": qty,
                 "ref_price": intent.get("ref_price"), "status": "skipped",
                 "local_skip_reason": skip, "filled_qty": 0,
+                "difference_reasons": sorted(set(
+                    [skip] + list(intent.get("difference_reasons") or []))),
             })
             continue
         if _stop_requested(session):
@@ -438,6 +460,9 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
             "phase": intent.get("phase"),
             "data_quality": intent.get("data_quality"),
             "observed_at": intent.get("observed_at"),
+            "difference_reasons": sorted(set(
+                list(intent.get("difference_reasons") or [])
+                + ([skip] if skip else []))),
         }
         if skip:
             storage.update_order(
@@ -483,6 +508,16 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 raw_json={"decision": raw_decision})
             results.append(storage.get_order(order_id))
             break
+        sim_ok, sim_reason, _sim_source = broker_simulation_status(
+            broker, account_id)
+        if not sim_ok:
+            raw_decision["difference_reasons"] = sorted(set(
+                raw_decision.get("difference_reasons", []) + [sim_reason]))
+            storage.update_order(
+                order_id, status="skipped", local_skip_reason=sim_reason,
+                raw_json={"decision": raw_decision})
+            results.append(storage.get_order(order_id))
+            continue
         try:
             sent = broker.order_volume(
                 symbol=symbol, volume=int(effective_qty), side=side,
@@ -639,15 +674,112 @@ class _Session:
         self.incomplete_reasons: list[str] = []
         self.tick_errors: list[dict] = []
         self.lifecycle = lifecycle
+        self.calendar_status: dict = {}
+        self.last_business: dict = {}
+        self.local_strategy_id = ""
+        self.strategy_params_hash = ""
+        self.runtime_strategy_ref: dict = {}
+
+
+def _valid_iso_day(value: object) -> bool:
+    text = str(value or "").strip()
+    if len(text) != 10 or text[4] != "-" or text[7] != "-":
+        return False
+    try:
+        datetime.fromisoformat(text)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_trading_day(data, day: str, *, broker=None,
+                        now: Optional[datetime] = None) -> dict:
+    """区分已确认交易日、非交易日与盘前未确认（禁止交易）。
+
+    可信假期判断需要券商/终端交易日历窗口同时包含 day 之前**和之后**的有效日期，
+    且 day 不在返回集合中；只有单边/无效日期或空结果时一律视为未确认，不得证明
+    休市。
+    """
+    try:
+        weekday = datetime.fromisoformat(day).weekday()
+    except ValueError:
+        return {"status": "unconfirmed", "trading": False, "confirmed": False,
+                "reason": "invalid_trade_date", "source": "none"}
+    if weekday >= 5:
+        return {"status": "non_trading_day", "trading": False,
+                "confirmed": True, "reason": "weekend", "source": "weekday"}
+    md_error = ""
+    try:
+        cal = list(data.calendar(day) or [])
+    except Exception as exc:  # noqa: BLE001
+        md_error = f"{type(exc).__name__}: {exc}"
+        cal = []
+    if day in cal:
+        return {"status": "trading_day", "trading": True, "confirmed": True,
+                "reason": "confirmed_by_market_calendar",
+                "source": "market_data"}
+    side_error = ""
+    side_empty = False
+    side_invalid = False
+    if broker is not None:
+        getter = getattr(broker, "get_trading_dates", None)
+        if callable(getter):
+            try:
+                target = datetime.fromisoformat(day).date()
+                window_start = (target - timedelta(days=14)).isoformat()
+                window_end = (target + timedelta(days=14)).isoformat()
+                dates = getter(start_date=window_start, end_date=window_end)
+            except Exception as exc:  # noqa: BLE001
+                side_error = f"{type(exc).__name__}: {exc}"
+                dates = None
+            if isinstance(dates, (list, tuple)):
+                raw_dates = [str(item).strip() for item in dates
+                             if str(item or "").strip()]
+                valid = [item for item in raw_dates if _valid_iso_day(item)]
+                side_invalid = bool(raw_dates) and len(valid) != len(raw_dates)
+                if day in valid:
+                    return {"status": "trading_day", "trading": True,
+                            "confirmed": True,
+                            "reason": "confirmed_by_broker_calendar",
+                            "source": "broker_calendar"}
+                if valid and not side_invalid:
+                    has_before = any(item < day for item in valid)
+                    has_after = any(item > day for item in valid)
+                    if has_before and has_after:
+                        return {"status": "non_trading_day", "trading": False,
+                                "confirmed": True,
+                                "reason": "not_in_broker_calendar_window",
+                                "source": "broker_calendar"}
+                if not valid:
+                    side_empty = True
+    return {
+        "status": "unconfirmed", "trading": False, "confirmed": False,
+        "reason": "trading_day_unconfirmed", "source": "none",
+        "market_data_error": md_error, "broker_calendar_error": side_error,
+        "broker_calendar_empty": side_empty,
+        "broker_calendar_invalid": side_invalid,
+        "calendar_has_previous_days": bool(cal),
+    }
 
 
 def _validate_trading_day(data: LiveMarketData, day: str) -> None:
-    try:
-        cal = data.calendar(day)
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"{day} 交易日历不可用：{exc}") from exc
-    if day not in cal:
+    status = resolve_trading_day(data, day)
+    if status["status"] == "trading_day":
+        return
+    if status["status"] == "non_trading_day":
         raise ValueError(f"{day} 不是已确认的交易日")
+    raise ValueError(f"{day} 交易日历尚未确认（等待交易日确认），未下单")
+
+
+def _prep_accepts_named_arg(fn, name: str) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = signature.parameters
+    if name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _prep_status(session) -> dict:
@@ -749,14 +881,13 @@ def _run_prep_job(job: dict, day: str) -> None:
             result = _cancelled_prep_result("before_start")
         else:
             workspace_config = getattr(session.selection, "workspace", None)
-            if _prep_accepts_cancel(session.prep_fn):
-                result = session.prep_fn(
-                    day, services=session.services,
-                    workspace_config=workspace_config, cancel=stop)
-            else:
-                result = session.prep_fn(
-                    day, services=session.services,
-                    workspace_config=workspace_config)
+            kwargs: dict = {"services": session.services,
+                            "workspace_config": workspace_config}
+            if _prep_accepts_named_arg(session.prep_fn, "cancel"):
+                kwargs["cancel"] = stop
+            if _prep_accepts_named_arg(session.prep_fn, "cfg"):
+                kwargs["cfg"] = session.cfg
+            result = session.prep_fn(day, **kwargs)
             if stop.is_set() or _stop_requested(session):
                 result = _cancelled_prep_result("after_worker")
             elif not isinstance(result, dict):
@@ -873,7 +1004,352 @@ def _prep_summary(prep_status: dict) -> dict:
                      "factor_empty", "buy_allowed", "attempts", "reason",
                      "degraded", "dry_run", "auction", "factor",
                      "factor_dates", "auction_failed_codes", "persisted",
-                     "running")}
+                     "running", "auction_required", "factor_required",
+                     "auction_skipped", "factor_skipped")}
+
+
+def _session_window_label(time_str: str) -> str:
+    if not time_str:
+        return "unknown"
+    if time_str < "09:30:00":
+        return "pre_open"
+    if time_str < "11:30:00":
+        return "morning"
+    if time_str < "13:00:00":
+        return "lunch"
+    if time_str < "14:57:00":
+        return "afternoon"
+    if time_str < "15:00:00":
+        return "post_1457"
+    if time_str < "15:06:00":
+        return "closing"
+    return "closed"
+
+
+def _empty_quote_side() -> dict:
+    return {"evaluated": False, "attempted": 0, "ok": 0,
+            "unavailable": 0, "stale": 0, "failed": 0,
+            "empty": False, "skipped_reason": None, "failures": []}
+
+
+def _normalize_quote_side(value) -> dict:
+    out = _empty_quote_side()
+    if not isinstance(value, dict):
+        return out
+    out["evaluated"] = bool(value.get("evaluated"))
+    for key in ("attempted", "ok", "unavailable", "stale", "failed"):
+        try:
+            out[key] = max(0, int(value.get(key) or 0))
+        except (TypeError, ValueError):
+            out[key] = 0
+    out["empty"] = bool(value.get("empty"))
+    reason = value.get("skipped_reason")
+    out["skipped_reason"] = str(reason) if reason is not None else None
+    failures = []
+    for item in (value.get("failures") or []):
+        if not isinstance(item, dict):
+            continue
+        failures.append({
+            "code": str(item.get("code") or ""),
+            "side": str(item.get("side") or ""),
+            "outcome": str(item.get("outcome") or "unavailable"),
+            "reason": str(item.get("reason") or "quote_unavailable"),
+        })
+    out["failures"] = failures
+    # 保持失败计数与 failures 列表一致（仅使用传入的稳定计数）
+    if out["failed"] < len(failures):
+        out["failed"] = len(failures)
+    return out
+
+
+def summarize_quote_evidence(quote_evidence) -> dict:
+    """按本轮实际买入/卖出行情读取结果汇总市场证据（不依赖任何声明字段）。"""
+    raw = quote_evidence if isinstance(quote_evidence, dict) else {}
+    buy = _normalize_quote_side(raw.get("buy"))
+    sell = _normalize_quote_side(raw.get("sell"))
+    attempts = buy["attempted"] + sell["attempted"]
+    ok = buy["ok"] + sell["ok"]
+    unavailable = buy["unavailable"] + sell["unavailable"]
+    stale = buy["stale"] + sell["stale"]
+    failed = buy["failed"] + sell["failed"]
+    failures = list(buy["failures"]) + list(sell["failures"])
+    evaluated = bool(buy["evaluated"] or sell["evaluated"])
+    if not evaluated:
+        status = "not_evaluated"
+    elif attempts == 0 and failed == 0:
+        status = "empty_no_quotes"
+    elif ok > 0 and failed > 0:
+        status = "partial"
+    elif failed == 0 and ok > 0:
+        status = "ready"
+    elif stale > 0 and unavailable == 0:
+        status = "stale"
+    else:
+        status = "unavailable"
+    return {
+        "status": status,
+        "ready": status == "ready",
+        "evaluated": evaluated,
+        "attempted": attempts,
+        "ok": ok,
+        "failed": failed,
+        "unavailable": unavailable,
+        "stale": stale,
+        "partial_failure": status == "partial",
+        "failures": failures[:50],
+        "buy": buy,
+        "sell": sell,
+    }
+
+
+def _business_snapshot(session, *, view=None, prep_status=None,
+                       calendar=None, stop_requested: bool = False,
+                       phase: str = "", time_str: str = "",
+                       result: Optional[dict] = None) -> dict:
+    cal = calendar or session.calendar_status or {}
+    view = view if view is not None else (session.last_view or {})
+    prep = prep_status if prep_status is not None else _prep_status(session)
+    day = session.trade_day or ""
+    last = dict(result) if isinstance(result, dict) else dict(
+        getattr(session, "last_result", None) or {})
+    tick_time = str(last.get("time") or time_str or "")
+    tick_phase = str(last.get("phase") or phase or "")
+    window = _session_window_label(tick_time)
+    has_tick = bool(last.get("time") or last.get("as_of"))
+    ledger_rows = list(view.get("ledger_positions_rows") or [])
+    positions = [
+        {"code": str(r.get("code") or ""), "qty": int(r.get("qty") or 0),
+         "entry_date": str(r.get("entry_date") or "")}
+        for r in ledger_rows
+    ]
+    overnight = [item for item in positions
+                 if item["entry_date"] and day and item["entry_date"] < day]
+    inflight = []
+    for o in (view.get("orders") or []):
+        if not isinstance(o, dict):
+            continue
+        if o.get("status") in ("pending", "accepted", "partial", "unknown",
+                               "closed_unresolved"):
+            inflight.append({
+                "code": str(o.get("code") or ""),
+                "side": str(o.get("side") or ""),
+                "status": str(o.get("status") or ""),
+                "qty": int(o.get("qty") or 0),
+                "filled_qty": int(o.get("filled_qty") or 0),
+            })
+    market_summary = last.get("market_evidence")
+    if not isinstance(market_summary, dict):
+        market_summary = summarize_quote_evidence(last.get("quote_evidence")
+                                                  or {})
+    buy_ev = market_summary.get("buy") or _empty_quote_side()
+    sell_ev = market_summary.get("sell") or _empty_quote_side()
+    failures = list(market_summary.get("failures") or [])
+    market_status = str(market_summary.get("status") or "not_evaluated")
+    missing: list[str] = []
+    if not cal:
+        missing.append("trading_calendar_unchecked")
+    elif not cal.get("trading"):
+        missing.append(str(cal.get("reason") or cal.get("status") or
+                           "trading_day_unconfirmed"))
+    if session.dry_run:
+        account_ok = True
+    else:
+        account_ok = bool(view.get("broker_confirmed")
+                          and view.get("block_all") is not True
+                          and not getattr(session, "refresh_error", None))
+    if not session.dry_run and not account_ok:
+        missing.append(str(view.get("block_reason") or "account_unverified"))
+    if not has_tick:
+        missing.append("tick_not_evaluated")
+    session_open = window in ("morning", "afternoon")
+    market_ready = bool(
+        market_status == "ready" and session_open and cal.get("trading")
+        and account_ok and has_tick
+        and not (last.get("refresh_error") or last.get("stale_snapshot"))
+        and not getattr(session, "refresh_error", None))
+    if session_open and cal.get("trading") and account_ok and has_tick:
+        if market_status == "unavailable":
+            missing.append("market_data_unavailable")
+        elif market_status == "stale":
+            missing.append("market_data_stale")
+        elif market_status == "partial":
+            missing.append("market_data_partial_failure")
+        elif market_status == "not_evaluated":
+            missing.append("market_data_not_evaluated")
+        elif (last.get("refresh_error") or getattr(session, "refresh_error", None)
+              or last.get("stale_snapshot")):
+            missing.append("market_data_unavailable")
+    if prep.get("ok") is not True or not prep.get("buy_allowed"):
+        missing.append(str(prep.get("reason") or "prep_unavailable"))
+    if view.get("block_new_buys") and not view.get("block_all"):
+        missing.append(str(view.get("block_reason") or "reconciliation_block"))
+    anomalies = [str(x) for x in (view.get("diagnostics") or [])
+                 if x not in missing][:20]
+    for failure in failures[:20]:
+        anomalies.append(
+            f"quote_{failure.get('outcome', 'unavailable')}:"
+            f"{failure.get('code', '')}:{failure.get('side', '')}:"
+            f"{failure.get('reason', '')}")
+    for item in (view.get("unresolved") or []):
+        if isinstance(item, dict) and item.get("reason"):
+            anomalies.append(f"unresolved:{item.get('code', '*')}:"
+                             f"{item.get('reason')}")
+    base_allowed = bool(
+        session_open and cal.get("trading") and account_ok
+        and has_tick and not stop_requested and view.get("block_all") is not True
+        and not (last.get("refresh_error")
+                 or getattr(session, "refresh_error", None)
+                 or last.get("stale_snapshot")))
+    sell_failed = int(sell_ev.get("failed") or 0)
+    buy_failed = int(buy_ev.get("failed") or 0)
+    sell_ok = int(sell_ev.get("ok") or 0)
+    buy_ok = int(buy_ev.get("ok") or 0)
+    sell_allowed = bool(
+        base_allowed and (
+            sell_ok > 0 or (int(sell_ev.get("attempted") or 0) == 0
+                            and sell_failed == 0 and not failures
+                            and buy_ok > 0)))
+    buy_allowed = bool(
+        base_allowed and market_ready and prep.get("buy_allowed")
+        and view.get("block_new_buys") is not True
+        and buy_ok > 0 and buy_failed == 0 and not failures)
+    if stop_requested:
+        status = "stopping"
+    elif not cal:
+        status = "trading_calendar_unchecked"
+    elif not cal.get("trading"):
+        status = ("trading_day_unconfirmed"
+                  if cal.get("status") == "unconfirmed" else
+                  str(cal.get("status") or "non_trading_day"))
+    elif not account_ok:
+        status = "account_blocked"
+    elif not has_tick:
+        status = "initializing"
+    elif window == "pre_open":
+        status = "pre_open_waiting"
+    elif window == "lunch":
+        status = "lunch_break"
+    elif window == "post_1457":
+        status = "buy_window_closed"
+    elif window in ("closing", "closed"):
+        status = "market_closed"
+    elif market_status == "not_evaluated":
+        status = "market_data_not_evaluated"
+    elif market_status == "unavailable":
+        status = "market_data_unavailable"
+    elif market_status == "stale":
+        status = "market_data_stale"
+    elif market_status == "partial":
+        status = "market_data_partial_failure"
+    elif (last.get("refresh_error") or getattr(session, "refresh_error", None)
+          or last.get("stale_snapshot")):
+        status = "market_data_unavailable"
+    elif market_status == "empty_no_quotes":
+        if view.get("block_new_buys"):
+            status = "buy_blocked_reconciliation"
+        elif not prep.get("buy_allowed"):
+            status = "prep_unavailable"
+        else:
+            status = "empty_pool"
+    elif view.get("block_new_buys"):
+        status = "buy_blocked_reconciliation"
+    elif not prep.get("buy_allowed"):
+        status = "prep_unavailable"
+    else:
+        status = "trading_ready"
+    reconciliation = view.get("reconciliation") if isinstance(
+        view.get("reconciliation"), dict) else {}
+    return {
+        "status": status,
+        "tradable": bool(buy_allowed or sell_allowed),
+        "buy_allowed": buy_allowed,
+        "sell_allowed": sell_allowed,
+        "market_calendar": {
+            "status": str(cal.get("status") or "unchecked"),
+            "trading": bool(cal.get("trading")),
+            "confirmed": bool(cal.get("confirmed")),
+            "source": str(cal.get("source") or ""),
+            "reason": str(cal.get("reason") or ""),
+        },
+        "market": {
+            "status": market_status,
+            "ready": market_ready,
+            "session": window,
+            "data_ready": bool(market_ready),
+            "attempted": int(market_summary.get("attempted") or 0),
+            "ok": int(market_summary.get("ok") or 0),
+            "failed": int(market_summary.get("failed") or 0),
+            "stale": int(market_summary.get("stale") or 0),
+            "unavailable": int(market_summary.get("unavailable") or 0),
+            "partial_failure": bool(market_summary.get("partial_failure")),
+            "failures": failures[:20],
+            "buy": buy_ev,
+            "sell": sell_ev,
+            "refresh_error": str(last.get("refresh_error")
+                                 or getattr(session, "refresh_error", None) or ""),
+            "data_quality": str(last.get("data_quality") or "not_evaluated"),
+            "last_tick_at": str(last.get("as_of") or ""),
+            "tick_time": tick_time,
+            "phase": tick_phase,
+        },
+        "prep": {
+            "ok": bool(prep.get("ok")),
+            "buy_allowed": bool(prep.get("buy_allowed")),
+            "reason": str(prep.get("reason") or ""),
+            "attempts": int(prep.get("attempts") or session.prep_attempts),
+            "auction_required": prep.get("auction_required"),
+            "factor_required": prep.get("factor_required"),
+            "auction_skipped": bool(prep.get("auction_skipped")),
+            "factor_skipped": bool(prep.get("factor_skipped")),
+        },
+        "reconciliation": {
+            "ok": bool(reconciliation.get("ok", not view.get("unresolved"))),
+            "unresolved_count": len(view.get("unresolved") or []),
+            "block_new_buys": bool(view.get("block_new_buys")),
+            "block_all": bool(view.get("block_all")),
+            "block_reason": view.get("block_reason"),
+        },
+        "warnings": {
+            "overnight_positions": overnight,
+            "inflight_orders": inflight,
+            "missing_prerequisites": sorted(set(missing)),
+            "anomalies": sorted(set(anomalies))[:20],
+        },
+        "positions": positions,
+        "inflight": inflight,
+    }
+
+
+def _report_lifecycle(session, *, view=None, prep_status=None, calendar=None,
+                      stop_requested: bool = False, phase: str = "",
+                      time_str: str = "", result: Optional[dict] = None) -> dict:
+    business = _business_snapshot(
+        session, view=view, prep_status=prep_status, calendar=calendar,
+        stop_requested=stop_requested, phase=phase, time_str=time_str,
+        result=result)
+    token = str(getattr(getattr(session, "account_cfg", None), "token", "") or "")
+    if token:
+        try:
+            business = json.loads(lifecycle.redact_text(
+                json.dumps(business, ensure_ascii=False, default=str), [token]))
+        except Exception:  # noqa: BLE001
+            pass
+    session.last_business = business
+    lc = session.lifecycle
+    if lc is None or session.dry_run:
+        return business
+    try:
+        lc.update(
+            business=business, business_status=business["status"],
+            tradable=business["tradable"],
+            buy_allowed=business["buy_allowed"],
+            sell_allowed=business["sell_allowed"],
+            local_strategy_id=session.local_strategy_id,
+            strategy_params_hash=session.strategy_params_hash,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return business
 
 
 def _note_incomplete(session, result: dict, reason: str) -> None:
@@ -928,7 +1404,24 @@ def _final_tick_payload(session, broker, now: datetime, *, force: bool = False) 
         "order_status_counts": {}, "unresolved": [],
         "closed_unresolved": [], "refresh_error": session.refresh_error,
         "stale_snapshot": bool(session.refresh_error), "incomplete": [],
+        "quote_evidence": {"buy": _empty_quote_side(),
+                            "sell": _empty_quote_side()},
     }
+    if not session.dry_run and not (session.calendar_status or {}).get("trading"):
+        reason = str((session.calendar_status or {}).get("reason")
+                     or "trading_day_unconfirmed")
+        result["trading_day"] = session.calendar_status
+        result["diagnostics"].append(reason)
+        result["incomplete"].append(reason)
+        result["market_evidence"] = summarize_quote_evidence(
+            result["quote_evidence"])
+        result["market_data_ready"] = bool(result["market_evidence"]["ready"])
+        session.final_done = True
+        session.last_result = result
+        _report_lifecycle(session, calendar=session.calendar_status,
+                          stop_requested=_stop_requested(session),
+                          phase="closed", time_str=time_str, result=result)
+        return result
     if session.dry_run:
         session.final_done = True
         session.final_settled = True
@@ -952,6 +1445,8 @@ def _final_tick_payload(session, broker, now: datetime, *, force: bool = False) 
             track_res = live_sell_intents(
                 day, now_ms, session.cfg, session.data, view,
                 None, None, persist_peaks=True, track_only=True)
+            result["quote_evidence"]["sell"] = (
+                track_res.get("quote_evidence") or _empty_quote_side())
             _persist_peak_updates(
                 session, track_res.get("peak_updates") or [], result)
             result["diagnostics"].extend(track_res.get("degraded") or [])
@@ -1004,6 +1499,9 @@ def _final_tick_payload(session, broker, now: datetime, *, force: bool = False) 
         "refresh_error": session.refresh_error,
         "stale_snapshot": bool(session.refresh_error),
     })
+    result["market_evidence"] = summarize_quote_evidence(
+        result.get("quote_evidence") or {})
+    result["market_data_ready"] = bool(result["market_evidence"]["ready"])
     session.last_result = result
     return result
 
@@ -1012,13 +1510,16 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
     day = now.strftime("%Y-%m-%d")
     now_ms = int(now.timestamp() * 1000)
     if session.trade_day != day:
-        _validate_trading_day(session.data, day)
         session.trade_day = day
         session.final_done = False
         session.final_settled = False
         session.prep_persisted = False
         session.incomplete_reasons = []
         session.tick_errors = []
+    if session.dry_run:
+        session.trade_day = day
+    calendar = resolve_trading_day(session.data, day, broker=broker, now=now)
+    session.calendar_status = calendar
     time_str = now.strftime("%H:%M:%S")
     result = {
         "type": "tick", "time": time_str, "trade_date": day, "as_of": now_ms,
@@ -1029,14 +1530,45 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
         "diagnostics": [], "errors": [], "recovered": [],
         "final": bool(final), "orders": [],
         "data_quality": "strict_1min", "incomplete": [],
+        "quote_evidence": {"buy": _empty_quote_side(),
+                            "sell": _empty_quote_side()},
+        "trading_day": {
+            "status": calendar.get("status"),
+            "trading": bool(calendar.get("trading")),
+            "confirmed": bool(calendar.get("confirmed")),
+            "source": calendar.get("source"),
+            "reason": calendar.get("reason"),
+        },
     }
-    if session.dry_run:
-        session.trade_day = day
+    if not calendar.get("trading"):
+        result["prep"] = _prep_status(session)
+        block_reason = str(calendar.get("reason")
+                           or calendar.get("status") or "trading_day_unconfirmed")
+        result["buy_status"] = {
+            "allowed": False, "block_reason": block_reason,
+            "window_ok": False, "window": block_reason}
+        result["diagnostics"].append(block_reason)
+        if calendar.get("status") == "non_trading_day":
+            _note_incomplete(session, result, f"non_trading_day:{block_reason}")
+        else:
+            _note_incomplete(session, result, block_reason)
+        result["market_evidence"] = summarize_quote_evidence(
+            result["quote_evidence"])
+        session.last_result = result
+        _report_lifecycle(session, calendar=calendar,
+                          stop_requested=_stop_requested(session),
+                          phase="waiting", time_str=time_str, result=result)
+        return result
     if _stop_requested(session):
         result["stopped"] = True
         result["prep"] = _prep_status(session)
         result["buy_status"] = {"allowed": False, "block_reason": "stop_requested"}
+        result["market_evidence"] = summarize_quote_evidence(
+            result["quote_evidence"])
         session.last_result = result
+        _report_lifecycle(session, calendar=calendar, stop_requested=True,
+                          phase=session_phase(now), time_str=time_str,
+                          result=result)
         return result
     # 1) 前置（后台非阻塞启动/收取；失败不阻断卖出）
     prep_status = _maybe_prep(session, now)
@@ -1053,9 +1585,15 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
     if time_str >= "15:00:00":
         final_result = _final_tick_payload(session, broker, now)
         final_result["prep"] = result["prep"]
+        final_result["trading_day"] = result.get("trading_day")
         final_result["diagnostics"] = sorted(set(
             (final_result.get("diagnostics") or [])
             + (result.get("diagnostics") or [])))
+        _report_lifecycle(session, view=session.last_view,
+                          calendar=calendar,
+                          stop_requested=_stop_requested(session),
+                          phase="closed", time_str=final_result.get("time") or "",
+                          result=final_result)
         return final_result
     # 3) 券商刷新/启动恢复
     snapshot, view = _refresh_and_view(session, broker, now_ms)
@@ -1118,7 +1656,20 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                 session.runtime, session.resolver,
                 persist_peaks=not session.dry_run,
                 allow_unconfirmed=False)
+            result["quote_evidence"]["sell"] = (
+                sell_res.get("quote_evidence") or _empty_quote_side())
             sell_intents = sell_res.get("intents") or []
+            for intent in sell_intents:
+                reasons = list(intent.get("difference_reasons") or [])
+                if view.get("block_new_buys"):
+                    reasons.append("protective_sell_while_buy_blocked")
+                if not prep_status.get("buy_allowed"):
+                    reasons.append("sell_independent_of_prep")
+                if reasons:
+                    intent["difference_reasons"] = sorted(set(reasons))
+                    result["diagnostics"].append(
+                        "protective_sell_difference:" + ",".join(
+                            sorted(set(reasons))))
             result["sell_details"] = sell_res.get("details") or []
             result["errors"].extend(sell_res.get("errors") or [])
             result["diagnostics"].extend(sell_res.get("degraded") or [])
@@ -1160,6 +1711,8 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
             track_res = live_sell_intents(
                 day, now_ms, session.cfg, session.data, view,
                 None, None, persist_peaks=True, track_only=True)
+            result["quote_evidence"]["sell"] = (
+                track_res.get("quote_evidence") or _empty_quote_side())
             _persist_peak_updates(
                 session, track_res.get("peak_updates") or [], result)
             result["diagnostics"].extend(track_res.get("degraded") or [])
@@ -1171,7 +1724,13 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
     if _stop_requested(session):
         result["stopped"] = True
         result["prep"] = _prep_summary(_prep_status(session))
+        result["market_evidence"] = summarize_quote_evidence(
+            result.get("quote_evidence") or {})
         session.last_result = result
+        _report_lifecycle(session, view=view, prep_status=_prep_status(session),
+                          calendar=calendar, stop_requested=True,
+                          phase=result.get("phase") or "",
+                          time_str=result.get("time") or "", result=result)
         return result
     prep_status = _prep_status(session)
     result["prep"] = _prep_summary(prep_status)
@@ -1238,6 +1797,8 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                     plan_only=True, auction_prices=auction_prices,
                     has_sell_intent=has_sell_intent,
                     blocked_codes=blocked_codes)
+                result["quote_evidence"]["buy"] = (
+                    buy_res.get("quote_evidence") or _empty_quote_side())
                 result["buys"] = buy_res.get("intents") or []
                 session.buy_plan = result["buys"]
                 result["buy_details"] = buy_res.get("details") or []
@@ -1261,6 +1822,8 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                     has_sell_intent=has_sell_intent,
                     blocked_codes=blocked_codes,
                     minute_row=bool(window.get("minute_row")))
+                result["quote_evidence"]["buy"] = (
+                    buy_res.get("quote_evidence") or _empty_quote_side())
                 intents = buy_res.get("intents") or []
                 result["buys"] = intents
                 result["buy_details"] = buy_res.get("details") or []
@@ -1336,8 +1899,16 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                 session, result,
                 f"sell_strategy_degraded:{detail.get('code', '')}:"
                 f"{detail.get('reason_code')}")
-    session.cycles += 1
+    result["market_evidence"] = summarize_quote_evidence(
+        result.get("quote_evidence") or {})
+    result["market_data_ready"] = bool(result["market_evidence"]["ready"])
     session.last_result = result
+    _report_lifecycle(session, view=view, prep_status=prep_status,
+                      calendar=calendar,
+                      stop_requested=_stop_requested(session),
+                      phase=result.get("phase") or "",
+                      time_str=result.get("time") or "", result=result)
+    session.cycles += 1
     session.cycle_results.append(result)
     return result
 
@@ -1435,6 +2006,35 @@ def _summary_payload(session, day: str, mode: str, *, errors: list[dict]) -> dic
     if last_res:
         payload["data_quality"] = last_res.get(
             "data_quality", "strict_1min")
+    payload["strategy_id"] = session.local_strategy_id
+    payload["strategy_params_hash"] = session.strategy_params_hash
+    payload["trading_day"] = session.calendar_status
+    business = session.last_business or {}
+    payload["business"] = business
+    payload["business_status"] = business.get("status")
+    payload["tradable"] = bool(business.get("tradable"))
+    payload["buy_allowed"] = bool(business.get("buy_allowed"))
+    payload["sell_allowed"] = bool(business.get("sell_allowed"))
+    payload["market"] = dict(business.get("market") or {})
+    payload["warnings"] = dict(business.get("warnings") or {})
+    quote_evidence = last_res.get("quote_evidence") or {
+        "buy": _empty_quote_side(), "sell": _empty_quote_side()}
+    payload["quote_evidence"] = quote_evidence
+    payload["market_evidence"] = last_res.get("market_evidence") or (
+        summarize_quote_evidence(quote_evidence))
+    diff_reasons: set[str] = set()
+    for order in orders:
+        if order.get("status") == "skipped" and order.get("local_skip_reason"):
+            diff_reasons.add(str(order["local_skip_reason"]))
+    for key in ("buys", "sells"):
+        for intent in (last_res.get(key) or []):
+            if isinstance(intent, dict):
+                diff_reasons.update(
+                    str(x) for x in (intent.get("difference_reasons") or []) if x)
+    payload["difference_reasons"] = sorted(diff_reasons)
+    if not session.dry_run:
+        payload["simulation_ok"] = bool(view.get("simulation_ok"))
+        payload["simulation_error"] = view.get("simulation_error")
     return payload
 
 
@@ -1552,6 +2152,11 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
         lifecycle=lifecycle)
     errors: list[dict] = []
     session.once = bool(once)
+    session_identity = strategy_identity(selection, strategy_params)
+    session.local_strategy_id = session_identity["local_strategy_id"]
+    session.strategy_params_hash = session_identity["strategy_params_hash"]
+    session.runtime_strategy_ref = dict(
+        getattr(runtime, "strategy_ref", {}) or {})
     close_resolver = getattr(resolver, "close", None)
     if once:
         now = _now(clock_obj)
@@ -1564,7 +2169,13 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
             if "11:30:00" <= time_str < "13:00:00":
                 raise ValueError("当前午间休市（11:30–13:00），请 13:00 后执行")
             raise ValueError("当前已收盘，请在交易时段执行")
-        _validate_trading_day(market_data, day)
+        cal = resolve_trading_day(market_data, day, now=now)
+        if cal["status"] == "non_trading_day":
+            raise ValueError(f"{day} 不是已确认的交易日（{cal['reason']}）")
+        if cal["status"] != "trading_day":
+            raise ValueError(
+                f"{day} 交易日历尚未确认（等待交易日确认），未下单")
+        session.calendar_status = cal
         broker = None
         lock = _lock_for(account_id) if not dry_run else _NullLock()
         try:
@@ -1614,7 +2225,11 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
     start_day = start_now.strftime("%Y-%m-%d")
     if start_now.strftime("%H:%M:%S") >= "15:06:00":
         raise ValueError("当前已收盘，请在交易时段执行")
-    _validate_trading_day(market_data, start_day)
+    start_calendar = resolve_trading_day(market_data, start_day,
+                                         now=start_now)
+    if start_calendar["status"] == "non_trading_day":
+        raise ValueError(
+            f"{start_day} 不是已确认的交易日（{start_calendar['reason']}）")
     broker = None
     lock = _lock_for(account_id) if not dry_run else _NullLock()
     last_slot = None
@@ -1647,7 +2262,10 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                         account_id, poll_seconds=int(poll_seconds),
                         trade_date=start_day,
                         selection=selection_snapshot,
-                        secret_token=str(getattr(cfg_acc, "token", "") or ""))
+                        strategy_params=dict(strategy_params)
+                        if strategy_params else None,
+                        secret_token=str(getattr(cfg_acc, "token", "") or ""),
+                        account_config=cfg_acc)
                     session.lifecycle = lifecycle_obj
                 if lifecycle_obj is not None and _observe_stop():
                     pass
@@ -1669,25 +2287,39 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                             session.last_snapshot is not None
                             and session.last_snapshot.get("identity_ok", True)
                             is not False)
+                        simulation_ok = bool(
+                            session.last_snapshot is not None
+                            and session.last_snapshot.get("simulation_ok") is True)
+                        calendar_now = resolve_trading_day(
+                            market_data, start_day, broker=broker, now=start_now)
+                        session.calendar_status = calendar_now
+                        if (calendar_now.get("status") == "non_trading_day"
+                                and lifecycle_obj is not None
+                                and lifecycle_obj.owner_kind == "managed"):
+                            raise ValueError(
+                                f"{start_day} 不是已确认的交易日"
+                                f"（{calendar_now.get('reason')}）")
                         if lifecycle_obj is not None:
                             if (lifecycle_obj.owner_kind == "managed"
-                                    and (session.refresh_error or not identity_ok)):
+                                    and (session.refresh_error or not identity_ok
+                                         or not simulation_ok)):
                                 detail = (session.refresh_error
                                           or (session.last_snapshot or {}).get(
                                               "identity_error")
+                                          or (session.last_snapshot or {}).get(
+                                              "simulation_error")
                                           or "account_identity_unverified")
                                 raise ValueError(
-                                    f"账户身份/券商校验失败：{detail}")
+                                    f"账户身份/仿真证据校验失败：{detail}")
                             if _observe_stop():
                                 pass
                             else:
                                 marked = lifecycle_obj.mark_running(
                                     trade_date=start_day,
-                                    ready=bool(identity_ok
+                                    ready=bool(identity_ok and simulation_ok
                                                and not session.refresh_error),
-                                    strategy_id=(str(getattr(selection,
-                                                             "strategy_id", ""))
-                                                 if selection is not None else ""))
+                                    strategy_id=session.local_strategy_id,
+                                    runtime_strategy_ref=session.runtime_strategy_ref)
                                 if not marked:
                                     if _observe_stop():
                                         pass
@@ -1697,6 +2329,18 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                                     elif lifecycle_obj.owner_kind == "managed":
                                         raise ValueError(
                                             "运行记录已失效或被停止，拒绝继续交易")
+                        if not dry_run:
+                            session.last_view = ledger.build_account_view(
+                                account_id, start_day, session.last_snapshot,
+                                int(start_now.timestamp() * 1000),
+                                broker_error=session.refresh_error,
+                                explicit_initial_cash=session.explicit_initial_cash)
+                        _report_lifecycle(
+                            session, view=session.last_view,
+                            calendar=calendar_now,
+                            stop_requested=bool(stopped_by_user or control_lost),
+                            phase=session_phase(start_now),
+                            time_str=start_now.strftime("%H:%M:%S"))
                 if not stopped_by_user and not control_lost:
                     iterations = 0
                     while True:
@@ -1800,8 +2444,11 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                             raw_stop_cash = broker.get_cash() or {}
                             broker_account = str(
                                 (raw_stop_cash or {}).get("account_id") or "").strip()
+                            sim_ok, _sim_reason, _sim_source = (
+                                broker_simulation_status(broker, account_id))
                             account_ok = (bool(broker_account)
-                                          and broker_account == str(account_id))
+                                          and broker_account == str(account_id)
+                                          and sim_ok)
                         except Exception:  # noqa: BLE001
                             account_ok = False
                         if not account_ok:
@@ -1813,7 +2460,8 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                             _refresh_and_view(session, broker,
                                               int(now_stop.timestamp() * 1000))
                             snap = session.last_snapshot or {}
-                            if snap.get("identity_ok") is False:
+                            if (snap.get("identity_ok") is False
+                                    or snap.get("simulation_ok") is not True):
                                 errors.append({
                                     "time": now_stop.strftime("%H:%M:%S"),
                                     "error": "stop_refresh_account_unverified",
@@ -1946,14 +2594,33 @@ class _NullLock:
 
 def run_check(*, env: Mapping[str, str] | None = None,
               cli_overrides: Mapping[str, str | None] | None = None,
-              clock_obj=None, broker_factory=None) -> dict:
-    """``sim-trade check``：锁内只读登录 + 原始字段/账户身份验证，不写账本/不发单。"""
+              clock_obj=None, broker_factory=None,
+              selection=None, strategy_params: dict | None = None,
+              workspace: str | None = None, strategy: str | None = None) -> dict:
+    """``sim-trade check``：锁内只读登录 + 原始字段/账户身份/仿真证据/当前策略校验，
+    不写账本/不发单。"""
     from dragon_quant.sim_trade import lifecycle as lifecycle_mod
+    from dragon_quant.sim_trade.strategy_identity import resolve_sim_selection
 
     cfg = load_config(env=env, overrides=cli_overrides)
     validate_for_run(cfg)
+    current_selection = selection
+    selection_error = ""
+    if current_selection is None:
+        try:
+            current_selection = resolve_sim_selection(workspace, strategy)
+        except Exception as exc:  # noqa: BLE001
+            selection_error = f"{type(exc).__name__}: {exc}"
+    current_identity = (
+        {"local_strategy_id": "", "strategy_params_hash": ""}
+        if selection_error else strategy_identity(current_selection, strategy_params))
     lock = _lock_for(cfg.account_id)
     raw_payload: dict = {}
+    simulation_ok = False
+    simulation_reason = "simulation_evidence_missing"
+    simulation_public: dict = {
+        "verified": False, "source": "", "account_type": "missing",
+        "reason": simulation_reason}
     try:
         with lock:
             factory = broker_factory or (
@@ -1962,6 +2629,8 @@ def run_check(*, env: Mapping[str, str] | None = None,
             broker = factory()
             try:
                 broker.connect()
+                simulation_ok, simulation_reason, simulation_public = (
+                    check_broker_simulation(broker, cfg.account_id))
                 raw_payload = {
                     "cash": broker.get_cash(),
                     "positions": broker.get_positions(),
@@ -2006,6 +2675,10 @@ def run_check(*, env: Mapping[str, str] | None = None,
             issues.append("invalid_cash_available")
         if cash.get("nav") is None:
             issues.append("invalid_cash_nav")
+    if not simulation_ok:
+        issues.append(simulation_reason or "simulation_evidence_unverified")
+    if selection_error:
+        issues.append(f"strategy_selection_invalid:{selection_error}")
 
     def _validate_list(name: str, raw, validator, *, count_label: str) -> int:
         if not isinstance(raw, list):
@@ -2029,12 +2702,19 @@ def run_check(*, env: Mapping[str, str] | None = None,
     valid_execs = _validate_list(
         "execution", raw_payload.get("execution_reports"),
         ledger._normalize_validated_exec, count_label="executions")
-    ok = bool(identity_ok and not issues)
+    lifecycle_payload = lifecycle_mod.status_account(
+        cfg.account_id, configured=True)
+    ok = bool(identity_ok and simulation_ok and not issues)
     return {
         "ok": ok, "mode": "check",
         "state": "verified" if ok else "failed",
         "account_id": cfg.account_id,
         "identity_ok": bool(identity_ok),
+        "simulation_ok": bool(simulation_ok),
+        "simulation_evidence": simulation_public,
+        "local_strategy_id": current_identity["local_strategy_id"],
+        "strategy_params_hash": current_identity["strategy_params_hash"],
+        "jimeng_strategy_id": str(cfg.strategy_id or ""),
         "verified": ok,
         "cash": ({"available": cash.get("available"),
                   "nav": cash.get("nav")} if identity_ok else None),
@@ -2043,6 +2723,12 @@ def run_check(*, env: Mapping[str, str] | None = None,
         "executions_count": valid_execs,
         "issues": issues,
         "error": "" if ok else "账户验证未通过",
+        "lifecycle": {
+            "state": lifecycle_payload.get("state"),
+            "ready": lifecycle_payload.get("process_ready"),
+            "business_status": lifecycle_payload.get("business_status"),
+            "pending_stop": lifecycle_payload.get("pending_stop"),
+        },
     }
 
 
@@ -2084,6 +2770,8 @@ def run_recover(*, order_id: int, broker_order_id: Optional[str] = None,
             broker = broker_factory()
             try:
                 broker.connect()
+                sim_ok, sim_reason, _sim_source = broker_simulation_status(
+                    broker, cfg.account_id)
                 # 只读原始券商证据：不在校验前刷新/写入本地账本；confirm-not-sent
                 # 也必须基于当前已验证快照，不能凭失败/跨日空查询推断未发单。
                 snapshot = {
@@ -2092,6 +2780,8 @@ def run_recover(*, order_id: int, broker_order_id: Optional[str] = None,
                     "orders": list(broker.get_orders() or []),
                     "exec_reports": list(broker.get_execution_reports() or []),
                     "queried_date": _now(clock_obj).strftime("%Y-%m-%d"),
+                    "simulation_ok": bool(sim_ok),
+                    "simulation_error": sim_reason or None,
                 }
             finally:
                 broker.close()

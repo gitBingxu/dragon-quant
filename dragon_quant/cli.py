@@ -904,7 +904,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
         description="以当前生效仿真账户配置启动受管独立子进程；重复 start 不新开进程；15:00 后拒绝。",
     )
     sim_start.add_argument("--workspace", default=None, help="workspace 路径")
-    sim_start.add_argument("--strategy", default=None, help="策略 ID")
+    sim_start.add_argument("--strategy", default=None,
+                           help="本地策略 ID（builtin:... / user:...；不同于掘金策略 ID --strategy-id）")
     sim_start.add_argument("--config", help="共享策略参数 JSON 文件")
     sim_start.add_argument("--poll-seconds", type=int, default=60,
                            help="等待检查间隔秒数（默认60，≥5）")
@@ -930,9 +931,13 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                           help="机器可读输出")
     sim_check = sim_subs.add_parser(
         "check",
-        help="只读登录并验证模拟账户身份/资金/持仓/委托/成交",
-        usage="dragon-quant sim-trade check [--json]",
+        help="只读登录并验证模拟账户身份/仿真证据/资金/持仓/委托/成交",
+        usage="dragon-quant sim-trade check [--workspace ...] [--strategy ...] [--config ...] [--json]",
     )
+    sim_check.add_argument("--workspace", default=None, help="workspace 路径（核对当前本地策略）")
+    sim_check.add_argument("--strategy", default=None,
+                           help="本地策略 ID（builtin:... / user:...；核对当前有效策略）")
+    sim_check.add_argument("--config", help="共享策略参数 JSON 文件")
     sim_check.add_argument("--json", dest="json", action="store_true",
                            help="机器可读输出")
     sim_run = sim_subs.add_parser(
@@ -954,15 +959,16 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                          help="等待检查间隔秒数（默认60，≥5），实时决策按分钟槽位运行")
     sim_run.add_argument("--config", help="共享策略参数 JSON 文件")
     sim_run.add_argument("--workspace", default=None, help="workspace 路径")
-    sim_run.add_argument("--strategy", default=None, help="策略 ID")
+    sim_run.add_argument("--strategy", default=None,
+                         help="本地策略 ID（builtin:... / user:...；不同于掘金策略 ID --strategy-id）")
     sim_run.add_argument("--json", dest="json", action="store_true",
                          help="机器可读输出")
     sim_run.add_argument("--account-id", default=None,
                          help="掘金仿真账户 ID（覆盖配置/环境变量）")
-    sim_run.add_argument("--token", default=None,
-                         help="掘金 token（覆盖配置/环境变量；建议用 config set/env）")
+    sim_run.add_argument("--token", default=None, help=argparse.SUPPRESS,
+                         dest="token")
     sim_run.add_argument("--strategy-id", default=None,
-                         help="掘金终端策略 ID（覆盖配置/环境变量）")
+                         help="掘金终端策略 ID（覆盖配置/环境变量；不同于本地 --strategy）")
     sim_run.add_argument("--endpoint", default=None,
                          help="掘金终端服务地址 HOST:PORT")
     sim_run.add_argument("--sidecar-cmd", default=None,
@@ -976,11 +982,11 @@ Use \"dragon-quant <command> -h\" for command-specific help.
         "set", help="设置/局部更新模拟账户配置",
         usage="dragon-quant sim-trade config set [options]")
     cfg_set.add_argument("--account-id", default=None, help="掘金仿真账户 ID")
-    cfg_set.add_argument("--token", default=None,
-                         help="掘金 token（不推荐写进 shell history，可用 --token-stdin 或交互输入）")
+    cfg_set.add_argument("--token", default=None, help=argparse.SUPPRESS)
     cfg_set.add_argument("--token-stdin", action="store_true",
-                         help="从 stdin 读取 token（一行）")
-    cfg_set.add_argument("--strategy-id", default=None, help="掘金终端策略 ID")
+                         help="从 stdin 读取 token（TTY 无回显 getpass）")
+    cfg_set.add_argument("--strategy-id", default=None,
+                         help="掘金终端策略 ID（不是本地 --strategy）")
     cfg_set.add_argument("--endpoint", default=None,
                          help="掘金终端服务地址 HOST:PORT")
     cfg_set.add_argument("--sidecar-cmd", default=None,
@@ -1007,7 +1013,7 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                              help="人工确认该本地委托从未发送（仅标 cancelled 并审计）")
     sim_recover.add_argument("--note", default="", help="恢复审计备注")
     sim_recover.add_argument("--account-id", default=None, help="覆盖配置账户 ID")
-    sim_recover.add_argument("--token", default=None, help="覆盖 token（不推荐）")
+    sim_recover.add_argument("--token", default=None, help=argparse.SUPPRESS)
     sim_recover.add_argument("--strategy-id", default=None, help="覆盖掘金策略 ID")
     sim_recover.add_argument("--endpoint", default=None, help="覆盖服务地址")
     sim_recover.add_argument("--sidecar-cmd", default=None, help="覆盖 sidecar 命令")

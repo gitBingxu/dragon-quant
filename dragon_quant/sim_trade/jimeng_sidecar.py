@@ -27,6 +27,45 @@ import traceback
 PROTOCOL = 1
 LOGIN_TIMEOUT_SECONDS = 60
 POLL_INTERVAL_SECONDS = 0.2
+CAPABILITIES = [
+    "simulation_evidence_v1",
+    "trading_dates_v1",
+    "execution_reports_v1",
+]
+EVIDENCE_SCHEMA = 1
+
+
+def _simulation_evidence(account_id):
+    """构造账户仿真证据（只接受可信 SDK 渠道类型）。
+
+    离线核查 gm 3.0.194：AccountStatus 仅暴露 channel_id，Python SDK 没有把
+    channel_id 映射到 AccountChannel.Type 的查询接口；AccountInfo.properties、
+    账户名称、ID 格式与 MODE_LIVE 均不足以证明仿真。没有可信渠道证据时明确返回
+    unverified，绝不伪造 SDK 认证。
+    """
+    return {
+        "schema": EVIDENCE_SCHEMA,
+        "account_id": str(account_id or ""),
+        "source": "unverified",
+        "account_type": "unverified",
+        "channel_type": "unknown",
+        "channel_id": "",
+        "reason": "sdk_no_trusted_channel_type_api",
+    }
+
+
+def _evidence_verified(evidence, account_id):
+    if not isinstance(evidence, dict):
+        return False
+    return bool(
+        evidence.get("schema") == EVIDENCE_SCHEMA
+        and str(evidence.get("account_id") or "") == str(account_id or "")
+        and evidence.get("source") == "gm_account_channel"
+        and evidence.get("account_type") == "simulate"
+        and evidence.get("channel_type") == "Type_Simulate"
+        and str(evidence.get("channel_id") or "").strip()
+        and not evidence.get("reason")
+    )
 
 
 def _jsonable(value):
@@ -75,6 +114,7 @@ class Sidecar:
         self._connected = False
         self._import_error = None
         self._gm = None
+        self._simulation_evidence = None
 
     # ── 协议读写 ──────────────────────────────────────────────────────────
     def send(self, payload):
@@ -144,9 +184,11 @@ class Sidecar:
         if method == "hello":
             if self._gm is None:
                 self.ok(request_id, {"protocol": PROTOCOL, "sdk_available": False,
+                                     "capabilities": list(CAPABILITIES),
                                      "detail": self._import_error or ""})
             else:
                 self.ok(request_id, {"protocol": PROTOCOL, "sdk_available": True,
+                                     "capabilities": list(CAPABILITIES),
                                      "gm_version": self._gm["version"]})
             return
         if method == "login":
@@ -200,8 +242,41 @@ class Sidecar:
                        if not r.get("account_id") or r.get("account_id") == self._account_id]
             self.ok(request_id, {"execution_reports": reports})
             return
+        if method == "get_trading_dates":
+            if not self._require_connected(request_id):
+                return
+            start = str(params.get("start_date") or "").strip()
+            end = str(params.get("end_date") or "").strip()
+            exchange = str(params.get("exchange") or "SHSE").strip() or "SHSE"
+            fn = getattr(self._gm.get("query"), "get_trading_dates", None)
+            if not callable(fn):
+                self.err(request_id, "capability_missing",
+                         "当前 gm SDK 不支持 get_trading_dates 交易日历查询")
+                return
+            if not start or not end:
+                self.err(request_id, "bad_request",
+                         "get_trading_dates 需要 start_date/end_date")
+                return
+            try:
+                dates = fn(exchange, start, end)
+            except Exception as exc:
+                self.err(request_id, "broker_error",
+                         f"查询交易日历失败: {type(exc).__name__}: {exc}")
+                return
+            if not isinstance(dates, (list, tuple)):
+                self.err(request_id, "bad_response", "交易日历响应格式非法")
+                return
+            cleaned = [str(item).strip() for item in dates
+                       if str(item or "").strip()]
+            self.ok(request_id, {"dates": cleaned})
+            return
         if method == "order_volume":
             if not self._require_connected(request_id):
+                return
+            if not _evidence_verified(self._simulation_evidence, self._account_id):
+                self.err(request_id, "simulation_unverified",
+                         "账户仿真证据未验证，拒绝发送委托",
+                         "sidecar 仅接受可信 SDK 渠道类型证据；当前 gm SDK 未提供")
                 return
             self._handle_order(request_id, params)
             return
@@ -212,7 +287,9 @@ class Sidecar:
             return
         if self._connected:
             self.ok(request_id, {"account_id": self._account_id,
-                                 "accounts": [self._account_id]})
+                                 "accounts": [self._account_id],
+                                 "simulation_evidence": self._simulation_evidence,
+                                 "capabilities": list(CAPABILITIES)})
             return
         account_id = str(params.get("account_id") or "").strip()
         token = str(params.get("token") or "").strip()
@@ -246,10 +323,14 @@ class Sidecar:
                 else:
                     if isinstance(cash, dict) and cash.get("account_id"):
                         self._connected = True
+                        evidence = _simulation_evidence(account_id)
+                        self._simulation_evidence = evidence
                         self.ok(request_id, {
                             "account_id": account_id,
                             "accounts": sorted(inside.keys()),
                             "cash": cash,
+                            "simulation_evidence": evidence,
+                            "capabilities": list(CAPABILITIES),
                         })
                         return
             time.sleep(POLL_INTERVAL_SECONDS)

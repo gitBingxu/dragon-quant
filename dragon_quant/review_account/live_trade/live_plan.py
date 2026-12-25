@@ -197,6 +197,7 @@ def _readonly_ledger_view(account_id: str, day: str, cfg,
     broker_confirmed = bool(
         broker_snapshot is not None
         and snapshot.get("identity_ok") is not False
+        and snapshot.get("simulation_ok") is True
         and str(((snapshot.get("cash") or {}).get("account_id")) or "") == str(account_id))
     rec = reconcile(
         account_id, snapshot if broker_snapshot is not None else {},
@@ -238,11 +239,8 @@ def _readonly_ledger_view(account_id: str, day: str, cfg,
     peak = float(flow.get("peak_equity") or state.get("peak_equity") or 0.0)
     positions = [ledger_to_position(r) for r in store["ledger_rows"]]
     orders = store["orders"]
-    today_orders = [o for o in orders if o["trade_date"] == day]
-    buys_today = sum(
-        1 for o in today_orders
-        if o["side"] == "BUY" and o["status"] in
-        {"pending", "accepted", "partial", "filled", "unknown", "closed_unresolved"})
+    from dragon_quant.sim_trade.ledger import daily_buy_orders
+    buys_today = len(daily_buy_orders(orders, day))
     broker_positions = {
         p["code"]: p for p in (snapshot.get("positions") or [])
     } if broker_confirmed else {}
@@ -263,11 +261,16 @@ def _readonly_ledger_view(account_id: str, day: str, cfg,
     if not broker_confirmed and broker_snapshot is None:
         degraded.append("broker_snapshot_unavailable:未获取只读券商快照，"
                         "现金/可卖/持仓未确认（计划仅指示性）")
-    block_all = bool(rec.get("block_all"))
+    block_all = bool(rec.get("block_all")) or (
+        broker_snapshot is not None
+        and (snapshot.get("simulation_ok") is not True
+             and str(((snapshot.get("cash") or {}).get("account_id")) or "")
+             == str(account_id)))
     block_new_buys = bool(rec.get("block_new_buys")) or flow_block or block_all
     block_reason = None
     if block_all:
-        block_reason = "account_identity_mismatch"
+        block_reason = str(snapshot.get("simulation_error")
+                           or "account_identity_mismatch")
     elif flow_block:
         block_reason = flow_block_reason
     elif rec.get("block_new_buys"):
@@ -301,6 +304,13 @@ def _readonly_ledger_view(account_id: str, day: str, cfg,
         "flow_block_reason": flow_block_reason,
         "reserved_cash": 0.0, "reserve_basis": "readonly_ledger",
         "broker_confirmed": broker_confirmed,
+        "identity_ok": bool(
+            broker_snapshot is not None
+            and snapshot.get("identity_ok") is not False
+            and str(((snapshot.get("cash") or {}).get("account_id")) or "")
+            == str(account_id)),
+        "simulation_ok": bool(snapshot.get("simulation_ok") is True),
+        "simulation_error": snapshot.get("simulation_error"),
         "broker_positions": broker_positions,
         "ledger_positions_rows": store["ledger_rows"],
         "positions": positions, "sellable": sellable,
@@ -335,16 +345,34 @@ def _optional_broker_snapshot(account_id: str, *, services=None,
         broker = JimengSidecarBroker(cfg, sidecar_cmd=cfg.sidecar_cmd or None)
         broker.connect()
         try:
+            from dragon_quant.sim_trade.trust import (
+                check_broker_simulation,
+            )
+            sim_ok, sim_reason, sim_public = check_broker_simulation(
+                broker, account_id)
             cash = normalize_cash(broker.get_cash())
             broker_account = str(cash.get("account_id") or "").strip()
             if not broker_account or broker_account != account_id:
                 return {
                     "cash": cash, "positions": [], "orders": [],
                     "identity_ok": False,
+                    "simulation_ok": bool(sim_ok),
+                    "simulation_error": sim_reason or None,
+                    "simulation_evidence": sim_public,
                     "identity_error": "account_identity_mismatch",
                 }, [
                     "account_identity_mismatch: 券商资金账户身份未验证"
                     f"（配置 {account_id} vs 券商 {broker_account or '缺失'}）"]
+            if not sim_ok:
+                return {
+                    "cash": cash, "positions": [], "orders": [],
+                    "identity_ok": True,
+                    "simulation_ok": False,
+                    "simulation_error": sim_reason,
+                    "simulation_evidence": sim_public,
+                }, [
+                    f"{sim_reason or 'simulation_evidence_unverified'}: "
+                    "券商仿真证据未验证"]
             from dragon_quant.sim_trade.ledger import _normalize_validated_position
             positions = []
             snap_diag = []
@@ -361,6 +389,9 @@ def _optional_broker_snapshot(account_id: str, *, services=None,
                 "positions": positions,
                 "orders": [normalize_order(o) for o in broker.get_orders()],
                 "identity_ok": True,
+                "simulation_ok": True,
+                "simulation_error": None,
+                "simulation_evidence": sim_public,
                 "diagnostics": snap_diag,
             }
         finally:

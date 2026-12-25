@@ -31,6 +31,9 @@ from typing import Any, Callable, Mapping, Optional
 
 from dragon_quant.infra import clock as runtime_clock
 from dragon_quant.infra.storage import paths as storage_paths
+from dragon_quant.sim_trade.strategy_identity import (
+    strategy_identity, strategy_source_identity, verify_user_source_snapshot,
+)
 
 SHANGHAI = timezone(timedelta(hours=8))
 SCHEMA = 1
@@ -570,9 +573,61 @@ def _safe_log_tail(account_id: str, record: dict, *, limit_lines: int = 8,
     return lines
 
 
+def _public_business(value: Any, *, default_status: str = "unknown") -> dict:
+    raw = value if isinstance(value, dict) else {}
+    warnings = raw.get("warnings") if isinstance(raw.get("warnings"), dict) else {}
+    def _list(key):
+        items = warnings.get(key)
+        return list(items) if isinstance(items, list) else []
+    return {
+        "status": str(raw.get("status") or default_status),
+        "tradable": bool(raw.get("tradable")),
+        "buy_allowed": bool(raw.get("buy_allowed")),
+        "sell_allowed": bool(raw.get("sell_allowed")),
+        "market_calendar": raw.get("market_calendar") if isinstance(
+            raw.get("market_calendar"), dict) else {},
+        "market": raw.get("market") if isinstance(
+            raw.get("market"), dict) else {},
+        "prep": raw.get("prep") if isinstance(raw.get("prep"), dict) else {},
+        "reconciliation": (raw.get("reconciliation")
+                           if isinstance(raw.get("reconciliation"), dict) else {}),
+        "warnings": {
+            "overnight_positions": _list("overnight_positions"),
+            "inflight_orders": _list("inflight_orders"),
+            "missing_prerequisites": _list("missing_prerequisites"),
+            "anomalies": _list("anomalies"),
+        },
+        "positions": list(raw.get("positions")) if isinstance(
+            raw.get("positions"), list) else [],
+        "inflight": list(raw.get("inflight")) if isinstance(
+            raw.get("inflight"), list) else [],
+    }
+
+
+def _record_identity(record: Optional[dict]) -> dict:
+    rec = record if isinstance(record, dict) else {}
+    frozen = rec.get("frozen") if isinstance(rec.get("frozen"), dict) else {}
+    frozen_cfg = frozen.get("config") if isinstance(
+        frozen.get("config"), dict) else {}
+    local_id = str(rec.get("local_strategy_id") or "")
+    params_hash = str(rec.get("strategy_params_hash") or "")
+    if not local_id or not params_hash:
+        ident = strategy_identity(frozen.get("selection"),
+                                  frozen.get("strategy_params"))
+        local_id = local_id or str(ident.get("local_strategy_id") or "")
+        params_hash = params_hash or str(ident.get("strategy_params_hash") or "")
+    return {
+        "local_strategy_id": local_id,
+        "strategy_params_hash": params_hash,
+        "jimeng_strategy_id": str(rec.get("jimeng_strategy_id")
+                                  or frozen_cfg.get("strategy_id") or ""),
+    }
+
+
 def _public_payload(account_id: str, record: Optional[dict],
                     *, configured: bool = True, corrupt: Optional[str] = None,
                     action: str = "status") -> dict:
+    ident = _record_identity(record)
     base = {
         "ok": True,
         "action": action,
@@ -584,7 +639,22 @@ def _public_payload(account_id: str, record: Optional[dict],
         "trade_date": None,
         "pid": None,
         "ready": False,
+        "process_ready": False,
+        "business_status": "unconfigured",
+        "tradable": False,
+        "buy_allowed": False,
+        "sell_allowed": False,
+        "local_strategy_id": ident["local_strategy_id"],
+        "strategy_params_hash": ident["strategy_params_hash"],
+        "jimeng_strategy_id": ident["jimeng_strategy_id"],
+        "runtime_snapshot_id": "",
+        "source_snapshot_id": "",
+        "source_verifiable": False,
+        "business": _public_business(None, default_status="unconfigured"),
+        "market": {},
+        "warnings": {},
         "stop_requested": False,
+        "pending_stop": False,
         "log_path": None,
         "last_update": None,
         "error": None,
@@ -596,20 +666,30 @@ def _public_payload(account_id: str, record: Optional[dict],
         "startup_expired": False,
         "managed": True,
     }
+    base["market"] = dict(base["business"].get("market") or {})
+    base["warnings"] = dict(base["business"].get("warnings") or {})
     if not account_id:
         base["message"] = "未配置模拟账户"
+        base["business_status"] = "unconfigured"
+        base["business"]["status"] = "unconfigured"
         return base
     if record is None and not corrupt:
         lock_busy = _probe_lock_busy(run_lock_path(account_id))
         base["state"] = "stopped"
+        base["business_status"] = "stopped"
+        base["business"]["status"] = "stopped"
         base["account_lock_busy"] = lock_busy
         if lock_busy is True:
             base["state"] = "unmanaged"
+            base["business_status"] = "unmanaged"
+            base["business"]["status"] = "unmanaged"
             base["managed"] = False
             base["message"] = "账户交易锁被未登记进程占用（非本生命周期启动）"
         elif lock_busy is None:
             base["ok"] = False
             base["state"] = "unverified"
+            base["business_status"] = "unverified"
+            base["business"]["status"] = "unverified"
             base["managed"] = False
             base["error"] = "无运行记录，且无法确认账户交易锁状态"
         else:
@@ -617,6 +697,8 @@ def _public_payload(account_id: str, record: Optional[dict],
         return base
     if corrupt:
         base["state"] = "stale"
+        base["business_status"] = "stale"
+        base["business"]["status"] = "stale"
         base["exists"] = True
         base["corrupt"] = True
         base["stale"] = True
@@ -635,7 +717,17 @@ def _public_payload(account_id: str, record: Optional[dict],
         "run_id": record.get("run_id"),
         "trade_date": record.get("trade_date"),
         "pid": record.get("pid"),
+        "runtime_snapshot_id": str((record.get("runtime_strategy_ref")
+                                    if isinstance(record.get("runtime_strategy_ref"),
+                                                  dict) else {}).get("snapshot_id") or ""),
+        "source_snapshot_id": str((record.get("source_identity")
+                                   if isinstance(record.get("source_identity"),
+                                                 dict) else {}).get("source_snapshot_id") or ""),
+        "source_verifiable": bool((record.get("source_identity")
+                                   if isinstance(record.get("source_identity"),
+                                                 dict) else {}).get("verifiable")),
         "ready": bool(info["ready"]),
+        "process_ready": bool(info["ready"]),
         "stop_requested": bool(info["stop_requested"]),
         "log_path": record.get("log_path"),
         "last_update": record.get("updated_at") or record.get("started_at"),
@@ -647,6 +739,24 @@ def _public_payload(account_id: str, record: Optional[dict],
         "cycles": record.get("cycles"),
     })
     state = info["effective_state"]
+    default_business_status = (
+        state if state in FINAL_STATES else
+        "initializing" if state == "running" else
+        state if state in ("starting", "stopping", "stale") else "unknown")
+    business = _public_business(
+        record.get("business"), default_status=default_business_status)
+    if state != "running" or not info["ready"]:
+        business = {**business, "tradable": False,
+                    "buy_allowed": False, "sell_allowed": False}
+    base["business"] = business
+    base["business_status"] = business["status"]
+    base["tradable"] = bool(business["tradable"])
+    base["buy_allowed"] = bool(business["buy_allowed"])
+    base["sell_allowed"] = bool(business["sell_allowed"])
+    base["market"] = dict(business.get("market") or {})
+    base["warnings"] = dict(business.get("warnings") or {})
+    base["pending_stop"] = bool(
+        info["stop_requested"] and state not in FINAL_STATES)
     base["state"] = state
     base["stale"] = state == "stale"
     if state == "stale":
@@ -860,7 +970,8 @@ class ActiveRun:
             return False
 
     def mark_running(self, *, trade_date: str, ready: bool = True,
-                     strategy_id: str = "") -> bool:
+                     strategy_id: str = "",
+                     runtime_strategy_ref: Optional[dict] = None) -> bool:
         try:
             with _control_lock(self.account_id, timeout=2.0):
                 record, corrupt = _read_json(record_path(self.account_id))
@@ -885,6 +996,19 @@ class ActiveRun:
                     return False
                 if marker_state == "stop":
                     return False
+                source_info = record.get("source_identity") if isinstance(
+                    record.get("source_identity"), dict) else {}
+                runtime_ref = (dict(runtime_strategy_ref)
+                               if isinstance(runtime_strategy_ref, dict) else {})
+                runtime_snapshot = str(runtime_ref.get("snapshot_id") or "")
+                if (source_info.get("source_kind") == "user"
+                        and source_info.get("verifiable") is True):
+                    expected_snapshot = str(
+                        source_info.get("source_snapshot_id") or "")
+                    if not runtime_snapshot or runtime_snapshot != expected_snapshot:
+                        self._fail_closed(
+                            "策略源码快照在启动过程中发生变化，拒绝启动")
+                        return False
                 record.update({
                     "state": "running",
                     "ready": bool(ready),
@@ -893,6 +1017,9 @@ class ActiveRun:
                     "stage": "running" if ready else "ready_unverified",
                     "updated_at": _now_iso(),
                 })
+                if runtime_ref:
+                    record["runtime_strategy_ref"] = runtime_ref
+                    record["strategy_snapshot_id"] = runtime_snapshot
                 if strategy_id:
                     record["strategy_id"] = strategy_id
                 _atomic_write_json(record_path(self.account_id), record)
@@ -919,7 +1046,11 @@ class ActiveRun:
                     return False
                 if marker_state == "stop":
                     return False
-                allowed = {"stage", "cycles", "trade_date", "ready"}
+                allowed = {"stage", "cycles", "trade_date", "ready",
+                           "business", "business_status", "tradable",
+                           "buy_allowed", "sell_allowed", "local_strategy_id",
+                           "strategy_params_hash", "jimeng_strategy_id",
+                           "runtime_strategy_ref", "strategy_snapshot_id"}
                 changed = False
                 for key, value in fields.items():
                     if key in allowed:
@@ -978,6 +1109,18 @@ class ActiveRun:
                     "updated_at": _now_iso(),
                     "error": safe_error or record.get("error") or "",
                 })
+                business = record.get("business")
+                if isinstance(business, dict):
+                    final_business = dict(business)
+                    final_business["status"] = state
+                    final_business["tradable"] = False
+                    final_business["buy_allowed"] = False
+                    final_business["sell_allowed"] = False
+                    record["business"] = final_business
+                record["business_status"] = state
+                record["tradable"] = False
+                record["buy_allowed"] = False
+                record["sell_allowed"] = False
                 record["stopped_at"] = _now_iso()
                 _atomic_write_json(record_path(self.account_id), record)
                 return True
@@ -1171,6 +1314,10 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
     if token and _contains_text(frozen, token):
         raise LifecycleError(
             "配置参数/策略选择/sidecar 命令包含凭证内容，拒绝写入运行状态或启动")
+    requested_identity = strategy_identity(selection, strategy_params)
+    requested_source = requested_identity.get("source_identity")
+    if not isinstance(requested_source, dict):
+        requested_source = strategy_source_identity(selection)
     run_id = secrets.token_hex(16)
     nonce = secrets.token_hex(24)
     lpath = log_path(account_id, run_id)
@@ -1195,6 +1342,116 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                 payload["existing_run"] = True
                 payload["already_running"] = True
                 effective = info["effective_state"]
+                existing_identity = _record_identity(record)
+                same_strategy = (
+                    existing_identity["local_strategy_id"]
+                    == requested_identity["local_strategy_id"]
+                    and existing_identity["strategy_params_hash"]
+                    == requested_identity["strategy_params_hash"])
+                existing_frozen = (record.get("frozen")
+                                   if isinstance(record.get("frozen"), dict) else {})
+                existing_cfg = (existing_frozen.get("config")
+                                if isinstance(existing_frozen.get("config"), dict)
+                                else {})
+                current_cfg = {
+                    "account_id": account_id,
+                    "strategy_id": str(getattr(cfg, "strategy_id", "") or ""),
+                    "endpoint": str(getattr(cfg, "endpoint", "") or ""),
+                    "sidecar_cmd": str(getattr(cfg, "sidecar_cmd", "") or ""),
+                }
+                config_keys = ("account_id", "strategy_id", "endpoint",
+                               "sidecar_cmd")
+                config_same = all(
+                    str(existing_cfg.get(key) or "") == str(current_cfg[key])
+                    for key in config_keys)
+                source_ok = True
+                source_mismatch = False
+                source_unverified = False
+                source_reason = ""
+                runtime_ref = (record.get("runtime_strategy_ref")
+                               if isinstance(record.get("runtime_strategy_ref"),
+                                             dict) else {})
+                runtime_snapshot_id = str(runtime_ref.get("snapshot_id") or "")
+                runtime_files = runtime_ref.get("files")
+                runtime_files_hash = ""
+                if isinstance(runtime_files, dict) and runtime_files:
+                    try:
+                        runtime_files_hash = hashlib.sha256(json.dumps(
+                            runtime_files, ensure_ascii=False, sort_keys=True,
+                            separators=(",", ":"), allow_nan=False
+                        ).encode("utf-8")).hexdigest()[:16]
+                    except (TypeError, ValueError):
+                        runtime_files_hash = ""
+                if requested_source.get("source_kind") == "user":
+                    current_files_hash = str(
+                        requested_source.get("source_files_hash") or "")
+                    if not requested_source.get("verifiable"):
+                        source_ok = False
+                        source_unverified = True
+                        source_reason = str(requested_source.get("reason")
+                                            or "source_identity_unavailable")
+                    elif not runtime_snapshot_id:
+                        source_ok = False
+                        source_unverified = True
+                        source_reason = "runtime_snapshot_missing"
+                    elif (runtime_snapshot_id
+                          != str(requested_source.get("source_snapshot_id") or "")):
+                        if (runtime_files_hash and current_files_hash
+                                and runtime_files_hash == current_files_hash):
+                            # 源码文件一致，仅有效参数/快照摘要不同：由参数身份报
+                            # strategy_mismatch，不误报源码变化
+                            source_reason = "params_or_snapshot_variant"
+                        else:
+                            source_ok = False
+                            source_mismatch = True
+                            source_reason = "source_snapshot_changed"
+                    else:
+                        verified, verify_reason = verify_user_source_snapshot(
+                            selection, runtime_snapshot_id)
+                        if not verified:
+                            source_ok = False
+                            source_unverified = True
+                            source_reason = verify_reason or "snapshot_unverifiable"
+                if not same_strategy or not config_same or not source_ok:
+                    payload["ok"] = False
+                    payload["ready"] = False
+                    payload["strategy_mismatch"] = not same_strategy
+                    payload["config_mismatch"] = not config_same
+                    payload["source_mismatch"] = source_mismatch
+                    payload["source_unverified"] = source_unverified
+                    payload["existing_strategy_id"] = existing_identity[
+                        "local_strategy_id"]
+                    payload["existing_params_hash"] = existing_identity[
+                        "strategy_params_hash"]
+                    payload["requested_strategy_id"] = requested_identity[
+                        "local_strategy_id"]
+                    payload["requested_params_hash"] = requested_identity[
+                        "strategy_params_hash"]
+                    payload["existing_jimeng_strategy_id"] = str(
+                        existing_cfg.get("strategy_id") or "")
+                    payload["requested_jimeng_strategy_id"] = current_cfg[
+                        "strategy_id"]
+                    payload["existing_runtime_snapshot_id"] = runtime_snapshot_id
+                    payload["current_source_snapshot_id"] = str(
+                        requested_source.get("source_snapshot_id") or "")
+                    payload["source_reason"] = source_reason
+                    if not same_strategy:
+                        payload["message"] = (
+                            "同账户已有不同策略/参数的运行实例，未新开进程；旧实例未生效新策略")
+                    elif not config_same:
+                        payload["message"] = (
+                            "同账户已有运行实例但掘金策略 ID/终端/配置不一致，"
+                            "未新开进程；旧实例未生效新配置")
+                    elif source_mismatch:
+                        payload["message"] = (
+                            "已有运行实例仍运行旧版 user 策略源码快照，当前 workspace "
+                            "源码/冻结版本已变化；未自动替换，旧实例未生效新代码")
+                    else:
+                        payload["message"] = (
+                            "已有运行实例仍在运行，但无法核验其冻结源码快照与当前源码一致"
+                            "（旧实例继续使用启动时版本，未自动替换）")
+                    payload["error"] = payload["message"]
+                    return payload
                 if (effective == "running" and info["ready"]
                         and record.get("ready") and not info["stop_requested"]):
                     payload["ok"] = True
@@ -1293,6 +1550,10 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
             "error": "",
             "stage": "reserved",
             "cycles": 0,
+            "local_strategy_id": requested_identity["local_strategy_id"],
+            "strategy_params_hash": requested_identity["strategy_params_hash"],
+            "source_identity": requested_source,
+            "jimeng_strategy_id": str(getattr(cfg, "strategy_id", "") or ""),
             "frozen": frozen,
         }
         _atomic_write_json(record_path(account_id), record)
@@ -1786,7 +2047,9 @@ def stop_account(account_id: str | None, *, timeout: float = STOP_TIMEOUT,
 def begin_foreground(account_id: str, *, poll_seconds: int,
                      trade_date: str,
                      selection: Mapping[str, Any] | None = None,
-                     secret_token: str = "") -> ActiveRun:
+                     strategy_params: Mapping[str, Any] | None = None,
+                     secret_token: str = "",
+                     account_config: Any = None) -> ActiveRun:
     """为常驻前台 run 创建生命周期记录（在已持有账户交易锁后调用）。
 
     绝不覆盖活跃 managed 预留/停止控制损坏记录；新运行持有专属租约。
@@ -1795,8 +2058,16 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
     nonce = secrets.token_hex(24)
     lpath = ""
     selection_snapshot = dict(selection) if selection is not None else None
-    if secret_token and _contains_text(selection_snapshot, secret_token):
+    if secret_token and _contains_text(
+            {"selection": selection_snapshot,
+             "strategy_params": dict(strategy_params) if strategy_params else None},
+            secret_token):
         raise LifecycleError("策略选择包含凭证内容，拒绝写入运行状态或启动前台运行")
+    ident = strategy_identity(selection, dict(strategy_params)
+                               if strategy_params else None)
+    source_identity = ident.get("source_identity")
+    if not isinstance(source_identity, dict):
+        source_identity = strategy_source_identity(selection)
     lease = RunLease(account_id, run_id)
     try:
         with _control_lock(account_id, timeout=5.0):
@@ -1856,10 +2127,21 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
                 "error": "",
                 "stage": "foreground_starting",
                 "cycles": 0,
+                "local_strategy_id": ident["local_strategy_id"],
+                "strategy_params_hash": ident["strategy_params_hash"],
+                "source_identity": source_identity,
+                "jimeng_strategy_id": "",
                 "frozen": {
                     "poll_seconds": int(poll_seconds),
                     "selection": selection_snapshot,
-                    "config": {"account_id": account_id},
+                    "strategy_params": (dict(strategy_params)
+                                        if strategy_params else None),
+                    "config": {
+                        "account_id": account_id,
+                        "strategy_id": str(getattr(account_config, "strategy_id", "") or ""),
+                        "endpoint": str(getattr(account_config, "endpoint", "") or ""),
+                        "sidecar_cmd": str(getattr(account_config, "sidecar_cmd", "") or ""),
+                    },
                     "trade_date": trade_date,
                 },
             }

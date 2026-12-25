@@ -75,11 +75,38 @@ def _respond(request_id, ok, result=None, error=None):
     sys.stdout.flush()
 
 
+def _simulation_evidence(account_id: str) -> dict:
+    mode = os.environ.get("DQ_FAKE_SIDECAR_EVIDENCE", "simulate")
+    if mode == "simulate":
+        return {"schema": 1, "account_id": account_id,
+                "source": "gm_account_channel", "account_type": "simulate",
+                "channel_type": "Type_Simulate", "channel_id": "chan-sim-1",
+                "reason": ""}
+    if mode == "live":
+        return {"schema": 1, "account_id": account_id,
+                "source": "gm_account_channel", "account_type": "live",
+                "channel_type": "Type_Live", "channel_id": "chan-live-1",
+                "reason": ""}
+    if mode == "mismatch":
+        return {"schema": 1, "account_id": "other-account",
+                "source": "gm_account_channel", "account_type": "simulate",
+                "channel_type": "Type_Simulate", "channel_id": "chan-sim-1",
+                "reason": ""}
+    return {"schema": 1, "account_id": account_id,
+            "source": "unverified", "account_type": "unverified",
+            "channel_type": "unknown", "channel_id": "",
+            "reason": "fake_unverified"}
+
+
 def _handle(request_id, method, params, account_id, logged_in):
     if method == "hello":
         if MODE == "sdk_missing":
             return {"protocol": 1, "sdk_available": False, "detail": "fake sdk missing"}
-        return {"protocol": 1, "sdk_available": True, "gm_version": "fake-3.0.194"}
+        if MODE == "old_sidecar":
+            return {"protocol": 1, "sdk_available": True, "gm_version": "fake-3.0.194"}
+        return {"protocol": 1, "sdk_available": True, "gm_version": "fake-3.0.194",
+                "capabilities": ["simulation_evidence_v1", "trading_dates_v1",
+                                 "execution_reports_v1"]}
     if method == "login":
         if MODE == "bad_login":
             raise FakeError("login_failed", "模拟账户登录失败")
@@ -90,7 +117,10 @@ def _handle(request_id, method, params, account_id, logged_in):
             raise FakeError("bad_request", "缺少登录参数")
         account_id = str(params["account_id"])
         return {"account_id": account_id, "accounts": [account_id],
-                "cash": _cash(account_id)}
+                "cash": _cash(account_id),
+                "simulation_evidence": _simulation_evidence(account_id),
+                "capabilities": ["simulation_evidence_v1", "trading_dates_v1",
+                                 "execution_reports_v1"]}
     if method == "shutdown":
         return {"stopped": True}
     if not logged_in:
@@ -103,7 +133,21 @@ def _handle(request_id, method, params, account_id, logged_in):
         return {"orders": list(STATE["orders"])}
     if method == "get_execution_reports":
         return {"execution_reports": list(STATE["exec_reports"])}
+    if method == "get_trading_dates":
+        if MODE == "calendar_error":
+            raise FakeError("broker_error", "交易日历查询失败")
+        raw = os.environ.get("DQ_FAKE_SIDECAR_TRADING_DATES")
+        if raw is not None:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = []
+            return {"dates": data if isinstance(data, list) else []}
+        return {"dates": []}
     if method == "order_volume":
+        evidence = _simulation_evidence(account_id)
+        if evidence.get("account_type") != "simulate":
+            raise FakeError("simulation_unverified", "账户仿真证据未验证，拒绝发送委托")
         if MODE == "empty":
             return {"orders": []}
         STATE["seq"] += 1

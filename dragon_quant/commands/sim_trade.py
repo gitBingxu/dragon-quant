@@ -57,13 +57,39 @@ def _print_lifecycle_human(payload: dict) -> None:
     account = payload.get("account_id") or "—"
     print(f"模拟交易状态：{state}（账户 {account}）")
     for key, label in (("run_id", "run_id"), ("pid", "pid"),
-                       ("trade_date", "交易日"), ("ready", "就绪"),
+                       ("trade_date", "交易日"),
+                       ("process_ready", "进程就绪"),
+                       ("business_status", "业务状态"),
+                       ("tradable", "可交易"),
+                       ("buy_allowed", "允许买入"),
+                       ("sell_allowed", "允许卖出"),
+                       ("local_strategy_id", "本地策略"),
+                       ("strategy_params_hash", "参数指纹"),
+                       ("jimeng_strategy_id", "掘金策略ID"),
                        ("stop_requested", "停止请求"),
+                       ("pending_stop", "停止处理中"),
                        ("last_update", "最近更新"),
                        ("log_path", "日志路径"), ("error", "错误")):
         value = payload.get(key)
-        if value not in (None, "", False) or key in ("ready", "stop_requested"):
+        if value not in (None, "", False) or key in (
+                "process_ready", "stop_requested", "pending_stop"):
             print(f"  {label}: {value}")
+    business = payload.get("business") or {}
+    warnings = business.get("warnings") or {}
+    if warnings.get("missing_prerequisites"):
+        print("  缺失/前置: " + ", ".join(
+            str(x) for x in warnings["missing_prerequisites"]))
+    if warnings.get("overnight_positions"):
+        print("  隔夜持仓提醒: " + ", ".join(
+            f"{x.get('code')}x{x.get('qty')}"
+            for x in warnings["overnight_positions"]))
+    if warnings.get("inflight_orders"):
+        print("  在途委托提醒: " + ", ".join(
+            f"{x.get('code')}/{x.get('side')}/{x.get('status')}"
+            for x in warnings["inflight_orders"]))
+    if warnings.get("anomalies"):
+        print("  异常: " + ", ".join(
+            str(x) for x in warnings["anomalies"][:5]))
     if payload.get("message"):
         print(f"  说明: {payload['message']}")
     tail = payload.get("log_tail") or []
@@ -118,6 +144,9 @@ def _handle_start(args, as_json: bool) -> None:
             print("⏳ 模拟交易启动等待超时，尚未就绪（未报告 running）："
                   f"{payload.get('error') or '请用 status/stop 确认清理'}",
                   file=sys.stderr)
+        elif payload.get("strategy_mismatch"):
+            print(f"⏸ 同账户已有不同策略/参数的运行实例（未新开进程）："
+                  f"{payload.get('error') or '旧实例未生效新策略'}", file=sys.stderr)
         elif payload.get("already_running"):
             print(f"⏳ 同账户已有未就绪/停止中的运行实例（state={payload.get('state')}）："
                   f"{payload.get('error') or '未新开进程'}", file=sys.stderr)
@@ -188,10 +217,16 @@ def _handle_stop(args, as_json: bool) -> None:
 
 
 def _handle_check(args, as_json: bool) -> None:
+    from dragon_quant.commands import _shared
     from dragon_quant.sim_trade import main as sim_main
 
     try:
-        payload = sim_main.run_check()
+        strategy_params = _shared.load_strategy_params(
+            getattr(args, "config", None))
+        payload = sim_main.run_check(
+            workspace=getattr(args, "workspace", None),
+            strategy=getattr(args, "strategy", None),
+            strategy_params=strategy_params)
     except (ValueError, sim_main.SimConfigError, sim_main.BrokerError,
             sim_main.SimTradeBusy) as exc:
         message = sim_main.lifecycle.redact_text(str(exc))
@@ -201,9 +236,15 @@ def _handle_check(args, as_json: bool) -> None:
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
     else:
         if payload.get("ok"):
+            ev = payload.get("simulation_evidence") or {}
             print(f"✅ 模拟账户只读验证通过：账户 {payload.get('account_id')} "
                   f"持仓 {payload.get('positions_count', 0)} "
-                  f"委托 {payload.get('orders_count', 0)}")
+                  f"委托 {payload.get('orders_count', 0)} "
+                  f"仿真来源 {ev.get('source') or '—'}")
+            if payload.get("local_strategy_id"):
+                print(f"  本地策略 {payload.get('local_strategy_id')}"
+                      f" 参数指纹 {payload.get('strategy_params_hash') or '—'}"
+                      f" 掘金策略ID {payload.get('jimeng_strategy_id') or '—'}")
         else:
             print(f"⏸ 模拟账户验证未通过：{payload.get('error') or '未知错误'}",
                   file=sys.stderr)
@@ -219,6 +260,9 @@ def _handle_run(args, services, as_json: bool) -> None:
     )
 
     try:
+        if getattr(args, "token", None) is not None:
+            raise ValueError(
+                "不接受 --token 参数（凭证不应进入 argv/历史）；请使用 config set --token-stdin")
         selection = _resolve_selection(getattr(args, "workspace", None),
                                        getattr(args, "strategy", None))
         strategy_params = _shared.load_strategy_params(getattr(args, "config", None))
@@ -272,6 +316,9 @@ def _handle_recover(args, as_json: bool) -> None:
         "sidecar_cmd": getattr(args, "sidecar_cmd", None),
     }
     try:
+        if getattr(args, "token", None) is not None:
+            raise ValueError(
+                "不接受 --token 参数（凭证不应进入 argv/历史）；请使用 config set --token-stdin")
         run_recover(
             order_id=int(args.order_id),
             broker_order_id=getattr(args, "broker_order_id", None),
@@ -338,11 +385,17 @@ def _config_set(args, sim_main) -> dict:
     }
     token = getattr(args, "token", None)
     token_stdin = bool(getattr(args, "token_stdin", False))
-    if token is not None and token_stdin:
-        raise ValueError("--token 与 --token-stdin 不能同时使用")
+    if token is not None:
+        raise ValueError(
+            "不接受 --token 参数（凭证不应进入 argv/历史）；请使用 --token-stdin 或交互终端无回显输入")
     if token_stdin:
-        line = sys.stdin.readline()
-        token = line.strip()
+        try:
+            if sys.stdin.isatty():
+                token = getpass.getpass("token: ").strip()
+            else:
+                token = sys.stdin.readline().strip()
+        except EOFError as exc:
+            raise ValueError("--token-stdin 未从 stdin 读到 token") from exc
         if not token:
             raise ValueError("--token-stdin 未从 stdin 读到 token")
     elif token is None and sys.stdin.isatty():
@@ -353,11 +406,11 @@ def _config_set(args, sim_main) -> dict:
         updates["token"] = token
     effective = {k: v for k, v in updates.items() if v is not None}
     if not effective:
-        raise ValueError("没有提供任何配置字段（可用: --account-id/--token/--token-stdin/"
+        raise ValueError("没有提供任何配置字段（可用: --account-id/--token-stdin/"
                          "--strategy-id/--endpoint/--sidecar-cmd）")
     existing = sim_main.load_config(env={})
     if not updates.get("token") and not existing.token:
-        raise ValueError("缺少 token：请用 --token 或 --token-stdin（或交互终端输入）")
+        raise ValueError("缺少 token：请用 --token-stdin（或交互终端无回显输入）")
     path, _saved = sim_main.save_config(updates)
     return sim_main.show_config(env={}, path=path)
 
@@ -378,12 +431,6 @@ def _print_config_lines(payload: dict) -> None:
 
 
 def _resolve_selection(workspace, strategy_name):
-    from dragon_quant.workspace.config import resolve_workspace_path
+    from dragon_quant.sim_trade import main as sim_main
 
-    looks_like_id = bool(strategy_name and ":" in strategy_name)
-    if not (workspace or looks_like_id or resolve_workspace_path(None) is not None):
-        return None
-    from dragon_quant.workspace.main import resolve_selection
-
-    return resolve_selection(explicit_workspace=workspace,
-                             explicit_strategy_id=strategy_name)
+    return sim_main.resolve_sim_selection(workspace, strategy_name)

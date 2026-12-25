@@ -214,6 +214,25 @@ def test_sidecar_client_error_modes(monkeypatch):
     _patch_env(monkeypatch, DQ_FAKE_SIDECAR_MODE="normal")
 
 
+def test_sidecar_outdated_capabilities_and_trading_dates(monkeypatch):
+    _patch_env(monkeypatch, DQ_FAKE_SIDECAR_MODE="old_sidecar",
+               DQ_FAKE_SIDECAR_LOG=None)
+    with pytest.raises(BrokerError) as excinfo:
+        JimengSidecarBroker(_cfg()).connect()
+    assert excinfo.value.code == "sidecar_outdated"
+    assert "simulation_evidence_v1" in excinfo.value.message
+    _patch_env(monkeypatch, DQ_FAKE_SIDECAR_MODE="normal",
+               DQ_FAKE_SIDECAR_TRADING_DATES='["2026-09-07"]')
+    with JimengSidecarBroker(_cfg()) as broker:
+        assert broker.get_simulation_evidence()["account_type"] == "simulate"
+        assert broker.get_trading_dates("2026-09-07", "2026-09-07") == ["2026-09-07"]
+    _patch_env(monkeypatch, DQ_FAKE_SIDECAR_TRADING_DATES=None)
+    _patch_env(monkeypatch, DQ_FAKE_SIDECAR_EVIDENCE="unverified")
+    with JimengSidecarBroker(_cfg()) as broker:
+        assert broker.get_simulation_evidence()["account_type"] == "unverified"
+    _patch_env(monkeypatch, DQ_FAKE_SIDECAR_EVIDENCE=None)
+
+
 def test_sidecar_client_rejects_missing_command():
     cfg = _cfg(sidecar_cmd="/nonexistent/dq-sidecar-binary")
     with pytest.raises(BrokerError) as excinfo:
@@ -304,6 +323,11 @@ def test_run_recover_confirm_not_sent_requires_config_and_audits(monkeypatch):
         qty=100, ref_price=10.0, account_id="acct-0001")
     sim_storage.update_order(oid, submitted_at="2026-09-07T09:31:00", status="unknown")
     class EmptyBroker:
+        def get_simulation_evidence(self):
+            return {"schema": 1, "account_id": "acct-0001",
+                    "source": "gm_account_channel", "account_type": "simulate",
+                    "channel_type": "Type_Simulate", "channel_id": "chan-sim",
+                    "reason": ""}
         def connect(self): pass
         def close(self): pass
         def get_cash(self):
@@ -415,6 +439,11 @@ def test_sidecar_script_with_fake_gm_runs_main_loop_and_serves_rpc(monkeypatch, 
         assert broker.get_positions() == []
         assert broker.get_orders() == []
         assert broker.get_execution_reports() == []
-        sent = broker.order_volume(symbol="SHSE.600001", volume=100, side="BUY",
-                                   position_effect="open")
-        assert sent[0]["cl_ord_id"] == "c1" and sent[0]["status"] == 1
+        sent = None
+        with pytest.raises(BrokerError) as excinfo:
+            broker.order_volume(symbol="SHSE.600001", volume=100, side="BUY",
+                                position_effect="open")
+        assert excinfo.value.code == "simulation_unverified"
+        evidence = broker.get_simulation_evidence()
+        assert evidence["account_type"] == "unverified"
+        assert evidence["reason"] == "sdk_no_trusted_channel_type_api"

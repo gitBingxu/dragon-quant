@@ -23,10 +23,14 @@ def _log(method: str, params: dict, ok: bool, id_):
     path = os.environ.get("DQ_FAKE_SIDECAR_LOG")
     if not path:
         return
+    safe_params = dict(params or {})
+    if "token" in safe_params:
+        safe_params["token"] = "***REDACTED***"
     try:
         with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"method": method, "params": params, "ok": ok,
-                                     "id": id_}, ensure_ascii=False) + "\n")
+            handle.write(json.dumps({"method": method, "params": safe_params,
+                                     "ok": ok, "id": id_},
+                                    ensure_ascii=False) + "\n")
     except OSError:
         pass
 

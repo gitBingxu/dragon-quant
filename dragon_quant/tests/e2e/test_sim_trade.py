@@ -25,8 +25,8 @@ def test_st1_help_lists_run_and_config_actions():
     with sandbox("sim-st1", now=ST_OPEN) as box:
         top = run_cli(box, ["sim-trade", "-h"])
         assert top.returncode == 0, top.stderr
-        assert "run" in top.stdout and "config" in top.stdout
-        assert "recover" in top.stdout
+        for action in ("start", "status", "stop", "check", "run", "config", "recover"):
+            assert action in top.stdout
         run_help = run_cli(box, ["sim-trade", "run", "-h"])
         assert run_help.returncode == 0, run_help.stderr
         for flag in ("--once", "--dry-run", "--poll-seconds", "--sidecar-cmd"):
@@ -38,6 +38,85 @@ def test_st1_help_lists_run_and_config_actions():
         assert rec_help.returncode == 0, rec_help.stderr
         for flag in ("--order-id", "--broker-order-id", "--confirm-not-sent"):
             assert flag in rec_help.stdout
+
+
+def _relative_tree(root):
+    if not root.exists():
+        return []
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+
+
+def test_st9_lifecycle_leaf_help_exposes_documented_flags():
+    with sandbox("sim-st9", now=ST_OPEN) as box:
+        expected = {
+            "start": ("--workspace", "--strategy", "--config",
+                      "--poll-seconds", "--json"),
+            "status": ("--account-id", "--json"),
+            "stop": ("--account-id", "--json"),
+            "check": ("--json",),
+        }
+        for action, flags in expected.items():
+            result = run_cli(box, ["sim-trade", action, "-h"])
+            assert result.returncode == 0, result.stderr
+            for flag in flags:
+                assert flag in result.stdout, (action, flag)
+
+
+def test_st10_status_stop_check_missing_config_readonly_and_closed_start():
+    with sandbox("sim-st10", now=ST_OPEN) as box:
+        before = _relative_tree(box.data_dir)
+        status = run_cli(box, ["sim-trade", "status", "--json"])
+        assert status.returncode == 0, status.stderr
+        payload = json.loads(status.stdout)
+        assert payload["ok"] is True and payload["configured"] is False
+        assert payload["state"] == "unconfigured"
+        assert _relative_tree(box.data_dir) == before
+
+        status2 = run_cli(box, ["sim-trade", "status",
+                                "--account-id", "acct-e2e-missing", "--json"])
+        assert status2.returncode == 0, status2.stderr
+        payload2 = json.loads(status2.stdout)
+        assert payload2["state"] == "stopped" and payload2["exists"] is False
+        assert _relative_tree(box.data_dir) == before
+
+        stopped = run_cli(box, ["sim-trade", "stop", "--json"])
+        assert stopped.returncode == 0, stopped.stderr
+        stop_payload = json.loads(stopped.stdout)
+        assert stop_payload["ok"] is True
+        assert stop_payload["state"] == "unconfigured"
+        assert _relative_tree(box.data_dir) == before
+
+        start_missing = run_cli(box, ["sim-trade", "start", "--json"])
+        assert start_missing.returncode == 1
+        assert json.loads(start_missing.stdout)["ok"] is False
+        assert "缺少模拟账户配置" in start_missing.stdout
+        assert _relative_tree(box.data_dir) == before
+
+        check_missing = run_cli(box, ["sim-trade", "check", "--json"])
+        assert check_missing.returncode == 1
+        check_payload = json.loads(check_missing.stdout)
+        assert check_payload["ok"] is False
+        assert "缺少模拟账户配置" in check_payload["error"]
+        assert _relative_tree(box.data_dir) == before
+
+    with sandbox("sim-st10-closed", now="2026-09-07T15:10:00+08:00") as box:
+        saved = run_cli(box, [
+            "sim-trade", "config", "set",
+            "--account-id", "acct-e2e-closed",
+            "--token", "tok-secret-1234",
+            "--strategy-id", "strat-1",
+            "--endpoint", "127.0.0.1:7001", "--json",
+        ])
+        assert saved.returncode == 0, saved.stderr
+        before = _relative_tree(box.data_dir)
+        closed = run_cli(box, ["sim-trade", "start", "--json"])
+        assert closed.returncode == 1
+        payload = json.loads(closed.stdout)
+        assert payload["ok"] is False
+        assert "已收盘" in payload["error"] or "收盘" in payload["error"]
+        assert "tok-secret-1234" not in closed.stdout
+        assert _relative_tree(box.data_dir) == before
+
 
 
 def test_st2_once_dry_run_json_persists_signal_and_plans_open_buy():

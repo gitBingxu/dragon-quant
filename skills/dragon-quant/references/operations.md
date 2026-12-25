@@ -28,7 +28,7 @@
 5. 用户要求竞价报告时按 `references/reports.md` 固定四段交付；独立盘前预案仍用 `references/premarket.md`。**09:30 后运行仍读取/采集 09:25 终态**，正常生成竞价强度报告，标注实际运行时点与缓存状态。`auction --json` 后必须对同 T 执行 T0 `premarket --date T --json` 做冻结计划 join 与血缘校验（见 `references/reports.md`）；不另跑 `prep`、不强制重采、不触发因子构建。
 6. 只有用户明确提出“竞价因子入库 / 每日量化入库”时，才继续构建 auction 组；单能力 `auction` 到报告结束。
 
-## 十一类 workflow
+## 十二类 workflow
 
 ### 1. 个股行情
 
@@ -107,6 +107,12 @@
 2. 用户因子构建需要该日本地源数据（scan/prep/auction/vpa/fin）；`missing_source` 不是 0。策略回测需要本地行情/缓存与候选池。
 3. 只在用户明确要求时 `strategy use` 持久切换，并用 `strategy current` 核对；研究/实验成功不自动推广。
 4. 本机 Web 策略页默认可用；`dashboard --no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 显式关闭（优先于启用开关），`--workspace-writes` / `DQ_DASHBOARD_WORKSPACE_WRITES=1` 保持兼容。
+
+### 11. 自动模拟交易管理
+
+1. 只面向已明确的仿真账户；先 `sim-trade status --json` 或 `config show --json` 核对账户/当前状态，再按 `references/sim-trade.md` 执行 `start/stop/config set/check`。
+2. 用户明确说“开启/关闭/配置”即授权对应 T1，不重复确认；不跨日自动重启，不在回测/分析/复盘里隐式 `start`；不开放实盘、手工下单、清配置或恢复。
+3. `check` 是 T0 但可能长时间连接；`status` 只读、无需 token（只解析 account_id，不校验/输出 token 值）；`stop` 仅在精确目标终态且锁/专属租约释放、`verified_stopped=true` 时报已停止，未完成/目标异常如实报 `stopping` pending 并保留已有委托/持仓。
 
 ## UI 生命周期
 

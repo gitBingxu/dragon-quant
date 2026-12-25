@@ -28,14 +28,14 @@ from dragon_quant.review_account.live_trade.live_engine import (
     prepare_live_inputs,
 )
 from dragon_quant.review_account.market import at, bar_times
-from dragon_quant.sim_trade import ledger, storage
+from dragon_quant.sim_trade import ledger, lifecycle, storage
 from dragon_quant.sim_trade.broker import (
     BrokerError, gm_symbol, normalize_cash, normalize_exec, normalize_order,
     normalize_position,
 )
 from dragon_quant.sim_trade.config import (
-    SimConfigError, SimAccountConfig, clear_config, load_config, save_config,
-    show_config, validate_for_run,
+    SimConfigError, SimAccountConfig, clear_config, load_account_identity,
+    load_config, save_config, show_config, validate_for_run,
 )
 from dragon_quant.sim_trade.jimeng import JimengSidecarBroker
 from dragon_quant.sim_trade.loop import SHANGHAI, in_session, session_phase
@@ -43,7 +43,8 @@ from dragon_quant.sim_trade.loop import SHANGHAI, in_session, session_phase
 # 兼容 commands/sim_trade.py 的导入面
 __all__ = [
     "BrokerError", "SimConfigError", "SimTradeBusy", "run_sim_trade",
-    "run_recover", "load_config", "save_config", "clear_config", "show_config",
+    "run_recover", "run_check", "load_account_identity", "load_config",
+    "save_config", "clear_config", "show_config",
 ]
 
 _STATUS_LABEL = {
@@ -74,7 +75,49 @@ _SKIP_LABEL = {
     "cum_inout_unavailable_after_known": "净流入变化无法核验，风险门禁阻断新买",
     "reconciliation_block": "账实差异/未解决事项，暂停新增买入",
     "auction_unavailable": "竞价数据失败/未验证，阻止该标的新买",
+    "stop_requested": "收到协作停止请求，未发送新委托",
 }
+
+def _stop_requested(session) -> bool:
+    lifecycle = getattr(session, "lifecycle", None)
+    if lifecycle is None:
+        return False
+    try:
+        return bool(lifecycle.stop_requested())
+    except Exception as exc:  # noqa: BLE001
+        try:
+            reason = f"生命周期控制异常：{type(exc).__name__}"
+            if not getattr(lifecycle, "control_lost_reason", ""):
+                lifecycle.control_lost_reason = reason
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+def _safe_runtime_error(exc, session=None) -> str:
+    from dragon_quant.sim_trade.lifecycle import redact_text
+    cfg = getattr(session, "account_cfg", None) if session is not None else None
+    token = getattr(cfg, "token", "") if cfg is not None else ""
+    return redact_text(str(exc), [token] if token else [])[:500]
+
+
+def _sleep_interruptible(wait: float, sleep_fn, session, *,
+                         custom_sleep: bool) -> None:
+    """等待下一分钟槽；生产休眠分段以便及时观察协作停止标记。"""
+    try:
+        total = float(wait)
+    except (TypeError, ValueError):
+        total = 0.0
+    if custom_sleep or getattr(session, "lifecycle", None) is None or total <= 0:
+        sleep_fn(wait)
+        return
+    deadline = time.monotonic() + total
+    while True:
+        if _stop_requested(session):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        sleep_fn(min(0.2, remaining))
 
 class SimTradeBusy(ValueError):
     """同一账户已有 sim-trade 实例在运行。"""
@@ -323,6 +366,8 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
     day = session.trade_day
     account_id = session.account_id
     for intent in intents:
+        if _stop_requested(session):
+            break
         code = intent.get("code", "")
         side = intent.get("side", "")
         qty = int(intent.get("qty") or 0)
@@ -367,6 +412,8 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 "local_skip_reason": skip, "filled_qty": 0,
             })
             continue
+        if _stop_requested(session):
+            break
         order_id, created = storage.create_order_if_absent(
             trade_date=day, decision_ts=decision_ts, code=code,
             name=intent.get("name", ""), symbol=symbol or "",
@@ -403,6 +450,13 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
         if effective_qty != qty:
             raw_decision["capped_by_cash"] = True
             raw_decision["requested_qty_original"] = qty
+        # 发单预检（最后一个停止门禁）：发现协作停止则本委托不进入券商 RPC
+        if _stop_requested(session):
+            storage.update_order(
+                order_id, status="skipped", local_skip_reason="stop_requested",
+                raw_json={"decision": raw_decision})
+            results.append(storage.get_order(order_id))
+            break
         # 落库后的最后一次新鲜时钟/窗口/账户校验（慢 I/O 后不沿用旧时点）
         final_now = _now(session.clock_obj)
         final_ms = int(final_now.timestamp() * 1000)
@@ -422,6 +476,13 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
             continue
         storage.update_order(
             order_id, submitted_at=_iso_now(final_now), raw_json={"decision": raw_decision})
+        if _stop_requested(session):
+            # 真正 broker.order_volume 前再次观察停止标记
+            storage.update_order(
+                order_id, status="skipped", local_skip_reason="stop_requested",
+                raw_json={"decision": raw_decision})
+            results.append(storage.get_order(order_id))
+            break
         try:
             sent = broker.order_volume(
                 symbol=symbol, volume=int(effective_qty), side=side,
@@ -536,7 +597,8 @@ class _Session:
     def __init__(self, *, cfg: SimAccountConfig | None, account_id: str,
                  strategy_cfg, runtime, resolver, data: LiveMarketData,
                  dry_run: bool, clock_obj, services, prep_fn, strategy_params,
-                 selection, out, as_json, explicit_initial_cash=None):
+                 selection, out, as_json, explicit_initial_cash=None,
+                 lifecycle=None):
         self.account_cfg = cfg
         self.account_id = account_id
         self.cfg = strategy_cfg
@@ -576,6 +638,7 @@ class _Session:
         self.once = False
         self.incomplete_reasons: list[str] = []
         self.tick_errors: list[dict] = []
+        self.lifecycle = lifecycle
 
 
 def _validate_trading_day(data: LiveMarketData, day: str) -> None:
@@ -682,7 +745,7 @@ def _run_prep_job(job: dict, day: str) -> None:
     session = job["session"]
     stop = job["stop"]
     try:
-        if stop.is_set():
+        if stop.is_set() or _stop_requested(session):
             result = _cancelled_prep_result("before_start")
         else:
             workspace_config = getattr(session.selection, "workspace", None)
@@ -694,7 +757,7 @@ def _run_prep_job(job: dict, day: str) -> None:
                 result = session.prep_fn(
                     day, services=session.services,
                     workspace_config=workspace_config)
-            if stop.is_set():
+            if stop.is_set() or _stop_requested(session):
                 result = _cancelled_prep_result("after_worker")
             elif not isinstance(result, dict):
                 result = {"ok": False, "buy_allowed": False,
@@ -739,6 +802,8 @@ def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
 
 def _maybe_prep(session, now: datetime) -> dict:
     if session.dry_run:
+        return _prep_status(session)
+    if _stop_requested(session):
         return _prep_status(session)
     if session.trade_day:
         _load_persisted_prep(session, session.trade_day)
@@ -945,7 +1010,6 @@ def _final_tick_payload(session, broker, now: datetime, *, force: bool = False) 
 
 def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dict:
     day = now.strftime("%Y-%m-%d")
-    time_str = now.strftime("%H:%M:%S")
     now_ms = int(now.timestamp() * 1000)
     if session.trade_day != day:
         _validate_trading_day(session.data, day)
@@ -955,6 +1019,7 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
         session.prep_persisted = False
         session.incomplete_reasons = []
         session.tick_errors = []
+    time_str = now.strftime("%H:%M:%S")
     result = {
         "type": "tick", "time": time_str, "trade_date": day, "as_of": now_ms,
         "dry_run": session.dry_run, "phase": session_phase(now),
@@ -967,6 +1032,12 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
     }
     if session.dry_run:
         session.trade_day = day
+    if _stop_requested(session):
+        result["stopped"] = True
+        result["prep"] = _prep_status(session)
+        result["buy_status"] = {"allowed": False, "block_reason": "stop_requested"}
+        session.last_result = result
+        return result
     # 1) 前置（后台非阻塞启动/收取；失败不阻断卖出）
     prep_status = _maybe_prep(session, now)
     result["prep"] = _prep_summary(prep_status)
@@ -1034,6 +1105,10 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
             + (result.get("diagnostics") or [])))
         return final_result
     # 4) 每分钟卖出（独立于买入/前置）
+    if _stop_requested(session):
+        result["stopped"] = True
+        session.last_result = result
+        return result
     sell_intents: list[dict] = []
     has_sell_intent = False
     if _can_eval_sell(time_str):
@@ -1093,6 +1168,11 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                 f"post_1457_peak_track_error: {type(exc).__name__}: {exc}")
     # 5) 买入阶段（后台 prep 结果收取 + 有效窗口内新鲜重验 + 实际发送）
     _poll_prep_job(session, wait_timeout=0.05)
+    if _stop_requested(session):
+        result["stopped"] = True
+        result["prep"] = _prep_summary(_prep_status(session))
+        session.last_result = result
+        return result
     prep_status = _prep_status(session)
     result["prep"] = _prep_summary(prep_status)
     now = _now(session.clock_obj)
@@ -1438,14 +1518,16 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                   sleep: Callable[[float], None] | None = None,
                   clock_obj=None,
                   max_iterations: int | None = None,
-                  data=None, prep_fn=None, broker_factory=None) -> dict:
+                  data=None, prep_fn=None, broker_factory=None,
+                  lifecycle=None, account_config=None) -> dict:
     """sim-trade 用例入口（run / --once / dry-run 共用同一 tick 策略门禁）。"""
     if int(poll_seconds) < 5:
         raise ValueError("--poll-seconds 不能小于 5")
     cfg_acc = None
     account_id = "dry-run"
     if not dry_run:
-        cfg_acc = load_config(env=env, overrides=cli_overrides)
+        cfg_acc = (account_config if account_config is not None
+                   else load_config(env=env, overrides=cli_overrides))
         validate_for_run(cfg_acc)
         account_id = cfg_acc.account_id
     if dry_run and selection is not None and getattr(
@@ -1466,7 +1548,8 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
         runtime=runtime, resolver=resolver, data=market_data, dry_run=dry_run,
         clock_obj=clock_obj, services=services, prep_fn=prep_fn,
         strategy_params=strategy_params, selection=selection, out=out,
-        as_json=as_json, explicit_initial_cash=explicit_initial_cash)
+        as_json=as_json, explicit_initial_cash=explicit_initial_cash,
+        lifecycle=lifecycle)
     errors: list[dict] = []
     session.once = bool(once)
     close_resolver = getattr(resolver, "close", None)
@@ -1496,6 +1579,7 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                     final_summary = _summary_payload(
                         session, day, "once", errors=errors)
                 finally:
+                    _close_prep_job(session)
                     if broker is not None:
                         broker.close()
                     if callable(close_resolver):
@@ -1525,6 +1609,7 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
 
     # 常驻循环
     sleep_fn_used = sleep_fn
+    custom_sleep = sleep is not None
     start_now = _now(clock_obj)
     start_day = start_now.strftime("%Y-%m-%d")
     if start_now.strftime("%H:%M:%S") >= "15:06:00":
@@ -1533,102 +1618,315 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
     broker = None
     lock = _lock_for(account_id) if not dry_run else _NullLock()
     last_slot = None
+    lifecycle_obj = lifecycle if not dry_run else None
+    stopped_by_user = False
+    control_lost = False
+    lifecycle_finish_failed = False
+    lifecycle_finish_error = ""
+    run_exc = None
+
+    def _observe_stop() -> bool:
+        nonlocal stopped_by_user, control_lost
+        if _stop_requested(session):
+            stopped_by_user = True
+            if lifecycle_obj is not None and getattr(
+                    lifecycle_obj, "control_lost_reason", ""):
+                control_lost = True
+            return True
+        return False
+
     try:
         with lock:
-            if not dry_run:
-                broker = broker_factory()
-                broker.connect()
-                try:
-                    session.last_snapshot = ledger.refresh_broker_state(
-                        account_id, start_day, broker,
-                        int(start_now.timestamp() * 1000))
-                except BrokerError as exc:
-                    if exc.code == "sidecar_exit":
-                        broker.close()
-                        raise
-                    session.refresh_error = f"{exc.code}: {exc.message}"
-            iterations = 0
-            while True:
-                now = _now(clock_obj)
-                day = now.strftime("%Y-%m-%d")
-                if day != start_day:
-                    break
-                time_str = now.strftime("%H:%M:%S")
-                if time_str >= "15:06:00":
-                    if not session.final_done and not dry_run:
-                        final_res = _final_tick_payload(
-                            session, broker, now, force=True)
+            session.trade_day = start_day
+            try:
+                if not dry_run and lifecycle_obj is None:
+                    from dragon_quant.sim_trade import lifecycle as lifecycle_mod
+                    selection_snapshot = (selection.to_dict()
+                                          if selection is not None else None)
+                    lifecycle_obj = lifecycle_mod.begin_foreground(
+                        account_id, poll_seconds=int(poll_seconds),
+                        trade_date=start_day,
+                        selection=selection_snapshot,
+                        secret_token=str(getattr(cfg_acc, "token", "") or ""))
+                    session.lifecycle = lifecycle_obj
+                if lifecycle_obj is not None and _observe_stop():
+                    pass
+                elif not dry_run:
+                    broker = broker_factory()
+                    broker.connect()
+                    if lifecycle_obj is not None and _observe_stop():
+                        pass
+                    else:
+                        try:
+                            session.last_snapshot = ledger.refresh_broker_state(
+                                account_id, start_day, broker,
+                                int(start_now.timestamp() * 1000))
+                        except BrokerError as exc:
+                            if exc.code == "sidecar_exit":
+                                raise
+                            session.refresh_error = f"{exc.code}: {exc.message}"
+                        identity_ok = bool(
+                            session.last_snapshot is not None
+                            and session.last_snapshot.get("identity_ok", True)
+                            is not False)
+                        if lifecycle_obj is not None:
+                            if (lifecycle_obj.owner_kind == "managed"
+                                    and (session.refresh_error or not identity_ok)):
+                                detail = (session.refresh_error
+                                          or (session.last_snapshot or {}).get(
+                                              "identity_error")
+                                          or "account_identity_unverified")
+                                raise ValueError(
+                                    f"账户身份/券商校验失败：{detail}")
+                            if _observe_stop():
+                                pass
+                            else:
+                                marked = lifecycle_obj.mark_running(
+                                    trade_date=start_day,
+                                    ready=bool(identity_ok
+                                               and not session.refresh_error),
+                                    strategy_id=(str(getattr(selection,
+                                                             "strategy_id", ""))
+                                                 if selection is not None else ""))
+                                if not marked:
+                                    if _observe_stop():
+                                        pass
+                                    elif getattr(lifecycle_obj,
+                                                 "control_lost_reason", ""):
+                                        control_lost = True
+                                    elif lifecycle_obj.owner_kind == "managed":
+                                        raise ValueError(
+                                            "运行记录已失效或被停止，拒绝继续交易")
+                if not stopped_by_user and not control_lost:
+                    iterations = 0
+                    while True:
+                        if _observe_stop():
+                            break
+                        now = _now(clock_obj)
+                        day = now.strftime("%Y-%m-%d")
+                        if day != start_day:
+                            break
+                        time_str = now.strftime("%H:%M:%S")
+                        if time_str >= "15:06:00":
+                            if not session.final_done and not dry_run:
+                                final_res = _final_tick_payload(
+                                    session, broker, now, force=True)
+                                if as_json:
+                                    _emit_json_line(out, {"type": "cycle", **final_res})
+                                else:
+                                    _print_cycle(final_res, session, out)
+                            break
+                        slot = now.replace(second=0, microsecond=0)
+                        if last_slot is not None and slot <= last_slot:
+                            next_slot = slot + timedelta(minutes=1)
+                            wait = max(0.01, (next_slot - now).total_seconds())
+                            if poll_seconds:
+                                wait = min(wait, float(poll_seconds))
+                            before = _now(clock_obj)
+                            _sleep_interruptible(
+                                wait, sleep_fn_used, session,
+                                custom_sleep=custom_sleep)
+                            if _observe_stop():
+                                break
+                            after = _now(clock_obj)
+                            if after <= before:
+                                break
+                            continue
+                        final = time_str >= "15:00:00"
+                        try:
+                            result = _execute_tick(session, broker, now, final=final)
+                        except BrokerError as exc:
+                            if exc.code == "sidecar_exit":
+                                raise
+                            errors.append({"time": time_str,
+                                           "error": _safe_runtime_error(exc, session)})
+                            result = {"type": "tick", "time": time_str,
+                                      "trade_date": day, "as_of": int(
+                                          now.timestamp() * 1000),
+                                      "phase": session_phase(now),
+                                      "diagnostics": [_safe_runtime_error(exc, session)],
+                                      "errors": [{"error": _safe_runtime_error(exc, session)}],
+                                      "orders": [], "planned_orders": [],
+                                      "buys": [], "sells": [], "reconciliation": []}
+                        iterations += 1
+                        last_slot = slot
                         if as_json:
-                            _emit_json_line(out, {"type": "cycle", **final_res})
+                            _emit_json_line(out, {"type": "cycle", **result})
                         else:
-                            _print_cycle(final_res, session, out)
-                    break
-                slot = now.replace(second=0, microsecond=0)
-                if last_slot is not None and slot <= last_slot:
-                    next_slot = slot + timedelta(minutes=1)
-                    wait = max(0.01, (next_slot - now).total_seconds())
-                    if poll_seconds:
-                        wait = min(wait, float(poll_seconds))
-                    before = _now(clock_obj)
-                    sleep_fn_used(wait)
-                    after = _now(clock_obj)
-                    if after <= before:
-                        break
-                    continue
-                final = time_str >= "15:00:00"
+                            _print_cycle(result, session, out)
+                        if _observe_stop():
+                            break
+                        if result.get("stopped"):
+                            stopped_by_user = True
+                            if lifecycle_obj is not None and getattr(
+                                    lifecycle_obj, "control_lost_reason", ""):
+                                control_lost = True
+                            break
+                        if result.get("final") and session.final_done:
+                            break
+                        if max_iterations is not None and iterations >= max_iterations:
+                            break
+                        fresh = _now(clock_obj)
+                        if fresh.strftime("%Y-%m-%d") != start_day:
+                            break
+                        next_slot = slot + timedelta(minutes=1)
+                        if fresh >= next_slot:
+                            # 上一轮工作超过整分钟：立即处理当前新鲜分钟槽（不补旧槽）
+                            continue
+                        wait = max(0.01, (next_slot - fresh).total_seconds())
+                        if poll_seconds and wait > float(poll_seconds):
+                            wait = float(poll_seconds)
+                        before = fresh
+                        _sleep_interruptible(
+                            wait, sleep_fn_used, session,
+                            custom_sleep=custom_sleep)
+                        if _observe_stop():
+                            break
+                        after = _now(clock_obj)
+                        if after <= before:
+                            break
+                if lifecycle_obj is not None and getattr(
+                        lifecycle_obj, "control_lost_reason", ""):
+                    control_lost = True
+                if (stopped_by_user and not control_lost and not dry_run
+                        and broker is not None and not session.refresh_error
+                        and session.trade_day and session.trade_day == start_day):
+                    # 用户停机：仅在真实交易日/已验证账户上做最佳-effort 刷新；
+                    # 不标记收盘未终态、不撤单/不清仓、不发新单
+                    try:
+                        now_stop = _now(clock_obj)
+                        account_ok = False
+                        try:
+                            raw_stop_cash = broker.get_cash() or {}
+                            broker_account = str(
+                                (raw_stop_cash or {}).get("account_id") or "").strip()
+                            account_ok = (bool(broker_account)
+                                          and broker_account == str(account_id))
+                        except Exception:  # noqa: BLE001
+                            account_ok = False
+                        if not account_ok:
+                            errors.append({
+                                "time": now_stop.strftime("%H:%M:%S"),
+                                "error": "stop_refresh_account_unverified",
+                            })
+                        else:
+                            _refresh_and_view(session, broker,
+                                              int(now_stop.timestamp() * 1000))
+                            snap = session.last_snapshot or {}
+                            if snap.get("identity_ok") is False:
+                                errors.append({
+                                    "time": now_stop.strftime("%H:%M:%S"),
+                                    "error": "stop_refresh_account_unverified",
+                                })
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({"time": _now(clock_obj).strftime("%H:%M:%S"),
+                                       "error": _safe_runtime_error(exc, session)})
+            except BaseException as exc:  # noqa: BLE001
+                run_exc = exc
+
+            # 先关闭所有资源，再发布终态；整个清理与终态发布均在账户锁内
+            cleanup_errors: list[Exception] = []
+            try:
+                _close_prep_job(session)
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(exc)
+            if broker is not None:
                 try:
-                    result = _execute_tick(session, broker, now, final=final)
-                except BrokerError as exc:
-                    if exc.code == "sidecar_exit":
-                        raise
-                    errors.append({"time": time_str, "error": str(exc)})
-                    result = {"type": "tick", "time": time_str,
-                              "trade_date": day, "as_of": int(now.timestamp() * 1000),
-                              "phase": session_phase(now), "diagnostics": [str(exc)],
-                              "errors": [{"error": str(exc)}],
-                              "orders": [], "planned_orders": [],
-                              "buys": [], "sells": [], "reconciliation": []}
-                iterations += 1
-                last_slot = slot
-                if as_json:
-                    _emit_json_line(out, {"type": "cycle", **result})
-                else:
-                    _print_cycle(result, session, out)
-                if result.get("final") and session.final_done:
-                    break
-                if max_iterations is not None and iterations >= max_iterations:
-                    break
-                fresh = _now(clock_obj)
-                if fresh.strftime("%Y-%m-%d") != start_day:
-                    break
-                next_slot = slot + timedelta(minutes=1)
-                if fresh >= next_slot:
-                    # 上一轮工作超过整分钟：立即处理当前新鲜分钟槽（不补旧槽）
-                    continue
-                wait = max(0.01, (next_slot - fresh).total_seconds())
-                if poll_seconds and wait > float(poll_seconds):
-                    wait = float(poll_seconds)
-                before = fresh
-                sleep_fn_used(wait)
-                after = _now(clock_obj)
-                if after <= before:
-                    break
-    finally:
-        _close_prep_job(session)
-        if broker is not None:
-            broker.close()
-        if callable(close_resolver):
-            close_resolver()
+                    broker.close()
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_errors.append(exc)
+                finally:
+                    broker = None
+            if callable(close_resolver):
+                try:
+                    close_resolver()
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_errors.append(exc)
+            if cleanup_errors:
+                for err in cleanup_errors:
+                    errors.append({"time": _now(clock_obj).strftime("%H:%M:%S"),
+                                   "error": f"cleanup_error: {_safe_runtime_error(err, session)}"})
+                if run_exc is None:
+                    run_exc = cleanup_errors[0]
+
+            if lifecycle_obj is not None:
+                try:
+                    if lifecycle_obj.control_lost_reason:
+                        control_lost = True
+                    if run_exc is not None:
+                        final_state = "failed"
+                        final_error = _safe_runtime_error(run_exc, session)
+                    elif control_lost:
+                        final_state = "failed"
+                        final_error = (lifecycle_obj.control_lost_reason
+                                       or "生命周期控制丢失")
+                        errors.append({
+                            "time": _now(clock_obj).strftime("%H:%M:%S"),
+                            "error": f"lifecycle_control_lost: {final_error}",
+                        })
+                    elif stopped_by_user:
+                        final_state = "stopped"
+                        final_error = ""
+                    else:
+                        final_state = "completed"
+                        final_error = ""
+                    finish_ok = lifecycle_obj.finish(final_state, final_error)
+                except Exception as exc:  # noqa: BLE001
+                    finish_ok = False
+                    lifecycle_finish_error = (
+                        getattr(lifecycle_obj, "control_lost_reason", "")
+                        or _safe_runtime_error(exc, session))
+                finally:
+                    try:
+                        lifecycle_obj.release_lease()
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({
+                            "time": _now(clock_obj).strftime("%H:%M:%S"),
+                            "error": f"lease_release_error: {_safe_runtime_error(exc, session)}",
+                        })
+                if not finish_ok:
+                    lifecycle_finish_failed = True
+                    if not lifecycle_finish_error:
+                        lifecycle_finish_error = (
+                            getattr(lifecycle_obj, "control_lost_reason", "")
+                            or "生命周期终态写入失败")
+                    errors.append({
+                        "time": _now(clock_obj).strftime("%H:%M:%S"),
+                        "error": f"lifecycle_finish_failed: {lifecycle_finish_error}",
+                    })
+            if run_exc is not None:
+                raise run_exc
+    except BaseException:
+        raise
     payload = _summary_payload(session, start_day, "loop", errors=errors)
+    if stopped_by_user and not control_lost:
+        payload["stopped"] = True
+    if control_lost:
+        payload["control_lost"] = True
+    if lifecycle_finish_failed:
+        payload["lifecycle_finish_failed"] = True
+        payload["ok"] = False
     if as_json:
         _emit_json_line(out, {"type": "summary", **payload})
     else:
         counts = payload.get("order_status_counts") or {}
         detail = "、".join(
             f"{_STATUS_LABEL.get(k, k)}={v}" for k, v in counts.items()) or "无"
-        out(f"【模拟交易结束】交易日 {start_day} ｜周期 {session.cycles} ｜委托 "
+        if control_lost or lifecycle_finish_failed:
+            title = "【模拟交易控制异常】"
+        elif stopped_by_user:
+            title = "【模拟交易已停止】"
+        else:
+            title = "【模拟交易结束】"
+        out(f"{title}交易日 {start_day} ｜周期 {session.cycles} ｜委托 "
             f"{len(payload.get('orders') or [])}（{detail}）｜对账"
             f"{'通过' if payload.get('reconciliation_ok') else '存在未解决项'}")
+        if stopped_by_user and not control_lost:
+            out("  已停止新决策/发单；已有委托/持仓与账本保留（不撤单/不清仓，非收盘不标记收盘未终态）")
+        if control_lost:
+            out(f"  ❌ 生命周期控制丢失：{lifecycle_obj.control_lost_reason if lifecycle_obj else ''}")
+        if lifecycle_finish_failed:
+            out(f"  ❌ 生命周期终态写入失败：{lifecycle_finish_error}")
         for item in payload.get("unresolved") or []:
             out(f"  ⛔ 未解决 {item.get('code')}: {item.get('reason')}")
         for err in payload.get("errors") or []:
@@ -1642,6 +1940,110 @@ class _NullLock:
 
     def __exit__(self, exc_type, exc, tb):
         return False
+
+
+# ── 只读账户验证入口 ────────────────────────────────────────────────────
+
+def run_check(*, env: Mapping[str, str] | None = None,
+              cli_overrides: Mapping[str, str | None] | None = None,
+              clock_obj=None, broker_factory=None) -> dict:
+    """``sim-trade check``：锁内只读登录 + 原始字段/账户身份验证，不写账本/不发单。"""
+    from dragon_quant.sim_trade import lifecycle as lifecycle_mod
+
+    cfg = load_config(env=env, overrides=cli_overrides)
+    validate_for_run(cfg)
+    lock = _lock_for(cfg.account_id)
+    raw_payload: dict = {}
+    try:
+        with lock:
+            factory = broker_factory or (
+                lambda: JimengSidecarBroker(
+                    cfg, sidecar_cmd=cfg.sidecar_cmd or None))
+            broker = factory()
+            try:
+                broker.connect()
+                raw_payload = {
+                    "cash": broker.get_cash(),
+                    "positions": broker.get_positions(),
+                    "orders": broker.get_orders(),
+                    "execution_reports": broker.get_execution_reports(),
+                }
+            finally:
+                broker.close()
+    except SimTradeBusy as exc:
+        lifecycle_payload = lifecycle_mod.status_account(
+            cfg.account_id, configured=True)
+        return {
+            "ok": False, "mode": "check", "state": "busy",
+            "account_id": cfg.account_id, "identity_ok": False,
+            "verified": False, "error": _safe_runtime_error(exc),
+            "lifecycle": lifecycle_payload,
+        }
+    except BrokerError as exc:
+        token = getattr(cfg, "token", "")
+        message = lifecycle_mod.redact_text(str(exc), [token] if token else [])
+        return {
+            "ok": False, "mode": "check", "state": "failed",
+            "account_id": cfg.account_id, "identity_ok": False,
+            "verified": False, "error": message[:500],
+            "error_code": getattr(exc, "code", "broker_error"),
+        }
+
+    issues: list[str] = []
+    raw_cash = raw_payload.get("cash")
+    if not isinstance(raw_cash, dict):
+        issues.append("invalid_cash_payload")
+        raw_cash = {}
+    cash = normalize_cash(raw_cash)
+    broker_account = str(raw_cash.get("account_id") or "").strip()
+    identity_ok = bool(broker_account) and broker_account == str(cfg.account_id)
+    if not broker_account:
+        issues.append("account_identity_missing")
+    elif broker_account != str(cfg.account_id):
+        issues.append("account_identity_mismatch")
+    if identity_ok:
+        if cash.get("available") is None:
+            issues.append("invalid_cash_available")
+        if cash.get("nav") is None:
+            issues.append("invalid_cash_nav")
+
+    def _validate_list(name: str, raw, validator, *, count_label: str) -> int:
+        if not isinstance(raw, list):
+            issues.append(f"invalid_{name}_payload")
+            return 0
+        valid = 0
+        for item in raw:
+            _norm, problem, _permanent = validator(item, cfg.account_id)
+            if problem:
+                issues.append(f"{name}:{problem}")
+            else:
+                valid += 1
+        return valid
+
+    valid_positions = _validate_list(
+        "position", raw_payload.get("positions"),
+        ledger._normalize_validated_position, count_label="positions")
+    valid_orders = _validate_list(
+        "order", raw_payload.get("orders"),
+        ledger._normalize_validated_order, count_label="orders")
+    valid_execs = _validate_list(
+        "execution", raw_payload.get("execution_reports"),
+        ledger._normalize_validated_exec, count_label="executions")
+    ok = bool(identity_ok and not issues)
+    return {
+        "ok": ok, "mode": "check",
+        "state": "verified" if ok else "failed",
+        "account_id": cfg.account_id,
+        "identity_ok": bool(identity_ok),
+        "verified": ok,
+        "cash": ({"available": cash.get("available"),
+                  "nav": cash.get("nav")} if identity_ok else None),
+        "positions_count": valid_positions,
+        "orders_count": valid_orders,
+        "executions_count": valid_execs,
+        "issues": issues,
+        "error": "" if ok else "账户验证未通过",
+    }
 
 
 # ── 精确 ID 审计恢复入口 ─────────────────────────────────────────────────

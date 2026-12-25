@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "description": "M1F2 machine-checkable coverage map: every parser node (70), hidden alias, invocation fact, and independent entry maps to real tests under dragon_quant/tests/e2e.",
+  "description": "M1F2 machine-checkable coverage map: every parser node (89), hidden alias, invocation fact, and independent entry maps to real tests under dragon_quant/tests/e2e.",
   "parser_snapshot": {
     "source": "/tmp/dragon-quant-architecture-research/parser_dump.json",
     "sha256": "8a7543cac6438ee357f9cfd2f627ca78fe4f4c74d716c2afb15605760903d2a2",
-    "node_count": 85,
+    "node_count": 89,
     "top_level_count": 22,
     "nodes": [
       {
@@ -839,6 +839,44 @@
         ]
       },
       {
+        "command": "sim-trade start",
+        "flags": [
+          "--config",
+          "--help",
+          "--json",
+          "--poll-seconds",
+          "--strategy",
+          "--workspace",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade status",
+        "flags": [
+          "--account-id",
+          "--help",
+          "--json",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade stop",
+        "flags": [
+          "--account-id",
+          "--help",
+          "--json",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade check",
+        "flags": [
+          "--help",
+          "--json",
+          "-h"
+        ]
+      },
+      {
         "command": "sim-trade run",
         "flags": [
           "--account-id",
@@ -1565,7 +1603,8 @@
       },
       "sim-trade": {
         "tests": [
-          "dragon_quant/tests/e2e/test_sim_trade.py::test_st1_help_lists_run_and_config_actions"
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st1_help_lists_run_and_config_actions",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags"
         ],
         "notes": "sim-trade 动作组帮助。"
       },
@@ -1608,6 +1647,34 @@
           "dragon_quant/tests/e2e/test_sim_trade.py::test_st8_live_cli_rejects_legacy_and_never_writes_state"
         ],
         "notes": "精确委托 ID/人工确认未发单的审计恢复入口；E2E 验证解析路由与缺配置错误。"
+      },
+      "sim-trade start": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
+        ],
+        "notes": "受管 start：帮助/缺配置/收盘拒绝（真实子进程生命周期由单测 test_sim_trade_lifecycle.py 覆盖）。"
+      },
+      "sim-trade status": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
+        ],
+        "notes": "只读状态：缺配置/不存在记录只读无 mkdir。"
+      },
+      "sim-trade stop": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
+        ],
+        "notes": "协作停止：帮助/无配置 no-op（真实子进程停止由单测覆盖）。"
+      },
+      "sim-trade check": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
+        ],
+        "notes": "只读 check：帮助/缺配置拒绝且零写入（fake broker 验证由单测覆盖）。"
       }
     },
     "hidden_aliases": {

@@ -193,6 +193,36 @@ def clear_config(*, path: str | Path | None = None) -> dict:
     return {"ok": True, "path": str(file_path), "removed": removed}
 
 
+def load_account_identity(*, env: Mapping[str, str] | None = None,
+                          path: str | Path | None = None) -> str:
+    """只解析生效 account_id（保持 env > file 优先级与安全权限检查）。
+
+    不校验/转换 token 或其他非秘密字段，也不返回凭证；供 status/stop 默认账户解析。
+    配置文件权限仍安全校验，JSON 顶层必须为对象。
+    """
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    file_path = Path(path) if path is not None else config_path()
+    file_account = ""
+    if file_path.exists():
+        _check_permissions(file_path)
+        try:
+            data = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SimConfigError(
+                f"无法读取模拟账户配置 {file_path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise SimConfigError("模拟账户配置文件顶层必须是 JSON 对象")
+        value = data.get("account_id")
+        if value is not None:
+            if not isinstance(value, str):
+                raise SimConfigError("模拟账户配置字段 account_id 必须是字符串")
+            file_account = value.strip()
+    env_value = env_map.get(ENV_MAP["account_id"])
+    if env_value is not None and str(env_value).strip() != "":
+        return str(env_value).strip()
+    return file_account
+
+
 def show_config(*, env: Mapping[str, str] | None = None,
                 overrides: Mapping[str, str | None] | None = None,
                 path: str | Path | None = None) -> dict:

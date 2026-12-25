@@ -71,8 +71,9 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 | 「识别质量最近有改善吗？」 | `research scan-quality` + 回测证据 → 口径与归因 |
 | 「写个自己的因子/策略」 | `workspace init` → 用户因子 build/query → `strategy validate` → 账户回测 |
 | 「买卖点胜率如何？」 | `bs-eval` 假想回放 → `/bs` 页面数据 |
+| 「配置/开启/停止仿真自动交易」 | `sim-trade config show/set --token-stdin` → `check` → `start/status/stop`（仅仿真账户） |
 
-安全边界：Agent 只开放**十一类白名单能力**，遵守时点门禁（如 `scan` 15:00 后才跑），写操作
+安全边界：Agent 只开放**十二类白名单能力**，遵守时点门禁（如 `scan` 15:00 后才跑），写操作
 必须先经你确认，不提供投资建议。prep / auction 日常报告默认都是同一套固定四段骨架（完整报告 =
 同骨架 + 诊断明细），字段映射与降级口径见
 [reports 模板](skills/dragon-quant/references/reports.md)。自定义策略/用户因子的完整流程见
@@ -148,22 +149,31 @@ dragon-quant sim-trade config show
 ./scripts/setup_jimeng_sidecar.sh   # 产出 dq-gm-sidecar:gm-3.0.194
 dragon-quant sim-trade config set --sidecar-cmd "docker run --rm -i --pull=never dq-gm-sidecar:gm-3.0.194"
 
-# 3) 冒烟：dry-run 真正隔离（不需凭证/不连券商/不发单/不写信号、委托、成交或账本）
+# 3) 只读核对仿真账户（登录+身份/原始字段校验；不下单不写账本，可能较慢）
+dragon-quant sim-trade check --json
+
+# 4) 冒烟：dry-run 真正隔离（不需凭证/不连券商/不发单/不写信号、委托、成交或账本）
 dragon-quant sim-trade run --once --dry-run
 
-# 4) 盘中常驻调度（默认分钟槽位；--once 同一策略门禁，建议开盘前启动）
+# 5) 独立启停与状态（仅仿真账户；确认子进程取得账户锁/登录正确账户才报告 running）
+dragon-quant sim-trade start --json            # 15:00 后拒绝；重复 start 不新开进程
+dragon-quant sim-trade status --json           # 只读零写入，无需 token（仅解析 account_id）
+
+dragon-quant sim-trade stop --json             # 协作停止：不撤单/不清仓；仅 verified_stopped 报成功
+
+# 6) 盘中常驻调度（默认分钟槽位；--once 同一策略门禁，建议开盘前启动）
 dragon-quant sim-trade run --poll-seconds 60
 
-# 5) 独立实时计划（只读；不写信号/持仓、不发单）
+# 7) 独立实时计划（只读；不写信号/持仓、不发单）
 dragon-quant buy --live --json
 dragon-quant sell --live --json
 
-# 6) 未知/滞留委托的人工审计恢复（精确 ID 校验或确认从未发送）
+# 8) 未知/滞留委托的人工审计恢复（精确 ID 校验或确认从未发送）
 dragon-quant sim-trade recover --order-id 12 --broker-order-id <券商委托ID>
 dragon-quant sim-trade recover --order-id 12 --confirm-not-sent --note "已核对券商无此单"
 ```
 
-约束与边界：保证金/手续费以掘金仿真账户设置为准，实际可分配可用资金按券商可用资金扣减在途保留估算；同一（账户,交易日,决策,代码,方向）幂等且同标的同方向在途/未知委托跨分钟/跨日禁止重复发送；先落库审计再发单，传输异常/空返回记 `unknown` 不自动撤单重试；未解释账实差异或未知委托暂停新增买入，已确认归属的保护性卖出仍可执行；精确 ID 恢复不匹配账户/代码/方向/数量/时间即拒绝，禁止模糊自动匹配；`--confirm-not-sent` 需已验证账户、同一委托交易日的只读券商快照（查询失败/跨日空查询不足为证）与人工 `--note`，并排除已知客户端 ID/同代码方向数量时段的潜在委托；`--once` 在有效买入窗口内前置失败/未完成、策略/流资金/候选失败或收盘仍有未解决项时摘要 `ok=false` 且非零退出。真实掘金终端下单/成交仍未验证，仅离线隔离测试。`--dry-run` 使用隔离内存账户与只读行情缓存，涉及用户策略冻结快照等副作用时显式拒绝/限制；`sim-trade` 运行当天不要再手工并行 `buy`/`sell`（`--live` 计划只读可并行但仍不发送）。完整契约与表结构见 [trading](docs/agent/trading.md)。
+约束与边界：新增生命周期控制（`start/status/stop/check`）按账户使用私有原子运行记录/协作停止标记/每次运行专属租约锁、启动预留 deadline 与真实进程+nonce+账户锁共同验证；父 start 在控制锁内完成预留+短启动+PID 持久化，已存在 active 预留/租约或账户锁被占用/未知时拒绝覆盖或新开；foreground 常驻 run 不得覆盖活跃 managed 预留；控制丢失/损坏/标记异常/租约丢失时失败关闭并停止新决策/发单。状态文件/租约/日志仅在数据目录下且 POSIX 0600，token 永不进入 argv、状态、日志或输出（params/selection/sidecar 命令内嵌凭证在写入/启动前拒绝）；`status` 只读零 mkdir/零写入、不构造 provider/broker，默认只解析 `account_id`（保持 env>file 优先与安全权限检查）而不校验/输出 token 值，显式 `--account-id` 绕过配置文件的限制仍适用；`check` 持账户锁只读登录并复用既有原始字段校验、不写账本不发单；`start` 独立子进程跨会话存活，仅握手确认已取得账户锁/租约且登录/读取正确账户才 `running`，重复 running 幂等成功、`starting/stopping/timed_out` 均不报就绪且不新开进程，`15:00` 后拒绝，启动失败/超时/过期可追溯（过期预留不得稍后就绪交易）；`stop` 写仅当前 `run_id` 可接受的停止标记，在启动/等待/每轮/前置/发单预检与真正下单 RPC 前观察，不撤销已有委托/不清仓，仅目标记录终态且账户锁+目标专属租约均确认释放才报成功，未完成或目标记录缺失/被替换/锁证据未知时如实返回 `pending/stopping`；停机仅在真实交易日/已验证账户上做最佳-effort 刷新，不当作收盘标记；不提供隐式自启/跨日重启/长期调度。保证金/手续费以掘金仿真账户设置为准，实际可分配可用资金按券商可用资金扣减在途保留估算；同一（账户,交易日,决策,代码,方向）幂等且同标的同方向在途/未知委托跨分钟/跨日禁止重复发送；先落库审计再发单，传输异常/空返回记 `unknown` 不自动撤单重试；未解释账实差异或未知委托暂停新增买入，已确认归属的保护性卖出仍可执行；精确 ID 恢复不匹配账户/代码/方向/数量/时间即拒绝，禁止模糊自动匹配；`--confirm-not-sent` 需已验证账户、同一委托交易日的只读券商快照（查询失败/跨日空查询不足为证）与人工 `--note`，并排除已知客户端 ID/同代码方向数量时段的潜在委托；`--once` 在有效买入窗口内前置失败/未完成、策略/流资金/候选失败或收盘仍有未解决项时摘要 `ok=false` 且非零退出。真实掘金终端下单/成交仍未验证，仅离线隔离测试。`--dry-run` 使用隔离内存账户与只读行情缓存，涉及用户策略冻结快照等副作用时显式拒绝/限制；`sim-trade` 运行当天不要再手工并行 `buy`/`sell`（`--live` 计划只读可并行但仍不发送）。完整契约与表结构见 [trading](docs/agent/trading.md)。
 
 ### 自定义策略与 Workspace
 

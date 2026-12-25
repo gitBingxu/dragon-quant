@@ -40,6 +40,9 @@
 | research | datasets/schema/query/scan-quality/account/signals/snapshots/strategy --json | T0 | 本地只读、固定 v2、不构造 provider |
 | research | experiments list/show --run-id/--experiment-id | T0 | 只读已存报告，不重算、不建锁 |
 | research | experiments run --run-id --confirm --strategy-param | T1 | 冻结期初与上游、本地行情、单飞；必须真实 run_id 与 --confirm |
+| sim-trade | status --account-id --json / config show --json / check --json | T0 | 全部只读：status 零 mkdir/零写入、无需 token（只解析 account_id，不校验/输出 token 值）；check 只读登录与原始字段校验、可能较慢、不下单不写账本；config show 仅掩码 |
+| sim-trade | start --workspace --strategy --config --poll-seconds --json / stop --account-id --json | T1 | 仅仿真账户；显式开启/停止即本动作授权，不反复确认；start 仅确认账户锁/专属租约与正确账户后才 running，starting 未就绪不新开，锁/预留占用或未知不覆盖；stop 协作停止保留已有委托/持仓，仅精确目标终态且锁/租约释放并 verified_stopped 才报成功，否则 pending |
+| sim-trade | config set --account-id --token-stdin --strategy-id --endpoint --sidecar-cmd --json | T1 | 局部更新配置；token 只能通过安全无回显 stdin 输入，不进聊天/argv/日志；已存在掩码 token 不重复索取 |
 <!-- safety:end -->
 
 表外说明：
@@ -47,6 +50,7 @@
 - `-h` / `-v` 为 T0。
 - `dashboard` 面板只监听本机 `127.0.0.1`；不要建议任何公网/局域网暴露方式。
 - 报告写用户指定路径属于 T1（本地文件）；默认不写仓库。
+- **自动模拟交易**：仅仿真账户；用户明确选择账户后说开启/停止/配置即构成该动作 T1 授权，不额外重复确认；不开放实盘、手工下单、清配置或恢复。`check` 虽为 T0，但可能长时间连接券商，需说明等待。
 
 ## 确认话术
 
@@ -72,3 +76,4 @@
 - 在显式关闭 `--workspace-writes`（`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0`）时声称 Web 可变更/执行用户策略；本机 CLI 默认允许，程序化入口仍默认关闭。
 - 把 `research experiments run` 说成只读，或在没有真实 `run_id` 时猜「最新批次就是本次」。
 - 自动安装/升级 Python 包（含 `dashboard --yes` 与 `DQ_WEB_AUTO_INSTALL=1`），或执行 `npm publish`、`git commit`、`git push`、PR。
+- 对 `sim-trade` 执行实盘账户、手工下单、代撤单/清仓、清配置或恢复等未开放动作；把 `start` 的 spawn 当成 running，把 `stop` 的 pending 说成已停止，或在回测/复盘/分析中隐式开启、跨日自动重启。

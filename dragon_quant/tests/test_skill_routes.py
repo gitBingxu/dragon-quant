@@ -23,6 +23,7 @@ ALLOWED_TOP = {
     "dashboard",
     "workspace",
     "strategy",
+    "sim-trade",
 }
 ALLOWED_DATA = {"quote", "kline", "minute", "batch-quote"}
 ALLOWED_FACTOR = {"build", "list", "status", "query", "export", "eval",
@@ -31,6 +32,8 @@ ALLOWED_RESEARCH = {"datasets", "schema", "query", "scan-quality", "account",
                     "signals", "snapshots", "strategy", "experiments"}
 ALLOWED_WORKSPACE = {"init", "check"}
 ALLOWED_STRATEGY = {"list", "current", "validate", "use"}
+ALLOWED_SIM_TRADE = {"start", "status", "stop", "check", "config"}
+ALLOWED_SIM_TRADE_CONFIG = {"set", "show"}
 
 EXCLUDED_DATA = ["sector", "components", "cookie-status", "cookie-fetch", "cookie-set"]
 EXCLUDED_FACTOR = ["fin"]
@@ -117,6 +120,13 @@ class TestSkillRoutes(unittest.TestCase):
                 self.assertIn(sub, ALLOWED_WORKSPACE, route["command"])
             elif parent == "strategy":
                 self.assertIn(sub, ALLOWED_STRATEGY, route["command"])
+            elif parent == "sim-trade":
+                self.assertIn(sub, ALLOWED_SIM_TRADE, route["command"])
+                if sub == "config":
+                    parts = route["command"].split()
+                    self.assertEqual(len(parts), 4, route["command"])
+                    self.assertIn(parts[3], ALLOWED_SIM_TRADE_CONFIG,
+                                  route["command"])
             else:
                 self.assertIsNone(sub, route["command"])
 
@@ -141,6 +151,37 @@ class TestSkillRoutes(unittest.TestCase):
     def test_safety_is_t0_t1_only(self):
         for row in _safety():
             self.assertIn(row["tier"], {"T0", "T1"}, row["command"])
+
+    def test_sim_trade_exposes_only_simulation_lifecycle_leaves(self):
+        commands = {route["command"] for route in _routes()
+                    if route["command"].startswith("dragon-quant sim-trade")}
+        self.assertEqual(commands, {
+            "dragon-quant sim-trade start",
+            "dragon-quant sim-trade status",
+            "dragon-quant sim-trade stop",
+            "dragon-quant sim-trade check",
+            "dragon-quant sim-trade config show",
+            "dragon-quant sim-trade config set",
+        })
+        routes = {route["command"]: route for route in _routes()}
+        self.assertEqual(routes["dragon-quant sim-trade start"]["write_class"], "T1")
+        self.assertEqual(routes["dragon-quant sim-trade stop"]["write_class"], "T1")
+        self.assertEqual(routes["dragon-quant sim-trade config set"]["write_class"], "T1")
+        self.assertEqual(routes["dragon-quant sim-trade status"]["write_class"], "T0")
+        self.assertEqual(routes["dragon-quant sim-trade check"]["write_class"], "T0")
+        self.assertEqual(routes["dragon-quant sim-trade config show"]["write_class"], "T0")
+        self.assertIn("--token-stdin",
+                      routes["dragon-quant sim-trade config set"]["key_flags"])
+        blob = _skill_blob()
+        for forbidden in (r"dragon-quant\s+sim-trade\s+run\b",
+                          r"dragon-quant\s+sim-trade\s+recover\b",
+                          r"dragon-quant\s+sim-trade\s+config\s+clear\b"):
+            self.assertIsNone(re.search(forbidden, blob), forbidden)
+        safety = _safety()
+        sim_rows = [row for row in safety if row["command"] == "sim-trade"]
+        self.assertTrue(sim_rows)
+        self.assertIn("T0", [row["tier"] for row in sim_rows])
+        self.assertIn("T1", [row["tier"] for row in sim_rows])
 
     def test_workspace_and_strategy_routes(self):
         routes = {route["command"]: route for route in _routes()}

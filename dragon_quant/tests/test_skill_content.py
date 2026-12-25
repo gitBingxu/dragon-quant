@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[2] / "skills" / "dragon-quant"
 SKILL = ROOT / "SKILL.md"
 REFS = ["commands.md", "outputs.md", "playbooks.md", "operations.md",
         "reports.md", "safety.md", "premarket.md", "evidence.md",
-        "research.md", "workspace.md", "datasets.md", "schedule.md"]
+        "research.md", "workspace.md", "datasets.md", "schedule.md",
+        "sim-trade.md"]
 STRATEGY_FIELDS = [f.name for f in fields(StrategyConfig) if f.name != "source"]
 PARAM_FACTS = tuple(f.name for f in fields(StrategyConfig)
                     if f.name not in ("source", "strategy_name"))
@@ -187,6 +188,20 @@ class TestSkillContent(unittest.TestCase):
         for line in forbidden:
             self.assertIn("把缺失", line)
             self.assertIn("当作 0", line)
+
+    def test_sim_trade_skill_contract(self):
+        text = (ROOT / "references" / "sim-trade.md").read_text(encoding="utf-8")
+        for token in ("--token-stdin", "token_set", "没有安全渠道", "无回显",
+                      "不重复", "check", "start", "status", "stop",
+                      "verified_stopped", "pending", "starting", "stopping",
+                      "stale", "unmanaged", "15:00", "不跨日", "不撤销",
+                      "不清仓", "sidecar_cmd", "官方本地 Docker", "叶子",
+                      "--account-id", "T0", "T1", "running", "ready"):
+            self.assertIn(token, text, token)
+        safety = (ROOT / "references" / "safety.md").read_text(encoding="utf-8")
+        for token in ("sim-trade", "T0", "T1", "--token-stdin",
+                      "verified_stopped"):
+            self.assertIn(token, safety, token)
 
     def test_safety_t0_t1_only(self):
         text = (ROOT / "references" / "safety.md").read_text(encoding="utf-8")
@@ -490,14 +505,15 @@ class TestPremarketSkill(unittest.TestCase):
     def _evidence(self) -> str:
         return (ROOT / "references" / "evidence.md").read_text(encoding="utf-8")
 
-    def test_skill_declares_nine_capabilities_and_premarket_route(self):
+    def test_skill_declares_twelve_capabilities_and_premarket_route(self):
         text = SKILL.read_text(encoding="utf-8")
-        self.assertIn("十一类", text)
+        self.assertIn("十二类", text)
         self.assertIn("盘前预案", text)
         self.assertIn("premarket", text)
         self.assertIn("T0", text)
         self.assertIn("references/premarket.md", text)
         self.assertIn("references/evidence.md", text)
+        self.assertIn("references/sim-trade.md", text)
         self.assertIn("不写库", text)
         self.assertIn("不触网", text)
 

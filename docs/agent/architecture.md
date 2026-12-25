@@ -61,8 +61,9 @@ dragon_quant/
 │   └── live_trade/              # 实盘辅助 buy/sell（纯信号记账）
 │       ├── __init__.py / main.py / service.py / trader.py / signal_engine.py / shadow.py
 │       └── storage.py
-├── sim_trade/                   # 自动模拟交易（sim-trade：掘金仿真 gm sidecar）
+├── sim_trade/                   # 自动模拟交易（sim-trade：生命周期 + 掘金仿真 gm sidecar）
 │   ├── __init__.py / main.py / loop.py / config.py / broker.py / jimeng.py
+│   ├── lifecycle.py / worker.py # 账户级运行记录/握手/协作停止/只读 check 支持
 │   ├── jimeng_sidecar.py        # 独立脚本（stdlib + gm SDK；不 import dragon_quant）
 │   ├── gm_strategy_stub.py / storage.py
 ├── vpa/                         # 量价分析
@@ -110,7 +111,7 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 > 每个顶层命令的实现在 `commands/<name>.py` 的 `handle(args, services)`（buy/sell 共用
 > `commands/buy_sell.py` 的 `handle_buy`/`handle_sell`）。测试与脚本应直接走
 > `commands.dispatch` 或命令模块的公共 helper，不存在第二个转发层。真实导航链是
-> `cli → commands → feature 门面 → feature 用例 → 实现`；顶层命令共 22 个（含 `dashboard` 长驻面板——查询为主、BS 派生数据经子进程生成、`premarket` 只读盘前上下文与 `bs-eval` 只读回放、`sim-trade {run,config}` 自动模拟交易——gm sidecar 子进程连掘金终端，`config` 动作不构造 provider）；`app.py`（Composition Root）只是
+> `cli → commands → feature 门面 → feature 用例 → 实现`；顶层命令共 22 个（含 `dashboard` 长驻面板——查询为主、BS 派生数据经子进程生成、`premarket` 只读盘前上下文与 `bs-eval` 只读回放、`sim-trade {start,status,stop,check,run,config,recover}` 自动模拟交易——账户级生命周期记录/独立 worker 子进程 + gm sidecar 连掘金终端，`config`/`status`/`stop` 动作不构造 provider）；`app.py`（Composition Root）只是
 > commands 按需调用的装配支路，不在链上多一跳。
 
 > **入口事实（实测）**：`python -m dragon_quant`（不带子命令）与 `-h` 一样**打印帮助并 exit 0**，
@@ -123,7 +124,7 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 > `review_account.main`（`run_review_account` / `run_incremental_review_account` + `StrategyConfig` / `MarketData`）；
 > `review_account.prep.main`（`run_prep` + `format_advice_lines` / `format_candidate_lines`）；
 > `review_account.live_trade.main.run_buy/run_sell/run_cycle`；
-> `sim_trade.main.run_sim_trade`（sim-trade 用例；独立 `sim_trade.jimeng_sidecar` 只依赖 stdlib + gm SDK）；
+> `sim_trade.main.run_sim_trade`（sim-trade 用例；`sim_trade.lifecycle` 生命周期记录/协作停止，`sim_trade.worker` 受管子进程；独立 `sim_trade.jimeng_sidecar` 只依赖 stdlib + gm SDK）；
 > `review_account.auction.main.run_auction/run_auction_recompute`；
 > `review_account.premarket.main.run_premarket`（只读盘前上下文，T0）；
 > `bs_eval.main.run_bs_eval`（BS 假想回放，写 `bs_*` 两表）；

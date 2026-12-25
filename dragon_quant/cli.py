@@ -879,20 +879,62 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     sell_p.add_argument("--live", action="store_true",
                         help="实时卖出意图计划（只读共享实时决策；不发单）")
 
-    # sim-trade 子命令（模拟账户自动交易 + 配置）
+    # sim-trade 子命令（模拟账户生命周期/自动交易 + 配置）
     sim_p = sub.add_parser(
         "sim-trade",
         help="模拟账户自动交易（掘金仿真 gm SDK）",
-        usage="dragon-quant sim-trade {run,config,recover} [options]",
-        description="模拟交易：run 自动盯盘/交易；config 管理模拟账户配置；recover 审计恢复委托。",
+        usage="dragon-quant sim-trade {start,status,stop,check,run,config,recover} [options]",
+        description="模拟交易：start/status/stop 管理独立运行生命周期；check 只读验证；run 手动运行；config 管理配置；recover 审计恢复委托。",
         epilog="""Examples:
   dragon-quant sim-trade config set --account-id ID --token-stdin --strategy-id SID --endpoint 192.168.9.128:7001
   dragon-quant sim-trade config show
+  dragon-quant sim-trade check --json
+  dragon-quant sim-trade start --json
+  dragon-quant sim-trade status --json
+  dragon-quant sim-trade stop --json
   dragon-quant sim-trade run --once --dry-run
   dragon-quant sim-trade run --poll-seconds 60
 """,
     )
     sim_subs = sim_p.add_subparsers(dest="sim_trade_action", metavar="<action>")
+    sim_start = sim_subs.add_parser(
+        "start",
+        help="独立启动当日自动模拟交易（确认子进程就绪与账户锁后返回）",
+        usage="dragon-quant sim-trade start [options]",
+        description="以当前生效仿真账户配置启动受管独立子进程；重复 start 不新开进程；15:00 后拒绝。",
+    )
+    sim_start.add_argument("--workspace", default=None, help="workspace 路径")
+    sim_start.add_argument("--strategy", default=None, help="策略 ID")
+    sim_start.add_argument("--config", help="共享策略参数 JSON 文件")
+    sim_start.add_argument("--poll-seconds", type=int, default=60,
+                           help="等待检查间隔秒数（默认60，≥5）")
+    sim_start.add_argument("--json", dest="json", action="store_true",
+                           help="机器可读输出")
+    sim_status = sim_subs.add_parser(
+        "status",
+        help="只读查询模拟交易运行状态与最近安全日志",
+        usage="dragon-quant sim-trade status [--account-id ID] [--json]",
+    )
+    sim_status.add_argument("--account-id", default=None,
+                            help="显式账户 ID（不依赖当前默认账户配置）")
+    sim_status.add_argument("--json", dest="json", action="store_true",
+                            help="机器可读输出")
+    sim_stop = sim_subs.add_parser(
+        "stop",
+        help="协作停止当前账户运行实例（保留委托/持仓）",
+        usage="dragon-quant sim-trade stop [--account-id ID] [--json]",
+    )
+    sim_stop.add_argument("--account-id", default=None,
+                          help="显式账户 ID（不依赖当前默认账户配置）")
+    sim_stop.add_argument("--json", dest="json", action="store_true",
+                          help="机器可读输出")
+    sim_check = sim_subs.add_parser(
+        "check",
+        help="只读登录并验证模拟账户身份/资金/持仓/委托/成交",
+        usage="dragon-quant sim-trade check [--json]",
+    )
+    sim_check.add_argument("--json", dest="json", action="store_true",
+                           help="机器可读输出")
     sim_run = sim_subs.add_parser(
         "run",
         help="开启自动化模拟交易（默认常驻至收盘；--once 单周期）",

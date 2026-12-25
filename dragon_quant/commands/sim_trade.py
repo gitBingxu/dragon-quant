@@ -1,4 +1,4 @@
-"""sim-trade 命令：模拟账户自动交易（run）+ 配置管理（config set/show/clear）。"""
+"""sim-trade 命令：模拟交易生命周期/配置/运行/只读验证。"""
 
 from __future__ import annotations
 
@@ -11,10 +11,23 @@ def handle(args, services):
     action = getattr(args, "sim_trade_action", None)
     as_json = bool(getattr(args, "json", False))
     if action is None:
-        print("用法: dragon-quant sim-trade {run,config} ...", file=sys.stderr)
+        print("用法: dragon-quant sim-trade {start,status,stop,check,run,config,recover} ...",
+              file=sys.stderr)
         sys.exit(2)
     if action == "config":
         _handle_config(args, as_json)
+        return
+    if action == "start":
+        _handle_start(args, as_json)
+        return
+    if action == "status":
+        _handle_status(args, as_json)
+        return
+    if action == "stop":
+        _handle_stop(args, as_json)
+        return
+    if action == "check":
+        _handle_check(args, as_json)
         return
     if action == "run":
         _handle_run(args, services, as_json)
@@ -24,6 +37,179 @@ def handle(args, services):
         return
     print("未知 sim-trade 子命令", file=sys.stderr)  # pragma: no cover - argparse 保证
     sys.exit(2)
+
+
+def _account_for_query(args):
+    """显式 --account-id 优先；否则读当前生效配置（无需 token）。"""
+    explicit = getattr(args, "account_id", None)
+    if explicit:
+        return str(explicit), True
+    from dragon_quant.sim_trade import main as sim_main
+    try:
+        account = str(sim_main.load_account_identity() or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"无法解析当前模拟账户配置：{exc}") from exc
+    return (account, True) if account else (None, False)
+
+
+def _print_lifecycle_human(payload: dict) -> None:
+    state = payload.get("state") or "unknown"
+    account = payload.get("account_id") or "—"
+    print(f"模拟交易状态：{state}（账户 {account}）")
+    for key, label in (("run_id", "run_id"), ("pid", "pid"),
+                       ("trade_date", "交易日"), ("ready", "就绪"),
+                       ("stop_requested", "停止请求"),
+                       ("last_update", "最近更新"),
+                       ("log_path", "日志路径"), ("error", "错误")):
+        value = payload.get(key)
+        if value not in (None, "", False) or key in ("ready", "stop_requested"):
+            print(f"  {label}: {value}")
+    if payload.get("message"):
+        print(f"  说明: {payload['message']}")
+    tail = payload.get("log_tail") or []
+    if tail:
+        print("  最近日志:")
+        for line in tail:
+            print(f"    {line}")
+
+
+def _handle_start(args, as_json: bool) -> None:
+    from dragon_quant.commands import _shared
+    from dragon_quant.infra import clock as runtime_clock
+    from dragon_quant.sim_trade import main as sim_main
+
+    try:
+        poll_seconds = int(getattr(args, "poll_seconds", 60))
+        if poll_seconds < 5:
+            raise ValueError("--poll-seconds 不能小于 5")
+        cfg = sim_main.load_config()
+        sim_main.validate_for_run(cfg)
+        strategy_params = _shared.load_strategy_params(
+            getattr(args, "config", None))
+        workspace = getattr(args, "workspace", None)
+        strategy = getattr(args, "strategy", None)
+        selection = _resolve_selection(workspace, strategy)
+        selection_dict = None
+        if selection is not None:
+            selection_dict = json.loads(json.dumps(
+                selection.to_dict(), ensure_ascii=False, default=str))
+        now = runtime_clock.now(sim_main.SHANGHAI)
+        if now.strftime("%H:%M:%S") >= "15:00:00":
+            raise ValueError(
+                "当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
+        payload = sim_main.lifecycle.start_run(
+            cfg, poll_seconds=poll_seconds, workspace=workspace,
+            strategy=strategy, strategy_params=strategy_params,
+            selection=selection_dict, clock_obj=None)
+        ok = bool(payload.get("ok"))
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        elif (ok and payload.get("state") == "running"
+              and payload.get("ready") is True):
+            note = "（已存在就绪运行，未新开进程）" if payload.get("already_running") else ""
+            print(f"✅ 模拟交易已就绪运行{note}：账户 {payload.get('account_id')} "
+                  f"run_id={payload.get('run_id')} pid={payload.get('pid')}")
+            if payload.get("log_path"):
+                print(f"  日志: {payload.get('log_path')}")
+        elif payload.get("state") == "starting":
+            print("⏳ 模拟交易启动中，尚未就绪（未报告 running）："
+                  f"{payload.get('error') or '等待子进程握手'}", file=sys.stderr)
+        elif payload.get("timed_out"):
+            print("⏳ 模拟交易启动等待超时，尚未就绪（未报告 running）："
+                  f"{payload.get('error') or '请用 status/stop 确认清理'}",
+                  file=sys.stderr)
+        elif payload.get("already_running"):
+            print(f"⏳ 同账户已有未就绪/停止中的运行实例（state={payload.get('state')}）："
+                  f"{payload.get('error') or '未新开进程'}", file=sys.stderr)
+        else:
+            print(f"⏸ 模拟交易启动失败：{payload.get('error') or payload.get('state')}",
+                  file=sys.stderr)
+        sys.exit(0 if ok else 1)
+    except (ValueError, OSError, sim_main.SimConfigError,
+            sim_main.lifecycle.LifecycleError) as exc:
+        message = sim_main.lifecycle.redact_text(str(exc))
+        if as_json:
+            print(json.dumps({"ok": False, "action": "start", "error": message},
+                             ensure_ascii=False))
+        else:
+            print(f"⏸ 模拟交易未启动：{message}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _handle_status(args, as_json: bool) -> None:
+    from dragon_quant.sim_trade import main as sim_main
+
+    try:
+        account_id, configured = _account_for_query(args)
+        payload = sim_main.lifecycle.status_account(
+            account_id, configured=configured)
+    except Exception as exc:  # noqa: BLE001
+        message = sim_main.lifecycle.redact_text(str(exc))
+        if as_json:
+            print(json.dumps({"ok": False, "action": "status", "error": message},
+                             ensure_ascii=False))
+        else:
+            print(f"❌ 无法查询模拟交易状态：{message}", file=sys.stderr)
+        sys.exit(1)
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    else:
+        _print_lifecycle_human(payload)
+    sys.exit(0 if payload.get("ok", True) else 1)
+
+
+def _handle_stop(args, as_json: bool) -> None:
+    from dragon_quant.sim_trade import main as sim_main
+
+    try:
+        account_id, configured = _account_for_query(args)
+        payload = sim_main.lifecycle.stop_account(
+            account_id, configured=configured)
+    except Exception as exc:  # noqa: BLE001
+        message = sim_main.lifecycle.redact_text(str(exc))
+        if as_json:
+            print(json.dumps({"ok": False, "action": "stop", "error": message},
+                             ensure_ascii=False))
+        else:
+            print(f"❌ 无法停止模拟交易：{message}", file=sys.stderr)
+        sys.exit(1)
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    else:
+        if payload.get("ok"):
+            print(f"✅ {payload.get('message') or '模拟交易已停止'}")
+            print("  已停止新决策/发单；已有委托与持仓保留，不撤单/不清仓")
+        else:
+            print(f"⏳ {payload.get('message') or '停止尚未确认'}", file=sys.stderr)
+            if payload.get("error"):
+                print(f"  {payload['error']}", file=sys.stderr)
+        _print_lifecycle_human(payload)
+    sys.exit(0 if payload.get("ok") else 1)
+
+
+def _handle_check(args, as_json: bool) -> None:
+    from dragon_quant.sim_trade import main as sim_main
+
+    try:
+        payload = sim_main.run_check()
+    except (ValueError, sim_main.SimConfigError, sim_main.BrokerError,
+            sim_main.SimTradeBusy) as exc:
+        message = sim_main.lifecycle.redact_text(str(exc))
+        payload = {"ok": False, "mode": "check", "state": "failed",
+                   "verified": False, "error": message}
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    else:
+        if payload.get("ok"):
+            print(f"✅ 模拟账户只读验证通过：账户 {payload.get('account_id')} "
+                  f"持仓 {payload.get('positions_count', 0)} "
+                  f"委托 {payload.get('orders_count', 0)}")
+        else:
+            print(f"⏸ 模拟账户验证未通过：{payload.get('error') or '未知错误'}",
+                  file=sys.stderr)
+            if payload.get("issues"):
+                print("  问题: " + "、".join(payload["issues"]), file=sys.stderr)
+    sys.exit(0 if payload.get("ok") else 1)
 
 
 def _handle_run(args, services, as_json: bool) -> None:

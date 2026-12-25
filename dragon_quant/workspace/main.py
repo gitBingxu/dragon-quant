@@ -406,6 +406,46 @@ def freeze_strategy(selection: StrategySelection) -> dict:
                                  params=selection.parameters)
 
 
+def existing_frozen_ref(selection: StrategySelection) -> dict:
+    """只读获取已发布的冻结策略引用（不写快照/workspace；缺失明确报错）。"""
+    if selection.descriptor.source != "user":
+        return snapshots.builtin_ref(strategy_id=selection.strategy_id,
+                                     params=selection.parameters)
+    config = selection.workspace
+    if config is None:
+        raise WorkspaceError("用户策略缺少 workspace，无法读取冻结快照")
+    files = snapshots.collect_snapshot_files(config, selection.descriptor)
+    snapshot_id = snapshots.compute_snapshot_id(files, selection.parameters)
+    target = snapshots.snapshot_dir(config, snapshot_id)
+    if not target.is_dir():
+        raise WorkspaceError(
+            f"只读模式未找到匹配的冻结快照 {snapshot_id}；"
+            "请先执行一次非只读运行以发布快照，或在 live 模式使用已冻结策略")
+    verified = snapshots.verify_snapshot(config, snapshot_id)
+    if not verified["ok"]:
+        raise WorkspaceError(
+            f"冻结快照 {snapshot_id} 校验失败（缺失/哈希不一致），拒绝只读执行")
+    manifest = verified["manifest"]
+    ok, reason = snapshots.snapshot_compatible(manifest)
+    if not ok:
+        raise WorkspaceError(reason)
+    ref = snapshots._manifest_ref(manifest)
+    ref["workspace"] = str(Path(config.root).resolve())
+    frozen_files = ref.get("files") or {}
+    frozen_config = WorkspaceConfig(
+        root=snapshots.snapshot_dir(config, snapshot_id),
+        workspace_id=config.workspace_id, revision=1,
+        strategies=sorted(rel for rel in frozen_files
+                          if rel == "strategy.json"
+                          or rel.endswith("/strategy.json")),
+        factors=sorted(rel for rel in frozen_files if rel.startswith("factors/")))
+    required, versions = _freeze_factor_versions(frozen_config,
+                                                 selection.descriptor)
+    ref["required_factors"] = list(required)
+    ref["factor_versions"] = dict(versions)
+    return ref
+
+
 def _freeze_factor_versions(config: WorkspaceConfig, descriptor: StrategyDescriptor):
     """把 descriptor 声明的因子名映射到注册名并冻结版本（静态元数据，不导入用户代码）。
 

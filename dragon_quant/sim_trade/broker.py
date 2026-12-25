@@ -70,7 +70,7 @@ class BrokerPort(Protocol):
 
     def order_volume(self, *, symbol: str, volume: int, side: str,
                      position_effect: str, order_type: str = "market",
-                     price: float = 0.0) -> list[dict]: ...
+                     price: float = 0.0, cl_ord_id: str = "") -> list[dict]: ...
 
 
 def gm_symbol(code: str) -> str | None:

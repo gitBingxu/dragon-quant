@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -48,6 +49,18 @@ def _jsonable(value):
         except Exception:
             pass
     return str(value)
+
+
+def _supports_cl_ord_id(fn) -> bool:
+    """提交前判定 order_volume 是否支持 cl_ord_id（签名不可得时保守假设支持）。"""
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    params = signature.parameters
+    if "cl_ord_id" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class Sidecar:
@@ -270,10 +283,16 @@ class Sidecar:
                      f"side={side!r} position_effect={effect!r} order_type={order_type!r}")
             return
         try:
-            orders = self._gm["trade"].order_volume(
+            kwargs = dict(
                 symbol=symbol, volume=volume, side=side_map[side],
                 order_type=type_map[order_type], position_effect=effect_map[effect],
                 price=price, account=self._account_id)
+            if params.get("cl_ord_id") and _supports_cl_ord_id(
+                    self._gm["trade"].order_volume):
+                kwargs["cl_ord_id"] = str(params.get("cl_ord_id"))
+            # 提交前按能力选择签名；任何运行时 TypeError/异常均为模糊结果，
+            # 只调用一次 order_volume，绝不自动重发（避免重复运输/丢失关联 ID）。
+            orders = self._gm["trade"].order_volume(**kwargs)
         except Exception as exc:
             self.err(request_id, "order_failed",
                      f"下单失败: {type(exc).__name__}: {exc}",

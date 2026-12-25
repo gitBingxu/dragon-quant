@@ -21,7 +21,9 @@ from dragon_quant.infra.storage.schema import _ensure_schema
 _lock = threading.Lock()
 # 首次连接 schema 守卫：模块导入时不建库，首次真实连接才建目录 + schema。
 # 独立于 ``_lock``（领域模块在持有 ``_lock`` 时调用 ``_connect``，同一把锁会自锁）。
-_schema_lock = threading.Lock()
+# 使用 RLock 使 PRAGMA 初始化与首次 schema 构建在同一串行区内，避免并发首连
+# 的 journal_mode=WAL 与建表写锁互相撞出 database is locked。
+_schema_lock = threading.RLock()
 _schema_ready = False
 
 
@@ -31,9 +33,15 @@ def _connect() -> sqlite3.Connection:
 
     ensure_data_dirs()
     conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    _ensure_ready(conn)
+    with _schema_lock:
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            _ensure_ready(conn)
+        except BaseException:
+            conn.close()
+            raise
     return conn
 
 

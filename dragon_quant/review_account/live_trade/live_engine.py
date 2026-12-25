@@ -1,0 +1,1056 @@
+"""共享实时决策服务：分钟级卖出与窗口内反复确认的买入意图（纯读，无副作用）。
+
+- 买入复用 strategy runtime / ``evaluate_buy``、共享仓位函数与 ``rank_key``；
+- 卖出复用冻结持仓策略 runtime / ``evaluate_sell``、共享 ``sell_quantity``；
+- 1 分钟止损/移动止盈/峰值使用已确认 1 分钟 K；5 分钟规则与尾盘 14:55 规则
+  使用等价聚合的 5 分钟 K；
+- 因子按 ``available_at <= 决策时刻`` 过滤（PIT），缺失/模型缺失只显式降级；
+- 本模块不写任何数据库/信号/委托/账本，供 ``buy/sell --live``、sim-trade 与
+  dry-run 共用。
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime
+from typing import Optional
+
+from dragon_quant.infra.factor import storage as factor_store
+from dragon_quant.review_account.auction import run_auction
+from dragon_quant.review_account.data import DataCoverageError
+from dragon_quant.review_account.live_trade.live_data import LiveMarketData
+from dragon_quant.review_account.market import (
+    SHANGHAI, at, bar_times, candidate_loader, collect_candidates_ex,
+    load_market_sentiment,
+)
+from dragon_quant.review_account.models import AccountState, Position, StrategyConfig
+from dragon_quant.review_account.strategy.common import BuyRejected
+from dragon_quant.review_account.strategy.execution import (
+    buy_quantity, is_half_sell, planned_buy_quantity, sell_quantity,
+)
+from dragon_quant.review_account.strategy.priority import rank_key
+from dragon_quant.review_account.strategy.risk import risk_governor
+from dragon_quant.review_account.strategy.runtime import (
+    StrategyRuntimeError, build_legacy_builtin_runtime, ref_identity,
+)
+from dragon_quant.workspace.factors import _parse_available_at
+
+LIVE_DEFAULT_KEYS = ("auction_ranking_enabled", "factor_ranking_enabled")
+
+
+def explicit_parameter_keys(strategy_params: Optional[dict],
+                            selection) -> set[str]:
+    keys = set((strategy_params or {}).keys())
+    if selection is not None:
+        keys |= set((getattr(selection, "parameters", None) or {}).keys())
+    return keys
+
+
+def build_live_config(source: str, strategy_params: Optional[dict],
+                      selection=None) -> StrategyConfig:
+    """live 配置：竞价排序/因子排序默认开启（显式覆盖优先）；不改历史路径。"""
+    explicit = explicit_parameter_keys(strategy_params, selection)
+    merged = {**(strategy_params or {})}
+    if selection is not None and selection.descriptor.source == "builtin":
+        merged = {**selection.parameters, **merged}
+    cfg = StrategyConfig(source=source)
+    merged = {**cfg.to_json_dict(), **merged, "source": source}
+    if "auction_ranking_enabled" not in explicit:
+        merged["auction_ranking_enabled"] = True
+    if "factor_ranking_enabled" not in explicit:
+        merged["factor_ranking_enabled"] = True
+    return StrategyConfig.from_dict(merged)
+
+
+def make_pit_factor_loader(as_of_ms: int):
+    """因子读取适配：只返回 ``available_at <= as_of_ms`` 的值（不伪造）。"""
+    cache: dict[tuple, dict] = {}
+
+    def loader(trade_date: str, names, codes, versions, *, db_path=None):
+        key = (trade_date, tuple(sorted(names)), tuple(sorted(codes)),
+               tuple(sorted((versions or {}).items())))
+        if key in cache:
+            return cache[key]
+        payload = factor_store.get_day_values(
+            trade_date, names=list(names), codes=list(codes),
+            versions=dict(versions or {}), db_path=db_path)
+        values = payload.get("values") or {}
+        avail = payload.get("available_at") or {}
+        out: dict[str, dict[str, float]] = {}
+        for code, by_name in values.items():
+            kept = {}
+            for name, value in by_name.items():
+                at_ms = _parse_available_at((avail.get(code) or {}).get(name))
+                if at_ms is not None and at_ms <= int(as_of_ms):
+                    kept[name] = value
+            if kept:
+                out[code] = kept
+        cache[key] = out
+        return out
+
+    return loader
+
+
+# ── 上下文/候选 ─────────────────────────────────────────────────────────
+
+def load_live_context(day: str, cfg: StrategyConfig, data: LiveMarketData,
+                      *, now_ms: int, factor_enabled: bool = True,
+                      include_factor: bool = True) -> dict:
+    """读取交易日历/候选池/竞价与 PIT 因子（只读；失败显式降级）。"""
+    degraded: list[str] = []
+    calendar = []
+    try:
+        calendar = data.calendar(day)
+        if day not in calendar:
+            calendar = list(calendar) + [day]
+    except Exception as exc:  # noqa: BLE001
+        degraded.append(f"calendar_unavailable: {type(exc).__name__}: {exc}")
+        calendar = [day]
+    sentiment = None
+    try:
+        sentiment = load_market_sentiment(calendar, day, cfg)
+    except Exception as exc:  # noqa: BLE001
+        degraded.append(f"sentiment_unavailable: {type(exc).__name__}: {exc}")
+    use_factor = factor_enabled and include_factor and getattr(cfg, "factor_ranking_enabled", False)
+    factor_loader = make_pit_factor_loader(now_ms) if use_factor else None
+    candidates, ctx = [], {}
+    try:
+        candidates, ctx = collect_candidates_ex(
+            calendar, day, cfg, candidate_loader(cfg.source),
+            factor_loader=factor_loader)
+    except Exception as exc:  # noqa: BLE001
+        degraded.append(f"candidate_pool_error: {type(exc).__name__}: {exc}")
+        ctx = {
+            "ranking_mode": "legacy", "pool_source": "unavailable",
+            "fallback_reason": "candidate_pool_error", "pool_empty": True,
+            "prep_snapshot_date": None, "auction_rows": 0,
+            "factor_mode": "degraded" if use_factor else "off",
+            "factor_degraded": ["candidate_pool_error"],
+            "degraded": [],
+        }
+    if use_factor and not include_factor:
+        pass
+    degraded.extend(ctx.get("degraded") or [])
+    degraded.extend(ctx.get("factor_degraded") or [])
+    return {
+        "calendar": calendar, "candidates": candidates, "ctx": ctx,
+        "sentiment_pct": sentiment, "degraded": degraded,
+        "factor_mode": ctx.get("factor_mode", "off"),
+        "factor_degraded": list(ctx.get("factor_degraded") or []),
+        "auction_rows": ctx.get("auction_rows", 0),
+        "ranking_mode": ctx.get("ranking_mode", "legacy"),
+        "pool_source": ctx.get("pool_source", "unavailable"),
+        "pool_empty": bool(ctx.get("pool_empty")),
+        "fallback_reason": ctx.get("fallback_reason"),
+        "prep_snapshot_date": ctx.get("prep_snapshot_date"),
+    }
+
+
+# ── 账户/运行时辅助 ──────────────────────────────────────────────────────
+
+def _account_dict(view: Optional[dict]) -> dict:
+    if not view:
+        return {"cash": 0.0, "equity": 0.0, "position_count": 0, "sold_today": False}
+    state = view.get("account_state")
+    return {
+        "cash": float(view.get("raw_available_cash") or 0.0) if view.get(
+            "raw_available_cash") is not None else float(getattr(state, "cash", 0.0) or 0.0),
+        "equity": float(view.get("equity") or 0.0),
+        "position_count": len(view.get("positions") or []),
+        "sold_today": bool(getattr(state, "sold_today", False)),
+        "buys_today": getattr(state, "buys_today", 0),
+    }
+
+
+def _ref_full_identity(ref: Optional[dict]) -> tuple:
+    ref = dict(ref or {})
+    return (
+        ref_identity(ref),
+        ref.get("toolkit_version"),
+        ref.get("sdk_version"),
+        ref.get("snapshot_hash"),
+        ref.get("code_hash"),
+        tuple(sorted(str(x) for x in (ref.get("required_factors") or ()))),
+        tuple(sorted((str(k), str(v)) for k, v in
+                     (ref.get("factor_versions") or {}).items())),
+        __import__("json").dumps(ref.get("params") or {}, sort_keys=True,
+                                 ensure_ascii=False, default=str),
+    )
+
+
+def _runtime_for_position(position: Position, runtime, resolver, cfg=None):
+    ref = getattr(position, "strategy_ref", None) or {}
+    owner = ref.get("strategy_id")
+    if not owner:
+        # 无归属旧仓只走 legacy 内建，绝不冒用活动用户策略源码。
+        return build_legacy_builtin_runtime(cfg or StrategyConfig())
+    active_ref = getattr(runtime, "strategy_ref", {}) or {}
+    if _ref_full_identity(ref) == _ref_full_identity(active_ref):
+        return runtime
+    if resolver is None:
+        raise StrategyRuntimeError(owner, "缺少冻结运行时解析器，拒绝用当前源码退出旧持仓")
+    # 严格按持仓冻结身份解析（快照缺失/损坏/版本不一致由 resolver 显式拒绝）
+    return resolver(owner, ref)
+
+
+def _hold_days(position: Position, row: dict, day: str) -> int:
+    hist = row.get("hist_rows") or []
+    matures = sum(1 for r in hist if position.entry_date < str(r.get("date") or "") < day)
+    return matures + (1 if day > position.entry_date else 0)
+
+
+def _reason_from_rejection(exc: BuyRejected) -> tuple[str, str]:
+    return str(exc.code or "rejected"), str(exc.text or "")
+
+
+# ── 买入 ────────────────────────────────────────────────────────────────
+
+def _opening_row(data: LiveMarketData, code: str, day: str, now_ms: int,
+                 *, plan_only: bool, auction_open: Optional[float] = None) -> dict:
+    history = data.daily(code, day)
+    opening = None
+    minutes = []
+    observed_ms = at(day, "09:25") if plan_only else int(now_ms)
+    if not plan_only:
+        minutes = data.minutes(code, day, now_ms)
+        opening = minutes[0].open
+        observed_ms = int(minutes[-1].timestamp)
+    if opening is None:
+        opening = auction_open if auction_open and auction_open > 0 else None
+    if opening is None:
+        opening = data.opening_from_auction(code, day)
+    if opening is None:
+        raise DataCoverageError(f"{day} {code} 缺少已验证开盘价/竞价开盘证据")
+    from dragon_quant.review_account.market import build_row
+    if plan_only:
+        row = build_row(history, day, opening, [], observed_ms, execution_price=None)
+    else:
+        # 开盘价仅用于开盘形态判定；bar_* 使用已确认分钟 K，避免过时参考价。
+        row = build_row(history, day, opening, minutes, observed_ms,
+                        execution_price=None)
+    row.update({
+        "phase": "open", "open": opening, "observed_at": observed_ms,
+        "bar_timestamp": observed_ms,
+        "bar_high": minutes[-1].high if minutes else opening,
+        "bar_low": minutes[-1].low if minutes else opening,
+        "bar_close": minutes[-1].close if minutes else opening,
+        "intraday_bars": [],
+        "data_quality": "auction_plan" if plan_only else "strict_1min",
+    })
+    return row
+
+
+def _bar_row(data: LiveMarketData, code: str, day: str, now_ms: int,
+             bar_ts: int) -> dict:
+    row = data.five_min_row(code, day, now_ms, bar_ts=bar_ts)
+    row["phase"] = "bar"
+    row["data_quality"] = "strict_5min"
+    return row
+
+
+def _evaluate_buy_candidate(cand: dict, row: dict, cfg: StrategyConfig,
+                            runtime, *, day: str, now_ms: int,
+                            sentiment_pct, account: dict,
+                            intraday_bars: list) -> dict:
+    code = cand.get("code", "")
+    detail = {
+        "code": code, "name": cand.get("name", ""), "rank": cand.get("rank"),
+        "passed": False, "reason_code": "no_signal", "reason_text": "",
+        "signal": None, "entry_priority": cand.get("entry_priority"),
+        "observed_at": row.get("observed_at"), "phase": row.get("phase"),
+        "data_quality": row.get("data_quality"),
+    }
+    try:
+        signal = runtime.evaluate_entry(
+            candidate=cand, row=row, cfg=cfg,
+            prev_row=row.get("prev_row"), hist_rows=row.get("hist_rows"),
+            intraday_bars=intraday_bars, sentiment_pct=sentiment_pct,
+            trade_date=day, timestamp=now_ms, phase=row.get("phase", "open"),
+            account=account)
+    except BuyRejected as exc:
+        detail["reason_code"], detail["reason_text"] = _reason_from_rejection(exc)
+        return detail
+    except StrategyRuntimeError as exc:
+        detail["reason_code"] = "strategy_runtime_error"
+        detail["reason_text"] = str(exc)
+        detail["error"] = True
+        return detail
+    if not signal:
+        note = getattr(runtime, "last_note", None)
+        code_note = getattr(runtime, "last_note_code", None)
+        detail["reason_code"] = code_note or "no_signal"
+        detail["reason_text"] = note or "策略未给出买入信号"
+        return detail
+    detail["passed"] = True
+    detail["reason_code"] = signal.get("code", "")
+    detail["reason_text"] = signal.get("reason_text", "")
+    detail["signal"] = signal
+    return detail
+
+
+def buy_eval_window(day: str, now_ms: int, time_str: str,
+                    *, allow_plan_only: bool = True) -> dict:
+    """共享买入时点窗口：09:25 计划/09:30 后新鲜重验、午休空闲、14:57 后禁新单。
+
+    - 09:25–09:30：仅 open 计划（不发送）；
+    - 09:30–09:35：open 形态新鲜重验；
+    - 09:35–11:30 / 13:00–14:57：phase=bar（有新鲜 5m 槽用已确认 5m 聚合，
+      13:00–13:05 无新 5m 槽时按已确认 1m 行评估但不把 1m 当 5m）；
+    - 午休 11:30–13:00、14:57 后不产生新买单（不重放旧槽位）。
+    """
+    if time_str < "09:25:00":
+        return {"mode": "pre_open", "window_ok": False, "reason": "pre_open",
+                "phase": None, "bar_ts": None, "plan_only": False,
+                "minute_row": False}
+    if time_str < "09:30:00":
+        if not allow_plan_only:
+            return {"mode": "idle", "window_ok": False, "reason": "plan_only",
+                    "phase": "open", "bar_ts": None, "plan_only": True,
+                    "minute_row": False}
+        return {"mode": "plan_only", "window_ok": True, "reason": "plan_only",
+                "phase": "open", "bar_ts": None, "plan_only": True,
+                "minute_row": False}
+    if "11:30:00" <= time_str < "13:00:00":
+        return {"mode": "idle", "window_ok": False, "reason": "lunch_break",
+                "phase": None, "bar_ts": None, "plan_only": False,
+                "minute_row": False}
+    if time_str >= "14:57:00":
+        return {"mode": "idle", "window_ok": False, "reason": "buy_window_closed",
+                "phase": None, "bar_ts": None, "plan_only": False,
+                "minute_row": False}
+    if time_str < "09:35:00":
+        return {"mode": "evaluate", "window_ok": True, "reason": "open_window",
+                "phase": "open", "bar_ts": None, "plan_only": False,
+                "minute_row": False}
+    targets = [t for t in bar_times(day) if t <= int(now_ms)]
+    target = targets[-1] if targets else None
+    if target is not None and int(now_ms) < target + 300_000:
+        # 午休后的 11:30 旧槽位不得在下午重放
+        if time_str >= "13:00:00" and target < at(day, "13:05"):
+            target = None
+        else:
+            return {"mode": "evaluate", "window_ok": True, "reason": "bar_window",
+                    "phase": "bar", "bar_ts": int(target), "plan_only": False,
+                    "minute_row": False}
+    return {"mode": "evaluate", "window_ok": True, "reason": "minute_bar_window",
+            "phase": "bar", "bar_ts": None, "plan_only": False,
+            "minute_row": True}
+
+
+def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
+                     data: LiveMarketData,
+                     context: dict, view: Optional[dict],
+                     runtime, runtime_resolver=None, *,
+                     phase: str = "open",
+                     plan_only: bool = False,
+                     bar_ts: Optional[int] = None,
+                     has_sell_intent: bool = False,
+                     auction_prices: Optional[dict] = None,
+                     blocked_codes: Optional[set] = None,
+                     minute_row: bool = False) -> dict:
+    """生成买入意图/决策（纯计算；plan_only/未确认券商时显式 planned/indicative）。"""
+    degraded = list(context.get("degraded") or [])
+    details: list[dict] = []
+    intents: list[dict] = []
+    if has_sell_intent:
+        return {"intents": [], "details": [], "degraded": degraded,
+                "skipped_reason": "sell_priority"}
+    if view and view.get("block_all"):
+        degraded.append(f"buy_blocked_by_account: {view.get('block_reason') or 'account_blocked'}")
+        return {"intents": [], "details": [], "degraded": degraded,
+                "skipped_reason": view.get("block_reason") or "account_blocked"}
+    if view and view.get("block_new_buys"):
+        reason = view.get("block_reason") or "reconciliation_block"
+        degraded.append(f"buy_blocked_by_reconciliation_or_risk: {reason}")
+        return {"intents": [], "details": [], "degraded": degraded,
+                "skipped_reason": reason}
+    account_state_obj = (view or {}).get("account_state")
+    if account_state_obj is None:
+        initial = float(getattr(cfg, "initial_cash", 100000.0))
+        account_state_obj = AccountState(initial, peak_equity=initial)
+    account = _account_dict(view)
+    equity = float(account.get("equity") or 0.0)
+    if equity <= 0:
+        equity = float(getattr(account_state_obj, "cash", 0.0) or 0.0)
+    risk_equity = (view or {}).get("risk_equity")
+    if risk_equity is None or float(risk_equity) <= 0:
+        risk_equity = equity
+    broker_confirmed = bool((view or {}).get("broker_confirmed"))
+    if plan_only:
+        # 计划/无券商确认：仅展示策略信号，不发放/不受资金约束；但 max_positions 仍执行
+        allow_buy, fired_gates, delevel = True, [], 1.0
+        equity = float(getattr(cfg, "initial_cash", 100000.0))
+        risk_equity = equity
+    else:
+        delevel, allow_buy, fired_gates = risk_governor(
+            cfg, account_state_obj, float(risk_equity))
+        if account_state_obj.consecutive_losses >= 6 and getattr(
+                cfg, "streak_delevel_enabled", False):
+            allow_buy = False
+        if account_state_obj.buys_today >= int(cfg.max_daily_buys):
+            allow_buy = False
+            fired_gates = [*fired_gates, "daily_buy_limit"]
+        if account_state_obj.sold_today:
+            allow_buy = False
+            fired_gates = [*fired_gates, "sold_today"]
+    if not allow_buy:
+        return {"intents": [], "details": [], "degraded": degraded,
+                "fired_gate": list(fired_gates),
+                "skipped_reason": "risk_gate"}
+    candidates = list(context.get("candidates") or [])
+    if not candidates:
+        return {"intents": [], "details": [], "degraded": degraded,
+                "fired_gate": list(fired_gates), "skipped_reason": "pool_empty"}
+    held_codes = {getattr(p, "code", "") for p in account_state_obj.positions or []}
+    held_codes |= {p.get("code", "") for p in ((view or {}).get("positions") or [])
+                   if isinstance(p, dict)}
+    if view:
+        held_codes |= set((view.get("sellable") or {}).keys())
+        nonterminal = ("pending", "accepted", "partial", "unknown", "closed_unresolved")
+        for o in view.get("orders") or []:
+            if o.get("side") == "BUY" and o.get("status") in nonterminal:
+                held_codes.add(o.get("code", ""))
+    held_codes.discard("")
+    remaining_slots = max(0, int(cfg.max_positions) - len(held_codes))
+    blocked_codes = set(blocked_codes or ())
+    for cand in candidates:
+        code = cand.get("code", "")
+        if not code:
+            continue
+        if code in held_codes:
+            details.append({"code": code, "name": cand.get("name", ""),
+                            "rank": cand.get("rank"), "passed": False,
+                            "reason_code": "already_holding",
+                            "reason_text": "已持有/已有持仓或在途买入占用仓位",
+                            "signal": None, "observed_at": None,
+                            "phase": None, "data_quality": None})
+            continue
+        if code in blocked_codes:
+            details.append({"code": code, "name": cand.get("name", ""),
+                            "rank": cand.get("rank"), "passed": False,
+                            "reason_code": "auction_unavailable",
+                            "reason_text": "当日竞价快照失败/未验证，阻止该标的新买",
+                            "signal": None, "observed_at": None,
+                            "phase": None, "data_quality": None})
+            degraded.append(f"{code} 竞价数据失败/未验证，阻止新买")
+            continue
+        if cand.get("unavailable"):
+            continue
+        if remaining_slots <= 0:
+            details.append({"code": code, "name": cand.get("name", ""),
+                            "rank": cand.get("rank"), "passed": False,
+                            "reason_code": "max_positions",
+                            "reason_text": "已达最大持仓数（含已有持仓与在途买入）",
+                            "signal": None, "observed_at": None,
+                            "phase": None, "data_quality": None})
+            continue
+        try:
+            if plan_only:
+                row = _opening_row(
+                    data, code, day, now_ms, plan_only=True,
+                    auction_open=(auction_prices or {}).get(code))
+            elif phase == "open":
+                row = _opening_row(
+                    data, code, day, now_ms, plan_only=False,
+                    auction_open=(auction_prices or {}).get(code))
+            else:
+                if bar_ts is None:
+                    if not minute_row:
+                        raise DataCoverageError("缺少已确认5分钟K时点")
+                    row = data.live_row(code, day, now_ms, "bar")
+                    row["phase"] = "bar"
+                    row["intraday_bars"] = []
+                    row["data_quality"] = "strict_1min"
+                else:
+                    row = _bar_row(data, code, day, now_ms, bar_ts)
+        except DataCoverageError as exc:
+            details.append({"code": code, "name": cand.get("name", ""),
+                            "rank": cand.get("rank"), "passed": False,
+                            "reason_code": "unavailable",
+                            "reason_text": str(exc), "signal": None,
+                            "observed_at": None, "phase": None,
+                            "data_quality": None})
+            degraded.append(f"{code} 行情不可用：{exc}")
+            continue
+        if plan_only:
+            ref_price = float(row.get("open"))
+            observed_at = int(row.get("observed_at") or at(day, "09:25"))
+        elif phase == "open":
+            # 开盘形态判定用 open；下单参考价用最新已确认分钟收盘价
+            ref_price = float(row.get("bar_close") or 0.0)
+            observed_at = int(row.get("observed_at") or 0)
+        else:
+            try:
+                minutes = data.minutes(code, day, now_ms)
+            except DataCoverageError as exc:
+                degraded.append(f"{code} 最新分钟不可用：{exc}")
+                details.append({"code": code, "name": cand.get("name", ""),
+                                "rank": cand.get("rank"), "passed": False,
+                                "reason_code": "unavailable",
+                                "reason_text": str(exc), "signal": None,
+                                "observed_at": None, "phase": None,
+                                "data_quality": None})
+                continue
+            latest = minutes[-1]
+            ref_price = float(latest.close)
+            observed_at = int(latest.timestamp)
+            row["observed_at"] = observed_at
+        if not math.isfinite(ref_price) or ref_price <= 0:
+            details.append({"code": code, "name": cand.get("name", ""),
+                            "rank": cand.get("rank"), "passed": False,
+                            "reason_code": "stale_quote",
+                            "reason_text": "无有效参考价", "signal": None,
+                            "observed_at": observed_at, "phase": row.get("phase"),
+                            "data_quality": row.get("data_quality")})
+            continue
+        intraday = row.get("intraday_bars") or []
+        if phase == "open" or plan_only:
+            intraday = []  # 开盘规则不需要 5 分钟窗口
+        detail = _evaluate_buy_candidate(
+            cand, row, cfg, runtime, day=day, now_ms=now_ms,
+            sentiment_pct=context.get("sentiment_pct"), account=account,
+            intraday_bars=intraday)
+        detail["observed_at"] = observed_at
+        details.append(detail)
+        if not detail.get("passed"):
+            continue
+        signal = detail["signal"] or {}
+        payload = signal.get("signal") or {}
+        position_pct = payload.get("position_pct")
+        strategy_ref = (payload.get("strategy_ref")
+                        or dict(getattr(runtime, "strategy_ref", {}) or {}))
+        strategy_id = (payload.get("strategy_id")
+                       or strategy_ref.get("strategy_id")
+                       or getattr(runtime, "strategy_id", ""))
+        if strategy_id and "strategy_id" not in strategy_ref:
+            strategy_ref = {**strategy_ref, "strategy_id": strategy_id}
+        if plan_only:
+            qty = planned_buy_quantity(cfg, ref_price, position_pct)
+        else:
+            avail = (view or {}).get("available_cash")
+            if avail is None:
+                # 未确认券商：仅按显式/配置本金给出指示性计划，不声称可执行
+                qty = planned_buy_quantity(cfg, ref_price, position_pct)
+            else:
+                scale = float(delevel or 1.0)
+                if getattr(cfg, "sentiment_sizing_enabled", False) and \
+                        context.get("sentiment_pct") is not None:
+                    scale *= max(0.0, float(context.get("sentiment_pct")))
+                if position_pct is not None and 0 < float(position_pct) < 100:
+                    scale *= float(position_pct) / 100.0
+                qty = buy_quantity(
+                    max(0.0, float(avail) / 1.01), equity, ref_price, cfg,
+                    budget_scale=scale)
+        if qty <= 0:
+            details.append({**detail, "passed": False,
+                            "reason_code": "insufficient_cash",
+                            "reason_text": "可用资金/仓位预算不足一手",
+                            "signal": None})
+            continue
+        confirmed = bool(not plan_only and broker_confirmed)
+        status = "planned" if plan_only else (
+            "confirmed" if confirmed else "indicative")
+        intents.append({
+            "account_id": (view or {}).get("account_id", ""),
+            "code": code, "name": cand.get("name", ""),
+            "side": "BUY", "leg": "buy",
+            "decision_ts": int(now_ms),
+            "decision_time": datetime.fromtimestamp(
+                int(now_ms) / 1000, SHANGHAI).isoformat(),
+            "bar_ts": int(row.get("bar_timestamp") or now_ms),
+            "observed_at": observed_at,
+            "ref_price": ref_price, "qty": int(qty),
+            "position_pct": position_pct, "exit_fraction": None,
+            "strategy_id": strategy_id, "strategy_ref": strategy_ref,
+            "reason_code": detail.get("reason_code", ""),
+            "reason_text": detail.get("reason_text", ""),
+            "phase": row.get("phase"), "window": phase,
+            "data_quality": row.get("data_quality"),
+            "status": status, "confirmed": confirmed,
+            "entry_priority": cand.get("entry_priority"),
+            "priority": int(signal.get("priority") or 0),
+        })
+        remaining_slots -= 1
+    intents.sort(key=lambda d: rank_key(
+        {"code": d["reason_code"], "priority": d.get("priority", 0),
+         "signal": {"position_pct": d.get("position_pct")}},
+        _candidate_for(d, candidates),
+        bool(getattr(cfg, "auction_ranking_enabled", False)),
+        bool(getattr(cfg, "factor_ranking_enabled", False))))
+    return {"intents": intents, "details": details, "degraded": degraded,
+            "fired_gate": list(fired_gates)}
+
+
+def _candidate_for(intent: dict, candidates: list[dict]) -> dict:
+    for cand in candidates:
+        if cand.get("code") == intent.get("code"):
+            return cand
+    return {}
+
+
+# ── 卖出 ────────────────────────────────────────────────────────────────
+
+def _sell_phase_and_bars(day: str, now_ms: int,
+                         five_bars: list,
+                         late_eval_ts: int = 0) -> tuple[str, list, Optional[int]]:
+    """返回 (phase, intraday_bars, late_ts)。
+
+    - 09:35/10:00 5 分钟确认窗口：仅提供聚合 5 分钟 ``intraday_bars``；
+    - 14:55 及延迟到 14:56（<14:57）的已确认 14:55 尾盘特征：``phase=late``，
+      同一 14:55 特征只允许评估一次（``late_eval_ts`` 持久化消费标记）；
+    - 其余分钟只用当前 1 分钟行，不把 1 分钟当 5 分钟。
+    """
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
+    hm = _dt.fromtimestamp(now_ms / 1000, ZoneInfo("Asia/Shanghai")).strftime("%H:%M")
+    ts_set = {b.timestamp for b in five_bars}
+    late_ts = at(day, "14:55")
+    if (hm in ("14:55", "14:56") and now_ms < at(day, "14:57")
+            and late_ts in ts_set and int(late_eval_ts or 0) != late_ts):
+        return "late", [b for b in five_bars if b.timestamp <= late_ts], late_ts
+    if hm in ("09:35", "10:00"):
+        target = at(day, hm)
+        if target in ts_set:
+            return "bar", [b for b in five_bars if b.timestamp <= target], None
+    return "bar", [], None
+
+
+def live_sell_intents(day: str, now_ms: int, cfg: StrategyConfig,
+                      data: LiveMarketData, view: Optional[dict],
+                      runtime, runtime_resolver=None, *,
+                      persist_peaks: bool = True,
+                      allow_unconfirmed: bool = False,
+                      only_strategy_id: Optional[str] = None,
+                      track_only: bool = False) -> dict:
+    """每分钟卖出评估：真实账本持仓 + 已确认 1 分钟/5 分钟行情。
+
+    价格触发规则始终使用当前已确认 1 分钟行（high/low/close/observed_at）；
+    聚合 5 分钟只作为 09:35/10:00 确认窗口与 14:55 尾盘特征的 ``intraday_bars``。
+    峰值/已评估分钟原子更新：先用「此前已观察峰值 + 错过的历史分钟高点」评估，
+    评估成功后再纳入当前分钟高点并记录 ``last_eval_bar_ts``；同一已完成分钟
+    不重复评估/前视。T+1 当日仓/暂不可卖/被冻结仍跟踪峰值。
+    ``track_only=True`` 仅推进峰值/已评估分钟（14:57–15:00 收盘审计），不产生卖出。
+    """
+    degraded: list[str] = []
+    details: list[dict] = []
+    intents: list[dict] = []
+    errors: list[dict] = []
+    peak_updates: list[dict] = []
+    rows = list((view or {}).get("ledger_positions_rows") or [])
+    if not rows:
+        return {"intents": [], "details": [], "degraded": degraded,
+                "errors": errors, "peak_updates": peak_updates,
+                "data_quality": "strict_1min"}
+    account = _account_dict(view)
+    sellable = (view or {}).get("sellable") or {}
+    broker_confirmed = bool((view or {}).get("broker_confirmed"))
+    blocked_exit = set((view or {}).get("exit_blocked_codes") or [])
+    for prow in rows:
+        try:
+            code = prow["code"]
+            ref = prow.get("strategy_ref") or {}
+            if only_strategy_id:
+                owner = (ref.get("strategy_id")
+                         or prow.get("strategy_id") or "")
+                if owner != only_strategy_id:
+                    continue
+            pos = Position(
+                code, prow.get("name", ""), int(prow["qty"]), prow["entry_date"],
+                float(prow["entry_price"]), float(prow["cost"]), "", "",
+                {"entry_ts": int(prow.get("entry_ts") or 0),
+                 "strategy_ref": ref},
+                highest_return=float(prow.get("highest_return") or 0.0),
+                highest_price=float(prow.get("highest_price") or prow["entry_price"]),
+                took_profit_half=bool(prow.get("took_profit_half")),
+                strategy_ref=dict(ref),
+            )
+            try:
+                minutes = data.minutes(code, day, now_ms)
+                five = [] if track_only else data.five_min_bars(code, day, now_ms)
+            except DataCoverageError as exc:
+                degraded.append(f"{code} 行情不可用，跳过卖出评估/峰值更新：{exc}")
+                details.append({"code": code, "side": "SELL", "passed": False,
+                                "reason_code": "unavailable",
+                                "reason_text": str(exc)})
+                continue
+            current = minutes[-1]
+            last_eval = int(prow.get("last_eval_bar_ts") or 0)
+            if current.timestamp <= last_eval:
+                # 同一已完成 bar 不重复评估/推进峰值（多次 --once/poll<60s）
+                continue
+            entry_ts = int(prow.get("entry_ts") or 0)
+            entry_price = float(prow["entry_price"] or 0.0)
+
+            def _eligible(bar) -> bool:
+                return int(bar.timestamp) - 60_000 >= entry_ts
+
+            prior_late_eval = int(prow.get("late_eval_ts") or 0)
+            phase = None
+            late_ts = None
+            ibars: list = []
+            eval_ts = int(current.timestamp)
+            if (not track_only and not (pos.entry_date >= day)):
+                # 卖出路径先确定评估目标时点（延迟 14:55 尾盘特征评估 14:55 行，
+                # 但下单参考价使用当前分钟新鲜价格）；不可卖/无可用数量也无需行。
+                ledger_qty_tmp = int(prow["qty"])
+                avail_tmp = (int(sellable.get(code, 0)) if broker_confirmed
+                             else (ledger_qty_tmp if allow_unconfirmed else 0))
+                if code not in blocked_exit and avail_tmp > 0:
+                    phase, ibars, late_ts = _sell_phase_and_bars(
+                        day, now_ms, five, prior_late_eval)
+                    if (phase == "late" and late_ts is not None
+                            and int(late_ts) < int(current.timestamp)):
+                        eval_ts = int(late_ts)
+            missed = [b for b in minutes
+                      if last_eval < int(b.timestamp) < eval_ts
+                      and _eligible(b)]
+            pre_high = float(pos.highest_price)
+            for b in missed:
+                pre_high = max(pre_high, float(b.high))
+            pre_ret = max(float(pos.highest_return),
+                          (pre_high / entry_price - 1) * 100
+                          if entry_price else 0.0)
+            pos.highest_price = pre_high
+            pos.highest_return = pre_ret
+
+            is_today = pos.entry_date >= day
+            ledger_qty = int(prow["qty"])
+            if broker_confirmed:
+                avail = int(sellable.get(code, 0))
+            elif allow_unconfirmed:
+                avail = ledger_qty
+            else:
+                avail = 0
+            eval_ok = True
+            signal = None
+            rt = None
+            new_late_eval = prior_late_eval
+            had_intent = False
+            if track_only:
+                eval_ok = True
+            elif is_today:
+                details.append({"code": code, "side": "SELL", "passed": False,
+                                "reason_code": "t_plus_one",
+                                "reason_text": "T+1 当日仓不可卖（峰值仍跟踪）"})
+            elif code in blocked_exit:
+                details.append({"code": code, "side": "SELL", "passed": False,
+                                "reason_code": "exit_blocked_conflict",
+                                "reason_text": "该标的存在未解决冲突/在途委托，保护性退出暂缓（峰值仍跟踪）"})
+            elif avail <= 0:
+                details.append({"code": code, "side": "SELL", "passed": False,
+                                "reason_code": "insufficient_position",
+                                "reason_text": "无可确认可卖数量（T+1/冻结/无持仓）"})
+            else:
+                eval_ok = False
+                if phase is None:
+                    phase, ibars, late_ts = _sell_phase_and_bars(
+                        day, now_ms, five, prior_late_eval)
+                if phase == "late" and late_ts is not None:
+                    new_late_eval = int(late_ts)
+                try:
+                    # 价格规则使用当前 1 分钟行；5 分钟仅作 confirmation/late 投影；
+                    # 延迟尾盘特征用已确认 14:55 行评估，下单参考价另取当前分钟。
+                    row_ms = eval_ts if eval_ts != int(current.timestamp) else now_ms
+                    row = data.live_row(code, day, row_ms, phase)
+                    row["phase"] = phase
+                    row["intraday_bars"] = ibars
+                    row["data_quality"] = "strict_5min" if ibars else "strict_1min"
+                except DataCoverageError as exc:
+                    degraded.append(f"{code} 无法构造行，跳过卖出评估：{exc}")
+                    details.append({"code": code, "side": "SELL", "passed": False,
+                                    "reason_code": "unavailable",
+                                    "reason_text": str(exc)})
+                    continue
+                try:
+                    rt = _runtime_for_position(pos, runtime, runtime_resolver, cfg)
+                    signal = rt.evaluate_exit(
+                        position=pos, row=row, hold_days=_hold_days(pos, row, day),
+                        cfg=cfg, intraday_bars=ibars,
+                        trade_date=day, timestamp=now_ms, phase=phase,
+                        account=account)
+                    eval_ok = True
+                except StrategyRuntimeError as exc:
+                    errors.append({"code": code, "error": str(exc)})
+                    degraded.append(f"{code} 退出策略执行失败：{exc}")
+                    eval_ok = False
+                    signal = None
+                except Exception as exc:  # noqa: BLE001 - 单品隔离
+                    errors.append({"code": code, "error": f"{type(exc).__name__}: {exc}"})
+                    degraded.append(f"{code} 卖出评估异常：{type(exc).__name__}: {exc}")
+                    eval_ok = False
+                    signal = None
+                if signal is None and rt is not None and getattr(rt, "last_note", None):
+                    details.append({
+                        "code": code, "side": "SELL", "passed": False,
+                        "reason_code": getattr(rt, "last_note_code", None)
+                        or "strategy_degraded",
+                        "reason_text": rt.last_note,
+                    })
+                    degraded.append(f"{code} 策略降级：{rt.last_note}")
+                if signal and eval_ok:
+                    payload = signal.get("signal") or {}
+                    fraction = payload.get("exit_fraction")
+                    reason_code = signal.get("code", "")
+                    exit_cfg = getattr(rt, "controls", None) or cfg
+                    requested = sell_quantity(pos, reason_code, exit_cfg, fraction)
+                    qty = min(int(requested), int(avail))
+                    if qty > 0:
+                        leg = ("half_sell" if is_half_sell(reason_code, fraction)
+                               else "sell")
+                        strategy_ref = (payload.get("strategy_ref")
+                                        or pos.strategy_ref or {})
+                        strategy_id = (payload.get("strategy_id")
+                                       or strategy_ref.get("strategy_id")
+                                       or prow.get("strategy_id")
+                                       or getattr(rt, "strategy_id", ""))
+                        confirmed = bool(broker_confirmed)
+                        # 下单参考价/新鲜观察时间始终取当前最新已确认分钟，
+                        # 避免延迟 14:55 特征用旧价发单（收盘前仍有效）。
+                        fresh_bar = minutes[-1]
+                        ref_price = float(fresh_bar.close)
+                        observed_at = int(fresh_bar.timestamp)
+                        intents.append({
+                            "account_id": (view or {}).get("account_id", ""),
+                            "code": code, "name": prow.get("name", ""),
+                            "side": "SELL", "leg": leg,
+                            "decision_ts": int(now_ms),
+                            "decision_time": datetime.fromtimestamp(
+                                int(now_ms) / 1000, SHANGHAI).isoformat(),
+                            "bar_ts": int(row.get("bar_timestamp") or eval_ts),
+                            "observed_at": observed_at,
+                            "ref_price": ref_price,
+                            "qty": int(qty), "position_pct": None,
+                            "exit_fraction": fraction,
+                            "strategy_id": strategy_id,
+                            "strategy_ref": strategy_ref,
+                            "reason_code": reason_code,
+                            "reason_text": signal.get("reason_text", ""),
+                            "phase": phase,
+                            "window": "late_1455" if phase == "late" else "minute",
+                            "data_quality": row.get("data_quality"),
+                            "status": "confirmed" if confirmed else "indicative",
+                            "confirmed": confirmed,
+                            "requested_qty": int(requested),
+                            "capped_by_broker_available": bool(
+                                broker_confirmed and qty < int(requested)),
+                            "peak_before": float(pre_high),
+                        })
+                        had_intent = True
+                        if not confirmed:
+                            intents[-1]["unconfirmed_reason"] = "broker_unavailable"
+                        details.append({"code": code, "side": "SELL",
+                                        "passed": True,
+                                        "reason_code": reason_code,
+                                        "reason_text": signal.get("reason_text", ""),
+                                        "qty": int(qty)})
+            if not eval_ok:
+                # 策略失败不消费本分钟：保留 last_eval/峰值以便重试（不推进前视）
+                continue
+            new_high = pre_high
+            for b in minutes:
+                if (last_eval < int(b.timestamp) <= int(current.timestamp)
+                        and _eligible(b)):
+                    new_high = max(new_high, float(b.high))
+            new_ret = max(pre_ret, (new_high / entry_price - 1) * 100
+                          if entry_price else 0.0)
+            if (new_high != float(prow.get("highest_price") or 0.0)
+                    or new_ret != float(prow.get("highest_return") or 0.0)
+                    or int(current.timestamp) != last_eval
+                    or new_late_eval != prior_late_eval):
+                peak_updates.append({
+                    "position_id": prow["id"], "code": code,
+                    "highest_price": new_high,
+                    "highest_return": new_ret,
+                    "last_eval_bar_ts": int(current.timestamp),
+                    "late_eval_ts": new_late_eval,
+                    "had_intent": bool(had_intent),
+                })
+        except Exception as exc:  # noqa: BLE001 - 单 code 隔离，不阻断其它持仓
+            code = prow.get("code", "") if isinstance(prow, dict) else ""
+            errors.append({"code": code,
+                           "error": f"{type(exc).__name__}: {exc}"})
+            degraded.append(f"{code} 卖出处理异常：{type(exc).__name__}: {exc}")
+            continue
+    intents.sort(key=lambda d: d["side"] != "SELL")
+    return {"intents": intents, "details": details, "degraded": degraded,
+            "errors": errors, "peak_updates": peak_updates,
+            "data_quality": "strict_1min"}
+
+
+def prepare_live_inputs(day: str, *, services=None,
+                        workspace_config=None, cancel=None) -> dict:
+    """实时前置：真实 auction.run_auction → factor.build（只走公共用例）。
+
+    ``cancel`` 为可选 Event/可调用中止信号；在子步骤之间协作取消，取消后不再
+    启动后续耗时构建，返回 ``ok=False`` / ``prep_cancelled``。
+    """
+    result = {
+        "day": day, "ok": False, "auction_ok": False, "auction_empty": False,
+        "auction": {}, "auction_failed_codes": [], "factor_ok": False,
+        "factor": {}, "factor_dates": [], "factor_empty": True,
+        "degraded": [], "raw": {},
+    }
+    def _cancelled() -> bool:
+        if cancel is None:
+            return False
+        checker = getattr(cancel, "is_set", None)
+        if callable(checker):
+            return bool(checker())
+        return bool(cancel() if callable(cancel) else cancel)
+    def _finish_cancelled(stage: str) -> dict:
+        result["ok"] = False
+        result["buy_allowed"] = False
+        result["cancelled"] = True
+        result["degraded"].append(f"prep_cancelled:{stage}")
+        return result
+    if _cancelled():
+        return _finish_cancelled("before_auction")
+    try:
+        outcome = run_auction(pool="prep", days=None, services=services)
+        payload = dict(getattr(outcome, "payload", None) or {})
+        mode = getattr(outcome, "mode", "collect")
+        exit_code = int(getattr(outcome, "exit_code", 0) or 0)
+        result["auction"] = {
+            "mode": mode, "exit_code": exit_code, "ok": bool(payload.get("ok")),
+            "pool_empty": bool(payload.get("pool_empty")),
+            "candidate_codes": payload.get("candidate_codes"),
+            "snapshot_saved_count": payload.get("snapshot_saved_count"),
+            "snapshots": payload.get("snapshots"),
+            "failed": payload.get("failed"),
+            "failed_count": len(payload.get("failed") or []),
+            "quote_missing": payload.get("quote_missing"),
+            "warnings": list(getattr(outcome, "warnings", None) or []),
+            "error": payload.get("error"),
+        }
+        auction_ok = (exit_code == 0 and payload.get("ok") is not False)
+        failed = payload.get("failed") or []
+        quote_missing = payload.get("quote_missing")
+        blocked: set[str] = set()
+        for item in failed if isinstance(failed, list) else []:
+            if isinstance(item, dict) and item.get("code"):
+                blocked.add(str(item["code"]))
+            elif isinstance(item, str) and item:
+                blocked.add(item)
+        if isinstance(payload.get("failed_codes"), list):
+            blocked |= {str(x) for x in payload["failed_codes"] if x}
+        if isinstance(quote_missing, list):
+            for item in quote_missing:
+                if isinstance(item, dict) and item.get("code"):
+                    blocked.add(str(item["code"]))
+                elif isinstance(item, str) and item:
+                    blocked.add(item)
+        result["auction_failed_codes"] = sorted(blocked)
+        result["auction_ok"] = auction_ok
+        result["auction_empty"] = bool(payload.get("pool_empty"))
+        if not auction_ok:
+            result["degraded"].append(
+                f"auction_unavailable: {payload.get('error') or 'exit_code=' + str(exit_code)}")
+            if failed:
+                result["degraded"].append(
+                    f"auction_snapshot_failures: {len(failed)}（损坏/未验证/失败快照）")
+        elif result["auction_empty"]:
+            result["degraded"].append("auction_pool_empty: 当日竞价候选池为空")
+        if blocked and auction_ok:
+            result["degraded"].append(
+                f"auction_per_code_unavailable: {','.join(sorted(blocked))}（阻止对应标的新买）")
+    except Exception as exc:  # noqa: BLE001
+        result["auction"] = {"error": f"{type(exc).__name__}: {exc}"}
+        result["degraded"].append(
+            f"auction_failed: {type(exc).__name__}: {exc}")
+    if _cancelled():
+        return _finish_cancelled("after_auction")
+
+    # 因子构建：今日只构建 auction 系（无 scan 不用全量）+ workspace 因子；
+    # 历史候选日按需构建（前置候选日期），并检查实际产出（不以 ok 掩盖无数据）。
+    try:
+        from dragon_quant.infra.factor import registry as freg, service as fservice
+        specs = list(freg.FACTOR_SPECS)
+        if workspace_config is not None:
+            try:
+                from dragon_quant.workspace.factors import combined_specs
+                specs = combined_specs(workspace_config)
+            except Exception as exc:  # noqa: BLE001
+                result["degraded"].append(f"workspace_factor_load: {exc}")
+        today_names = [s.name for s in specs if s.source == "auction"]
+        ws_names = [s.name for s in specs if getattr(s, "owner", "") in
+                    ("workspace", "user") or "." in s.name]
+        today_names = sorted(set(today_names + ws_names))
+        if not today_names:
+            today_names = [s.name for s in specs if s.source == "auction"]
+        if _cancelled():
+            return _finish_cancelled("before_factor")
+        build = fservice.build(date=day, only=today_names, services=services,
+                               specs=specs)
+        if _cancelled():
+            return _finish_cancelled("after_factor")
+        report = (build.get("reports") or [{}])[0]
+        report_factors = report.get("factors") or {}
+        produced_by = {}
+        for name, entry in report_factors.items():
+            entry = entry or {}
+            status = entry.get("status")
+            rows = int(entry.get("rows") or 0)
+            if status == "ok" and rows > 0:
+                produced_by[str(name)] = rows
+        produced = sum(produced_by.values())
+        # 只信本次 build 报告实际写入的行，不把旧/残留库行当作成功证据
+        factor_ok = bool(build.get("ok")) and produced > 0
+        result["factor"] = {
+            "ok": bool(build.get("ok")), "dates": build.get("dates"),
+            "build_ids": build.get("build_ids"), "produced": produced,
+            "produced_by": produced_by,
+            "warnings": list(report.get("warnings") or [])[:10],
+            "statuses": {name: (entry or {}).get("status")
+                         for name, entry in report_factors.items()},
+        }
+        result["factor_ok"] = factor_ok
+        result["factor_empty"] = produced == 0
+        if not build.get("ok"):
+            result["degraded"].append("factor_build_failed")
+        elif produced == 0:
+            result["degraded"].append("factor_build_no_data")
+        # 历史候选日期（T-1 快照/近 5 日）所需的历史/已完成因子（含非财务源）
+        from dragon_quant.review_account.market import candidate_dates
+        from dragon_quant.review_account.auction.collect import _trade_calendar
+        hist_dates: list[str] = []
+        try:
+            cal = _trade_calendar(services) or []
+            hist_dates = candidate_dates(list(cal), day, 5)
+        except Exception:
+            hist_dates = []
+        result["factor_dates"] = hist_dates
+        hist_names = [s.name for s in specs if s.source != "fin"]
+        for hday in hist_dates:
+            if _cancelled():
+                return _finish_cancelled("history_factor")
+            try:
+                hb = fservice.build(date=hday, only=hist_names,
+                                    services=services, specs=specs)
+                hreport = (hb.get("reports") or [{}])[0]
+                hproduced = sum(
+                    int((entry or {}).get("rows") or 0)
+                    for entry in (hreport.get("factors") or {}).values()
+                    if (entry or {}).get("status") == "ok")
+                result["raw"][f"factor_{hday}"] = {
+                    "ok": hb.get("ok"), "produced": hproduced,
+                    "build_ids": hb.get("build_ids"),
+                    "dates": hb.get("dates"),
+                }
+            except Exception as exc:  # noqa: BLE001
+                result["raw"][f"factor_{hday}"] = {
+                    "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    except Exception as exc:  # noqa: BLE001
+        result["factor"] = {"error": f"{type(exc).__name__}: {exc}"}
+        result["degraded"].append(
+            f"factor_failed: {type(exc).__name__}: {exc}")
+    # 明确空池（auction ok + 空池）不算前置故障；非空池但 build 无数据必须阻断买入。
+    empty_ok = bool(result["auction_ok"] and result["auction_empty"]
+                    and result["factor_empty"]
+                    and not result["auction_failed_codes"])
+    result["ok"] = bool(result["auction_ok"]) and (
+        bool(result["factor_ok"]) or empty_ok)
+    result["buy_allowed"] = bool(result["ok"])
+    if result["auction_ok"] and result["auction_empty"] and result["factor_empty"]:
+        result["degraded"].append(
+            "auction_empty: 当日无候选，不产生买入计划（明确空池，非数据损坏）")
+    return result

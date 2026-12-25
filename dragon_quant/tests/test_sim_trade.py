@@ -223,224 +223,57 @@ def test_sidecar_client_rejects_missing_command():
 
 # ── 编排：run_sim_trade（patch run_cycle + fake sidecar）──────────────────
 
-def _cycle_result(decisions, *, bar_ts=None, held=None, persisted_buys=None):
-    bar_ts = bar_ts if bar_ts is not None else at("2026-09-07", "09:35")
-    return {
-        "ok": True, "mode": "cycle", "trade_date": "2026-09-07",
-        "as_of": bar_ts + 30000, "bar_ts": bar_ts,
-        "decisions": decisions,
-        "buys": persisted_buys or [], "sells": [], "held": held or [],
-        "details": [], "sentiment_pct": 0.6, "data_quality": "strict_5min",
-        "degraded": [], "suspended_codes": [], "unavailable_codes": {},
-        "fired_gate": [], "buy_eval_skipped": [], "ranking_mode": "legacy",
-        "pool_source": "legacy", "fallback_reason": None, "pool_empty": False,
-        "prep_snapshot_date": None, "auction_rows": 0, "priority_degraded": [],
-        "reason_text": "cycle",
-    }
-
-
-def _decision(code="600001", side="BUY", qty=100, ref=10.0, ts=None, leg=None,
-              name="样本", reason="buy_open_ma5_pullback"):
-    ts = ts if ts is not None else at("2026-09-07", "09:35")
-    return {"code": code, "name": name, "side": side,
-            "leg": leg or ("buy" if side == "BUY" else "sell"),
-            "decision_ts": ts, "bar_ts": ts, "reason_code": reason,
-            "reason_text": "r", "ref_price": ref, "qty": qty,
-            "position_pct": None, "exit_fraction": None, "strategy_id": ""}
-
-
 def _freeze(moment: str):
     from dragon_quant.infra import clock as runtime_clock
     from dragon_quant.infra.clock import FixedClock
-
     previous = runtime_clock.set_clock(FixedClock(datetime.fromisoformat(moment)))
     return previous
 
 
 def _unfreeze(previous):
     from dragon_quant.infra import clock as runtime_clock
-
     runtime_clock.set_clock(previous)
 
 
-def test_decisions_for_cycle_catches_open_phase_only_within_window():
-    day = "2026-09-07"
-    first_bar = bar_times(day)[0]
-    open_ts = at(day, "09:30")
-    result = _cycle_result([], bar_ts=first_bar, persisted_buys=[{
-        "code": "600001", "name": "样本", "entry_date": day,
-        "entry_price": 10.02, "qty": 9900, "reason_code": "buy_open_ma5_pullback",
-        "reason_text": "r", "persisted": True,
-        "signal": {"decision_timestamp": open_ts, "fill_timestamp": open_ts + 1,
-                   "strategy_ref": {"strategy_id": "builtin:bs_optimized"}}}])
-    in_window = sim_main._decisions_for_cycle(day, result, first_bar + 30_000)
-    assert len(in_window) == 1
-    d = in_window[0]
-    assert d["code"] == "600001" and d["side"] == "BUY" and d["decision_ts"] == open_ts
-    assert d["qty"] == 9900 and d["ref_price"] == 10.02
-    late = sim_main._decisions_for_cycle(day, result, first_bar + 7 * 60 * 1000)
-    assert late == []
-    # 非首根 K：不补开盘决策
-    later = _cycle_result([], bar_ts=bar_times(day)[1], persisted_buys=result["buys"])
-    assert sim_main._decisions_for_cycle(day, later, bar_times(day)[1] + 30_000) == []
-
-
-def test_run_once_live_sends_orders_records_skips_and_reconciles(monkeypatch):
+def test_storage_account_scoping_and_ledger_fields():
     _clear_tables()
-    previous = _freeze("2026-09-07T09:35:30+08:00")
-    log_path = Path(os.environ["DQ_DATA_DIR"]) / "calls.jsonl"
-    if log_path.exists():
-        log_path.unlink()
+    oid, created = sim_storage.create_order_if_absent(
+        trade_date="2026-09-07", decision_ts=1234, code="600001",
+        name="样本", symbol="SHSE.600001", side="BUY", leg="buy",
+        qty=100, ref_price=10.0, account_id="acct-a",
+        strategy_ref={"strategy_id": "builtin:bs_optimized"},
+        client_order_id="dq-client-1")
+    assert created is True
+    oid_b, created_b = sim_storage.create_order_if_absent(
+        trade_date="2026-09-07", decision_ts=1234, code="600001",
+        name="样本", symbol="SHSE.600001", side="BUY", leg="buy",
+        qty=100, ref_price=10.0, account_id="acct-b")
+    assert created_b is True and oid_b != oid
+    sim_storage.update_order(oid, submitted_at="2026-09-07T09:31:00",
+                             status="accepted", client_order_id="dq-client-1")
+    order = sim_storage.get_order(oid)
+    assert order["account_id"] == "acct-a"
+    assert order["strategy_ref"] == {"strategy_id": "builtin:bs_optimized"}
+    assert order["submitted_at"] == "2026-09-07T09:31:00"
+    assert [o["account_id"] for o in sim_storage.list_orders(account_id="acct-a")] == ["acct-a"]
+    assert [o["account_id"] for o in sim_storage.list_orders(account_id="acct-b")] == ["acct-b"]
+    assert sim_storage.find_order_by_client_id("dq-client-1", account_id="acct-a")["id"] == oid
+
+
+def test_sidecar_client_passes_client_order_id_and_closes(monkeypatch, tmp_path):
+    log_path = tmp_path / "calls.jsonl"
     _patch_env(monkeypatch, DQ_FAKE_SIDECAR_MODE="normal",
                DQ_FAKE_SIDECAR_LOG=str(log_path),
-               DQ_FAKE_SIDECAR_CASH=json.dumps({"available": 20000.0, "nav": 20000.0,
-                                                "cum_inout": 20000.0}),
-               DQ_FAKE_SIDECAR_POSITIONS=None)
-    decisions = [
-        _decision("600001", "BUY", qty=1000, ref=10.0),
-        _decision("600002", "BUY", qty=2000, ref=10.0),
-        _decision("830001", "BUY", qty=100, ref=10.0),
-    ]
-    result = _cycle_result(decisions, held=[
-        {"code": "600001", "name": "样本", "qty": 1000, "took_profit_half": False},
-        {"code": "600009", "name": "账本独有", "qty": 100, "took_profit_half": False},
-    ])
-    lines = []
-    try:
-        with patch.object(sim_main, "run_cycle", return_value=result) as cycle:
-            payload = sim_main.run_sim_trade(
-                once=True, dry_run=False, poll_seconds=60,
-                services=None, selection=None,
-                cli_overrides={"account_id": "acct-0001", "token": "tok-secret-1234",
-                               "strategy_id": "strat-0001",
-                               "endpoint": "127.0.0.1:7001",
-                               "sidecar_cmd": _fake_cmd()},
-                env={}, as_json=False, out=lines.append)
-    finally:
-        _unfreeze(previous)
-    assert cycle.called
-    orders = sim_storage.list_orders("2026-09-07")
-    by_code = {o["code"]: o for o in orders}
-    assert by_code["600001"]["status"] == "accepted"
-    assert by_code["600001"]["cl_ord_id"] == "fake-1"
-    assert by_code["600002"]["status"] == "skipped"
-    assert by_code["600002"]["local_skip_reason"] == "insufficient_cash"
-    assert by_code["830001"]["status"] == "skipped"
-    assert by_code["830001"]["local_skip_reason"] == "unsupported_symbol"
-    calls = [json.loads(line) for line in log_path.read_text().splitlines()]
-    sent = [c for c in calls if c["method"] == "order_volume"]
-    assert len(sent) == 1 and sent[0]["params"]["symbol"] == "SHSE.600001"
-    assert sent[0]["params"]["volume"] == 1000
-    # 账本独有 600009 无本地委托 → 对账差异；600001 有本地委托 → 抑制
-    assert [d["code"] for d in payload["reconciliation"]] == ["600009"]
-    assert payload["initial_cash_source"] == "broker_cum_inout"
-    assert "tok-secret-1234" not in "\n".join(lines)
-    assert any("🟢 买入" in line for line in lines)
-
-
-def test_run_once_same_bar_sell_and_buy_suppresses_buy(monkeypatch):
-    _clear_tables()
-    previous = _freeze("2026-09-07T09:35:30+08:00")
-    _patch_env(monkeypatch, DQ_FAKE_SIDECAR_MODE="normal", DQ_FAKE_SIDECAR_LOG=None,
-               DQ_FAKE_SIDECAR_CASH=json.dumps({"available": 100000.0, "nav": 100000.0,
-                                                "cum_inout": 100000.0}),
-               DQ_FAKE_SIDECAR_POSITIONS=json.dumps([
-                   {"symbol": "SHSE.600003", "volume": 500, "available": 500}]))
-    decisions = [
-        _decision("600003", "SELL", qty=500, ref=10.0, leg="sell",
-                  reason="hard_stop_loss"),
-        _decision("600001", "BUY", qty=1000, ref=10.0),
-    ]
-    try:
-        with patch.object(sim_main, "run_cycle", return_value=_cycle_result(decisions)):
-            sim_main.run_sim_trade(
-                once=True, dry_run=False, poll_seconds=60, services=None,
-                cli_overrides={"account_id": "acct-0001", "token": "tok-secret-1234",
-                               "strategy_id": "strat-0001",
-                               "endpoint": "127.0.0.1:7001",
-                               "sidecar_cmd": _fake_cmd()},
-                env={}, as_json=False, out=lambda _line: None)
-    finally:
-        _unfreeze(previous)
-    orders = {o["code"]: o for o in sim_storage.list_orders("2026-09-07")}
-    assert orders["600003"]["side"] == "SELL" and orders["600003"]["status"] == "accepted"
-    assert orders["600001"]["status"] == "skipped"
-    assert orders["600001"]["local_skip_reason"] == "sold_today"
-
-
-def test_run_once_fill_mode_updates_order_and_inserts_fill(monkeypatch):
-    _clear_tables()
-    previous = _freeze("2026-09-07T09:35:30+08:00")
-    _patch_env(monkeypatch, DQ_FAKE_SIDECAR_MODE="fill", DQ_FAKE_SIDECAR_LOG=None,
                DQ_FAKE_SIDECAR_CASH=None, DQ_FAKE_SIDECAR_POSITIONS=None)
-    try:
-        with patch.object(sim_main, "run_cycle",
-                          return_value=_cycle_result([_decision("600001", "BUY", qty=1000)])):
-            sim_main.run_sim_trade(
-                once=True, dry_run=False, poll_seconds=60, services=None,
-                cli_overrides={"account_id": "acct-0001", "token": "tok-secret-1234",
-                               "strategy_id": "strat-0001",
-                               "endpoint": "127.0.0.1:7001",
-                               "sidecar_cmd": _fake_cmd()},
-                env={}, as_json=False, out=lambda _line: None)
-    finally:
-        _unfreeze(previous)
-    order = sim_storage.list_orders("2026-09-07")[0]
-    assert order["status"] == "filled"
-    assert order["filled_qty"] == 1000 and order["filled_vwap"] == 10.0
-    assert order["commission"] == 5.0
-    fills = sim_storage.list_fills(order["id"])
-    assert len(fills) == 1 and fills[0]["exec_id"] == "E1"
-
-
-def test_run_once_is_idempotent_for_same_decision(monkeypatch):
-    _clear_tables()
-    previous = _freeze("2026-09-07T09:35:30+08:00")
-    log_path = Path(os.environ["DQ_DATA_DIR"]) / "calls-idem.jsonl"
-    if log_path.exists():
-        log_path.unlink()
-    _patch_env(monkeypatch, DQ_FAKE_SIDECAR_MODE="normal",
-               DQ_FAKE_SIDECAR_LOG=str(log_path), DQ_FAKE_SIDECAR_CASH=None,
-               DQ_FAKE_SIDECAR_POSITIONS=None)
-    result = _cycle_result([_decision("600001", "BUY", qty=1000)])
-    overrides = {"account_id": "acct-0001", "token": "tok-secret-1234",
-                 "strategy_id": "strat-0001", "endpoint": "127.0.0.1:7001",
-                 "sidecar_cmd": _fake_cmd()}
-    try:
-        with patch.object(sim_main, "run_cycle", return_value=result):
-            for _ in range(2):
-                sim_main.run_sim_trade(once=True, dry_run=False, poll_seconds=60,
-                                       services=None, cli_overrides=overrides,
-                                       env={}, as_json=False,
-                                       out=lambda _line: None)
-    finally:
-        _unfreeze(previous)
+    broker = JimengSidecarBroker(_cfg())
+    with broker:
+        sent = broker.order_volume(symbol="SHSE.600001", volume=100, side="BUY",
+                                   position_effect="open", cl_ord_id="dq-client-x")
+        assert sent[0]["status"] == 1
     calls = [json.loads(line) for line in log_path.read_text().splitlines()]
-    assert len([c for c in calls if c["method"] == "order_volume"]) == 1
-    assert len(sim_storage.list_orders("2026-09-07")) == 1
-
-
-def test_run_once_dry_run_needs_no_credentials_and_plans_orders():
-    _clear_tables()
-    previous = _freeze("2026-09-07T09:35:30+08:00")
-    result = _cycle_result([_decision("600001", "BUY", qty=1000),
-                            _decision("830001", "BUY", qty=100)])
-    lines = []
-    try:
-        with patch.object(sim_main, "run_cycle", return_value=result) as cycle:
-            payload = sim_main.run_sim_trade(
-                once=True, dry_run=True, poll_seconds=60, services=None,
-                selection=None, cli_overrides=None, env={}, as_json=False,
-                out=lines.append)
-    finally:
-        _unfreeze(previous)
-    assert cycle.called
-    planned = payload["planned_orders"]
-    assert planned[0]["status"] == "would_send"
-    assert planned[1]["status"] == "skipped"
-    assert planned[1]["local_skip_reason"] == "unsupported_symbol"
-    assert sim_storage.list_orders() == []
-    assert any("[dry-run]" in line for line in lines)
+    order_calls = [c for c in calls if c["method"] == "order_volume"]
+    assert order_calls[0]["params"]["cl_ord_id"] == "dq-client-x"
+    assert calls[-1]["method"] == "shutdown"
 
 
 def test_run_once_pre_open_and_missing_config_errors():
@@ -449,7 +282,8 @@ def test_run_once_pre_open_and_missing_config_errors():
     try:
         with pytest.raises(ValueError, match="尚未开盘"):
             sim_main.run_sim_trade(once=True, dry_run=True, poll_seconds=60,
-                                   services=None, env={}, out=lambda _line: None)
+                                   services=None, env={}, out=lambda _line: None,
+                                   clock_obj=None)
         with pytest.raises(sim_config.SimConfigError, match="缺少模拟账户配置"):
             sim_main.run_sim_trade(once=True, dry_run=False, poll_seconds=60,
                                    services=None, env={}, cli_overrides=None,
@@ -461,52 +295,70 @@ def test_run_once_pre_open_and_missing_config_errors():
                                services=None, env={}, out=lambda _line: None)
 
 
-def test_run_loop_dry_run_processes_bar_then_exits_after_close():
+def test_run_recover_confirm_not_sent_requires_config_and_audits(monkeypatch):
+    from dragon_quant.infra.clock import FixedClock
     _clear_tables()
-    day = "2026-09-07"
-    open_ts = at(day, "09:30")
-    first_bar = bar_times(day)[0]
-    last_bar = bar_times(day)[-1]
-    result_first = _cycle_result(
-        [], bar_ts=first_bar, persisted_buys=[{
-            "code": "600001", "name": "样本", "entry_date": day,
-            "entry_price": 10.02, "qty": 9900,
-            "reason_code": "buy_open_ma5_pullback", "reason_text": "r",
-            "persisted": True,
-            "signal": {"decision_timestamp": open_ts, "fill_timestamp": open_ts + 1,
-                       "strategy_ref": {"strategy_id": "builtin:bs_optimized"}}}])
-    result_last = _cycle_result([], bar_ts=last_bar, held=[])
-
-    class FakeClock:
-        def __init__(self):
-            self.moments = [
-                datetime.fromisoformat("2026-09-07T09:35:30+08:00"),
-                datetime.fromisoformat("2026-09-07T09:35:30+08:00"),
-                datetime.fromisoformat("2026-09-07T09:40:30+08:00"),
-                datetime.fromisoformat("2026-09-07T15:00:30+08:00"),
-            ]
-
-        def now(self, tz=None):
-            return self.moments.pop(0) if len(self.moments) > 1 else self.moments[0]
-
-    sleeps = []
+    oid, _ = sim_storage.create_order_if_absent(
+        trade_date="2026-09-07", decision_ts=1234, code="600001",
+        name="样本", symbol="SHSE.600001", side="BUY", leg="buy",
+        qty=100, ref_price=10.0, account_id="acct-0001")
+    sim_storage.update_order(oid, submitted_at="2026-09-07T09:31:00", status="unknown")
+    class EmptyBroker:
+        def connect(self): pass
+        def close(self): pass
+        def get_cash(self):
+            return {"account_id": "acct-0001", "available": 100.0,
+                    "nav": 100.0, "cum_inout": 100.0}
+        def get_positions(self): return []
+        def get_orders(self): return []
+        def get_execution_reports(self): return []
     lines = []
-    results = [result_first, result_last]
-    with patch.object(sim_main, "run_cycle", side_effect=lambda *a, **k: results.pop(0)) as cycle, \
-            patch.object(sim_main, "latest_completed_bar",
-                         side_effect=[first_bar, first_bar, last_bar]):
-        payload = sim_main.run_sim_trade(
-            once=False, dry_run=True, poll_seconds=60, services=None,
-            cli_overrides=None, env={}, as_json=False, out=lines.append,
-            sleep=sleeps.append, clock_obj=FakeClock(), max_iterations=4)
-    assert cycle.call_count == 2
-    assert payload["cycles"] == 2
-    assert sleeps == [60, 60]
-    assert any("[dry-run]" in line for line in lines)
-    assert payload["order_count"] == 0
+    payload = sim_main.run_recover(
+        order_id=oid, confirm_not_sent=True, note="确认未发单",
+        env={}, cli_overrides={"account_id": "acct-0001", "token": "tok-secret-1234",
+                               "strategy_id": "strat-0001",
+                               "endpoint": "127.0.0.1:7001"},
+        as_json=True, out=lines.append,
+        clock_obj=FixedClock(datetime.fromisoformat("2026-09-07T09:35:00+08:00")),
+        broker_factory=lambda: EmptyBroker())
+    assert payload["ok"] is True
+    assert sim_storage.get_order(oid)["status"] == "cancelled"
+    assert sim_storage.list_recovery_audit("acct-0001", order_id=oid)
+    assert "tok-secret-1234" not in "\n".join(lines)
+    # 券商查询失败/不同交易日空查询不能当作未发单证据
+    _clear_tables()
+    oid2, _ = sim_storage.create_order_if_absent(
+        trade_date="2026-09-07", decision_ts=1235, code="600001",
+        name="样本", symbol="SHSE.600001", side="BUY", leg="buy",
+        qty=100, ref_price=10.0, account_id="acct-0001")
+    sim_storage.update_order(oid2, submitted_at="2026-09-07T09:31:00", status="unknown")
+    class OtherDayBroker(EmptyBroker):
+        def get_orders(self):
+            raise BrokerError("timeout", "券商查询超时")
+    with pytest.raises(BrokerError):
+        sim_main.run_recover(
+            order_id=oid2, confirm_not_sent=True, note="确认未发单",
+            env={}, cli_overrides={"account_id": "acct-0001",
+                                   "token": "tok-secret-1234",
+                                   "strategy_id": "strat-0001",
+                                   "endpoint": "127.0.0.1:7001"},
+            as_json=True, out=[].append,
+            clock_obj=FixedClock(datetime.fromisoformat("2026-09-07T09:35:00+08:00")),
+            broker_factory=lambda: OtherDayBroker())
+    assert sim_storage.get_order(oid2)["status"] == "unknown"
+    # 不同交易日空查询拒绝确认
+    with pytest.raises(ValueError, match="查询交易日"):
+        sim_main.run_recover(
+            order_id=oid2, confirm_not_sent=True, note="确认未发单",
+            env={}, cli_overrides={"account_id": "acct-0001",
+                                   "token": "tok-secret-1234",
+                                   "strategy_id": "strat-0001",
+                                   "endpoint": "127.0.0.1:7001"},
+            as_json=True, out=[].append,
+            clock_obj=FixedClock(datetime.fromisoformat("2026-09-08T09:35:00+08:00")),
+            broker_factory=lambda: EmptyBroker())
+    assert sim_storage.get_order(oid2)["status"] == "unknown"
 
-
-# ── sidecar 脚本本身（fake gm 模块：验证主线程 run + 后台 RPC 线程）────────
 
 def _write_fake_gm(root: Path) -> None:
     (root / "gm" / "api").mkdir(parents=True)

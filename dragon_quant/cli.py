@@ -829,7 +829,7 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     buy_p = sub.add_parser(
         "buy",
         help="实盘辅助：给出今日买入建议并记账（纯信号）",
-        usage="dragon-quant buy [--config FILE] [--date YYYYMMDD --at HH:MM] [--force] [--json]",
+        usage="dragon-quant buy [--live] [--config FILE] [--date YYYYMMDD --at HH:MM] [--force] [--json]",
         description="回放当日分时，复用 review-account 共享买点，候选池内所有触发买点的标的均记入买入信号。"
                     "默认输出四类买点逐条诊断；--json 输出完整结果（details[].checks）。",
         epilog="""Examples:
@@ -844,12 +844,14 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                        help="候选数据来源体系 (默认 v2)")
     buy_p.add_argument("--json", dest="json", action="store_true",
                        help="输出完整 JSON（details[].checks 含四类买点诊断）")
+    buy_p.add_argument("--live", action="store_true",
+                       help="实时意图计划（只读共享实时决策；不写信号/不发单）")
 
     # sell 子命令
     sell_p = sub.add_parser(
         "sell",
         help="实盘辅助：给出今日卖出建议并记账（纯信号）",
-        usage="dragon-quant sell [--config FILE] [--date YYYYMMDD --at HH:MM] [--force]",
+        usage="dragon-quant sell [--live] [--config FILE] [--date YYYYMMDD --at HH:MM] [--force] [--json]",
         description="对已买入未卖出的信号回放当日分时，复用 review-account 共享卖出策略，触发即平。",
         epilog="""Examples:
   dragon-quant sell
@@ -874,13 +876,15 @@ Use \"dragon-quant <command> -h\" for command-specific help.
 
     sell_p.add_argument("--json", dest="json", action="store_true",
                         help="输出完整 JSON（含持仓归属与筛选结果）")
+    sell_p.add_argument("--live", action="store_true",
+                        help="实时卖出意图计划（只读共享实时决策；不发单）")
 
     # sim-trade 子命令（模拟账户自动交易 + 配置）
     sim_p = sub.add_parser(
         "sim-trade",
         help="模拟账户自动交易（掘金仿真 gm SDK）",
-        usage="dragon-quant sim-trade {run,config} [options]",
-        description="模拟交易：run 开启自动盯盘/交易；config 管理模拟账户配置（secrets/sim_trade.json）。",
+        usage="dragon-quant sim-trade {run,config,recover} [options]",
+        description="模拟交易：run 自动盯盘/交易；config 管理模拟账户配置；recover 审计恢复委托。",
         epilog="""Examples:
   dragon-quant sim-trade config set --account-id ID --token-stdin --strategy-id SID --endpoint 192.168.9.128:7001
   dragon-quant sim-trade config show
@@ -893,7 +897,7 @@ Use \"dragon-quant <command> -h\" for command-specific help.
         "run",
         help="开启自动化模拟交易（默认常驻至收盘；--once 单周期）",
         usage="dragon-quant sim-trade run [options]",
-        description="按 5 分钟 K 完成评估/下单，1 分钟心跳刷新券商与行情；收盘自动退出。",
+        description="09:25 起采集竞价并构建因子，按策略窗口确认买点，每分钟评估卖出；收盘对账后退出。",
         epilog="""Examples:
   dragon-quant sim-trade run --once --dry-run
   dragon-quant sim-trade run --once
@@ -903,9 +907,9 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     sim_run.add_argument("--once", action="store_true",
                          help="只执行一个周期后退出（冒烟/外部调度）")
     sim_run.add_argument("--dry-run", action="store_true",
-                         help="不连券商/不发单（仍写 buy_sell_signals，打印将发送的委托）")
+                         help="隔离预演：不连券商/不发单/不写信号或交易数据")
     sim_run.add_argument("--poll-seconds", type=int, default=60,
-                         help="盯盘心跳间隔秒数（默认60，≥5）")
+                         help="等待检查间隔秒数（默认60，≥5），实时决策按分钟槽位运行")
     sim_run.add_argument("--config", help="共享策略参数 JSON 文件")
     sim_run.add_argument("--workspace", default=None, help="workspace 路径")
     sim_run.add_argument("--strategy", default=None, help="策略 ID")
@@ -948,6 +952,24 @@ Use \"dragon-quant <command> -h\" for command-specific help.
         "clear", help="删除配置文件（不动数据库）",
         usage="dragon-quant sim-trade config clear [--json]")
     cfg_clear.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
+
+    sim_recover = sim_subs.add_parser(
+        "recover", help="精确委托 ID/人工确认未发单的审计恢复",
+        usage="dragon-quant sim-trade recover --order-id N (--broker-order-id ID | --confirm-not-sent) [options]")
+    sim_recover.add_argument("--order-id", type=int, required=True,
+                             help="本地委托 ID（sim_trade_orders.id）")
+    sim_recover.add_argument("--broker-order-id", default=None,
+                             help="券商精确委托 ID（与券商快照校验代码/方向/数量）")
+    sim_recover.add_argument("--cl-ord-id", default=None, help="券商 client order id")
+    sim_recover.add_argument("--confirm-not-sent", action="store_true",
+                             help="人工确认该本地委托从未发送（仅标 cancelled 并审计）")
+    sim_recover.add_argument("--note", default="", help="恢复审计备注")
+    sim_recover.add_argument("--account-id", default=None, help="覆盖配置账户 ID")
+    sim_recover.add_argument("--token", default=None, help="覆盖 token（不推荐）")
+    sim_recover.add_argument("--strategy-id", default=None, help="覆盖掘金策略 ID")
+    sim_recover.add_argument("--endpoint", default=None, help="覆盖服务地址")
+    sim_recover.add_argument("--sidecar-cmd", default=None, help="覆盖 sidecar 命令")
+    sim_recover.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
 
     # bs-eval 子命令（离线批量回放 dragons_v2，生成假想买卖点）
     bs_p = sub.add_parser(

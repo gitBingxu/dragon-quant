@@ -232,11 +232,12 @@ class JimengSidecarBroker:
 
     def order_volume(self, *, symbol: str, volume: int, side: str,
                      position_effect: str, order_type: str = "market",
-                     price: float = 0.0) -> list[dict]:
-        result = self.request("order_volume", {
-            "symbol": symbol, "volume": int(volume), "side": side,
-            "position_effect": position_effect, "order_type": order_type,
-            "price": float(price or 0),
-        })
+                     price: float = 0.0, cl_ord_id: str = "") -> list[dict]:
+        params = {"symbol": symbol, "volume": int(volume), "side": side,
+                  "position_effect": position_effect, "order_type": order_type,
+                  "price": float(price or 0)}
+        if cl_ord_id:
+            params["cl_ord_id"] = str(cl_ord_id)
+        result = self.request("order_volume", params)
         orders = result.get("orders")
         return list(orders) if isinstance(orders, list) else []

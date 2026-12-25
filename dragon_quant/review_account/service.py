@@ -65,7 +65,7 @@ def _factor_reader_factory(required_names, versions):
     return FactorReader(required_names, versions=versions)
 
 
-def _build_strategy_runtime(selection, cfg, *, use_worker=None):
+def _build_strategy_runtime(selection, cfg, *, use_worker=None, read_only=False):
     """按选择冻结并构造运行时；无选择也冻结内建身份与有效参数（M5/M6）。
 
     首次运行同样从已发布快照执行（用户策略），消除「冻结后又读当前源码」竞态。
@@ -74,7 +74,7 @@ def _build_strategy_runtime(selection, cfg, *, use_worker=None):
     from dragon_quant.review_account.strategy.runtime import make_provider, make_worker_factory
     from dragon_quant.workspace import snapshots
     from dragon_quant.workspace.config import BUILTIN_STRATEGY_ID
-    from dragon_quant.workspace.main import freeze_strategy
+    from dragon_quant.workspace.main import existing_frozen_ref, freeze_strategy
 
     if selection is None or selection.descriptor.source == "builtin":
         # 内建（含无显式选择）：冻结**本次实际生效 cfg**，保证 strategy_ref 的
@@ -84,7 +84,8 @@ def _build_strategy_runtime(selection, cfg, *, use_worker=None):
         ref = snapshots.builtin_ref(strategy_id=strategy_id,
                                     params=cfg.to_json_dict())
     else:
-        ref = freeze_strategy(selection)
+        ref = (existing_frozen_ref(selection) if read_only
+               else freeze_strategy(selection))
     # CLI 用户策略与 Web 一样走独立 worker；内建无需 worker。
     if use_worker is None:
         use_worker = (selection is not None

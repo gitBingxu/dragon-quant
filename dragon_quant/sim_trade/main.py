@@ -1,42 +1,50 @@
-"""模拟交易（sim-trade）用例编排：配置→盯盘循环→run_cycle→掘金下单/对账。
+"""模拟交易（sim-trade）编排：实时决策、账本闭环、调度与恢复。
 
-依赖方向：commands → sim_trade → review_account.live_trade / infra.storage / infra.clock；
-不 import app（services 由 commands dispatch 注入）。
+依赖方向：commands → sim_trade → review_account.live_trade / infra.storage；
+绝不调用旧模拟撮合 ``run_cycle``（不写 ``buy_sell_signals``），也不在
+``buy/sell --live`` 中发送委托。
 """
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import re
+import threading
 import time
-from datetime import datetime
-from typing import Callable, Mapping
+from datetime import datetime, timedelta
+from typing import Callable, Mapping, Optional
 
 from dragon_quant.infra import clock as runtime_clock
 from dragon_quant.infra.storage import paths as storage_paths
 from dragon_quant.infra.storage.lock import process_lock
 from dragon_quant.review_account.data import DataCoverageError
-from dragon_quant.review_account.live_trade import storage as signal_store
-from dragon_quant.review_account.live_trade.service import run_cycle
-from dragon_quant.review_account.market import at as market_at, bar_times
-from dragon_quant.sim_trade import storage
+from dragon_quant.review_account.live_trade import storage as signal_store  # noqa: F401 (兼容导出)
+from dragon_quant.review_account.live_trade.live_data import LiveMarketData
+from dragon_quant.review_account.live_trade.live_engine import (
+    build_live_config, buy_eval_window, explicit_parameter_keys,
+    live_buy_intents, live_sell_intents, load_live_context,
+    prepare_live_inputs,
+)
+from dragon_quant.review_account.market import at, bar_times
+from dragon_quant.sim_trade import ledger, storage
 from dragon_quant.sim_trade.broker import (
-    ORDER_STATUS_MAP, TERMINAL_STATUSES, BrokerError, gm_symbol, normalize_cash,
-    normalize_exec, normalize_order, normalize_position,
+    BrokerError, gm_symbol, normalize_cash, normalize_exec, normalize_order,
+    normalize_position,
 )
 from dragon_quant.sim_trade.config import (
-    SimConfigError, clear_config, load_config, save_config, show_config,
-    validate_for_run,
+    SimConfigError, SimAccountConfig, clear_config, load_config, save_config,
+    show_config, validate_for_run,
 )
 from dragon_quant.sim_trade.jimeng import JimengSidecarBroker
-from dragon_quant.sim_trade.loop import (
-    SHANGHAI, in_session, last_bar_of_day, latest_completed_bar,
-)
+from dragon_quant.sim_trade.loop import SHANGHAI, in_session, session_phase
 
-
-class SimTradeBusy(ValueError):
-    """同一账户已有 sim-trade 实例在运行。"""
-
+# 兼容 commands/sim_trade.py 的导入面
+__all__ = [
+    "BrokerError", "SimConfigError", "SimTradeBusy", "run_sim_trade",
+    "run_recover", "load_config", "save_config", "clear_config", "show_config",
+]
 
 _STATUS_LABEL = {
     "pending": "待发", "accepted": "已报", "partial": "部成", "filled": "已成",
@@ -45,14 +53,49 @@ _STATUS_LABEL = {
 }
 _SKIP_LABEL = {
     "zero_qty": "数量为 0", "unsupported_symbol": "不支持的代码/市场",
-    "sold_today": "当日已卖出，不下买单", "insufficient_cash": "可用资金不足",
+    "sold_today": "当日已卖出，不下买单",
+    "insufficient_cash": "可用资金不足",
     "insufficient_position": "可卖持仓不足",
+    "in_flight_order": "同标的同方向委托在途/未知，禁止重复",
+    "duplicate_order_today": "当日同标的同方向委托已终态，不重复",
+    "already_holding": "已有实际持仓，不重复买入",
+    "stale_quote": "行情已过期（需新鲜已完成分钟/开盘证据）",
+    "order_window_closed": "非连续竞价发单时段（09:30–11:30 / 13:00–14:57）",
+    "reconciliation_block": "账实差异/未知委托未解决，暂停新增买入",
+    "broker_unavailable": "券商状态暂不可用",
+    "daily_buy_limit": "已达当日买入次数上限",
+    "max_positions": "已达最大持仓数（含已有持仓与在途买入）",
+    "account_identity_missing": "券商账户身份缺失，禁止发单/账本写入",
+    "account_identity_mismatch": "券商账户身份不一致，禁止发单/账本写入",
+    "broker_unavailable": "券商状态不可用",
+    "account_blocked": "账户身份/券商状态未验证，禁止发单",
+    "exit_blocked_conflict": "该标的存在未解决冲突/在途委托，退出暂缓",
+    "cum_inout_unavailable": "净流入未知，风险门禁阻断新买",
+    "cum_inout_unavailable_after_known": "净流入变化无法核验，风险门禁阻断新买",
+    "reconciliation_block": "账实差异/未解决事项，暂停新增买入",
+    "auction_unavailable": "竞价数据失败/未验证，阻止该标的新买",
 }
 
+class SimTradeBusy(ValueError):
+    """同一账户已有 sim-trade 实例在运行。"""
+
+
+# ── 基础工具 ─────────────────────────────────────────────────────────────
 
 def _now(clock_obj=None) -> datetime:
     source = clock_obj or runtime_clock
     return source.now(SHANGHAI)
+
+
+def _safe_account(account_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(account_id or "unknown"))[:80]
+
+
+def _lock_for(account_id: str):
+    path = storage_paths.DATA_DIR / "locks" / f"sim_trade_{_safe_account(account_id)}.lock"
+    return process_lock(
+        path, busy_error=SimTradeBusy,
+        busy_message=f"模拟交易已在运行（账户 {account_id}），请勿重复启动")
 
 
 def _fmt_ts(ts_ms: int) -> str:
@@ -62,649 +105,1327 @@ def _fmt_ts(ts_ms: int) -> str:
         return str(ts_ms)
 
 
-def _safe_account(account_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(account_id or "unknown"))[:80]
+def _iso_now(now: datetime) -> str:
+    return now.astimezone(SHANGHAI).strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def _lock_for(account_id: str):
-    path = storage_paths.DATA_DIR / "locks" / f"sim_trade_{_safe_account(account_id)}.lock"
-    return process_lock(path, busy_error=SimTradeBusy,
-                        busy_message=f"模拟交易已在运行（账户 {account_id}），请勿重复启动")
+def _client_order_id(account_id: str, day: str, decision_ts: int,
+                     code: str, side: str) -> str:
+    raw = f"{account_id}|{day}|{int(decision_ts)}|{code}|{side}".encode()
+    return "dq" + hashlib.sha256(raw).hexdigest()[:20]
 
 
-def _resolve_initial_cash(strategy_params: dict | None, selection,
-                          cum_inout: float | None) -> tuple[dict | None, str]:
-    """`initial_cash` 优先级：显式 config/策略参数 > 券商 cum_inout > StrategyConfig 默认。"""
-    explicit = (strategy_params or {}).get("initial_cash")
-    if explicit is None and selection is not None:
-        explicit = (getattr(selection, "parameters", None) or {}).get("initial_cash")
-    if explicit is not None:
-        return strategy_params, "explicit"
-    if cum_inout is not None and float(cum_inout) > 0:
-        return {**(strategy_params or {}), "initial_cash": float(cum_inout)}, "broker_cum_inout"
-    return strategy_params, "default"
+def _can_send_market(time_str: str) -> bool:
+    """实际连续竞价市价发单窗口：09:30–11:30、13:00–14:57（结束边界不发新单）。"""
+    return (("09:30:00" <= time_str < "11:30:00")
+            or ("13:00:00" <= time_str < "14:57:00"))
 
 
-# ── 券商状态刷新/落库 ─────────────────────────────────────────────────────
+def _can_eval_sell(time_str: str) -> bool:
+    return (("09:30:00" <= time_str < "11:30:00")
+            or ("13:00:00" <= time_str < "14:57:00"))
 
-def _refresh_broker(broker, trade_date: str) -> dict:
-    """拉取账户快照并同步本地委托/成交（exec_id 幂等）；返回归一化快照。"""
-    cash = normalize_cash(broker.get_cash())
-    positions = [normalize_position(p) for p in broker.get_positions()]
-    orders = [normalize_order(o) for o in broker.get_orders()]
-    execs = [normalize_exec(e) for e in broker.get_execution_reports()]
-    touched: set[int] = set()
-    for order in orders:
-        local = None
-        if order["cl_ord_id"]:
-            local = storage.find_order_by_cl_ord_id(order["cl_ord_id"])
-        if local is None and order["broker_order_id"]:
-            local = storage.find_order_by_broker_id(order["broker_order_id"])
-        if local is None or local["status"] == "skipped":
+
+def _empty_dry_view(cfg, day: str) -> dict:
+    from dragon_quant.review_account.models import AccountState
+    cash = float(getattr(cfg, "initial_cash", 100000.0))
+    state = AccountState(cash=cash, peak_equity=cash)
+    return {
+        "account_id": "dry-run", "trade_date": day,
+        "cash": {"available": cash, "nav": cash, "account_id": "dry-run"},
+        "available_cash": cash, "raw_available_cash": cash, "equity": cash,
+        "reserved_cash": 0.0, "broker_positions": {},
+        "ledger_positions_rows": [], "positions": [], "sellable": {},
+        "buys_today": 0, "account_state": state, "orders": [],
+        "reconciliation": {"diffs": [], "unresolved": [], "diagnostics": [],
+                           "block_new_buys": False, "ok": True},
+        "block_new_buys": False, "diagnostics": [], "unresolved": [],
+        "state": {},
+    }
+
+
+# ── 委托预检/发送 ────────────────────────────────────────────────────────
+
+def _duplicate_reason(account_id: str, day: str, code: str, side: str,
+                      exclude_id: Optional[int] = None) -> Optional[str]:
+    for o in storage.list_orders(account_id=account_id):
+        if exclude_id is not None and o["id"] == exclude_id:
             continue
-        fields = {
-            "cl_ord_id": order["cl_ord_id"] or None,
-            "broker_order_id": order["broker_order_id"] or None,
-            "filled_qty": order["filled_qty"],
-            "filled_vwap": order["filled_vwap"],
-            "commission": order["commission"],
-            "reject_reason": order["reject_reason"] or None,
-            "raw_json": order["raw"],
-        }
-        if order["status_code"] in ORDER_STATUS_MAP:
-            fields["status"] = order["status"]
-        storage.update_order(local["id"], **fields)
-        touched.add(int(local["id"]))
-    for rep in execs:
-        if not rep["is_trade"]:
+        if o["code"] != code or o["side"] != side:
             continue
-        local = None
-        if rep["cl_ord_id"]:
-            local = storage.find_order_by_cl_ord_id(rep["cl_ord_id"])
-        if local is None and rep["order_id"]:
-            local = storage.find_order_by_broker_id(rep["order_id"])
-        if local is None or local["status"] == "skipped":
-            continue
-        if storage.insert_fill(local["id"], trade_date, rep):
-            touched.add(int(local["id"]))
-    for order_id in touched:
-        summary = storage.fill_summary(order_id)
-        if summary["count"]:
-            updates = {"filled_qty": summary["filled_qty"],
-                       "filled_vwap": summary["filled_vwap"],
-                       "commission": summary["commission"]}
-            storage.update_order(order_id, **{k: v for k, v in updates.items() if v is not None})
-    return {"cash": cash, "positions": positions, "orders": orders,
-            "exec_reports": execs}
-
-
-# ── 决策 → 委托 ──────────────────────────────────────────────────────────
-
-def _decision_skip(decision: dict, *, has_sell: bool, snapshot: dict | None,
-                   available_cash: float | None,
-                   positions_available: dict[str, dict]) -> str | None:
-    code = decision.get("code", "")
-    side = decision.get("side")
-    qty = int(decision.get("qty") or 0)
-    if qty <= 0:
-        return "zero_qty"
-    if gm_symbol(code) is None:
-        return "unsupported_symbol"
-    if side == "BUY" and has_sell:
-        return "sold_today"
-    if snapshot is None or available_cash is None:
-        return None
-    if side == "BUY":
-        ref_price = float(decision.get("ref_price") or 0.0)
-        if ref_price <= 0:
-            return "zero_qty"
-        if available_cash < qty * ref_price * 1.01:
-            return "insufficient_cash"
-    else:
-        pos = positions_available.get(code)
-        available = int(pos.get("available") or 0) if pos else 0
-        if available < qty:
-            return "insufficient_position"
+        if o["status"] in ("pending", "accepted", "partial", "unknown",
+                           "closed_unresolved"):
+            return "in_flight_order"
+        if side == "BUY" and o["trade_date"] == day and o["status"] in (
+                "filled", "rejected"):
+            return "duplicate_order_today"
     return None
 
 
-def _open_phase_decisions(day: str, result: dict) -> list[dict]:
-    """首根 5 分钟 K 完成后的首周期：补发 09:30 开盘阶段已成交信号的决策。
+def _precheck(intent: dict, *, view: dict, fresh_now: datetime, cfg,
+              account_id: str, day: str,
+              orders_override: Optional[list] = None) -> tuple[Optional[str], int]:
+    qty = int(intent.get("qty") or 0)
+    code = intent.get("code", "")
+    side = intent.get("side", "")
+    if qty <= 0:
+        return "zero_qty", qty
+    if gm_symbol(code) is None:
+        return "unsupported_symbol", qty
+    if view.get("block_all"):
+        return (view.get("block_reason") or "account_blocked"), qty
+    time_str = fresh_now.strftime("%H:%M:%S")
+    if not _can_send_market(time_str):
+        return "order_window_closed", qty
+    observed_at = int(intent.get("observed_at") or 0)
+    fresh_ms = int(fresh_now.timestamp() * 1000)
+    if observed_at <= 0 or observed_at > fresh_ms + 1000:
+        return "stale_quote", qty
+    if fresh_ms - observed_at > int(cfg.quote_max_age_seconds) * 1000:
+        return "stale_quote", qty
+    if orders_override is not None:
+        for o in orders_override:
+            if o.get("code") == code and o.get("side") == side:
+                if o["status"] in ("pending", "accepted", "partial", "unknown",
+                                   "closed_unresolved"):
+                    return "in_flight_order", qty
+                if side == "BUY" and o.get("status") in ("filled", "rejected"):
+                    return "duplicate_order_today", qty
+    else:
+        dup = _duplicate_reason(account_id, day, code, side)
+        if dup:
+            return dup, qty
+    orders = orders_override if orders_override is not None else (
+        view.get("orders") or [])
+    nonterminal = ("pending", "accepted", "partial", "unknown", "closed_unresolved")
+    if side == "BUY":
+        if view.get("block_new_buys") or not (view.get("reconciliation") or {}).get("ok", True):
+            return (view.get("block_reason") or
+                    "reconciliation_block"), qty
+        state = view.get("account_state")
+        if state is not None and getattr(state, "sold_today", False):
+            return "sold_today", qty
+        if state is not None and getattr(state, "buys_today", 0) >= int(cfg.max_daily_buys):
+            return "daily_buy_limit", qty
+        held_codes = {
+            p.get("code") if isinstance(p, dict) else getattr(p, "code", "")
+            for p in (view.get("positions") or [])}
+        held_codes |= set((view.get("sellable") or {}).keys())
+        for o in orders:
+            if (o.get("side") == "BUY" and o.get("status") in nonterminal):
+                held_codes.add(o.get("code"))
+        held_codes.discard("")
+        if code in held_codes:
+            return "already_holding", qty
+        if len(held_codes) >= int(cfg.max_positions):
+            return "max_positions", qty
+        avail = view.get("available_cash")
+        ref = float(intent.get("ref_price") or 0.0)
+        if avail is None or ref <= 0 or not (ref == ref) or ref <= 0:
+            return "insufficient_cash", qty
+        lot = max(1, int(cfg.lot_size))
+        cap = int(float(avail) / (ref * 1.01) / lot) * lot
+        if cap <= 0:
+            return "insufficient_cash", qty
+        if cap < qty:
+            qty = cap  # 按最新可用资金/预留收缩数量，避免超发
+    else:
+        if code in set(view.get("exit_blocked_codes") or []):
+            return "exit_blocked_conflict", qty
+        if any(o.get("code") == code and o.get("status") in nonterminal
+               for o in orders):
+            return "exit_blocked_conflict", qty
+        sellable = int((view.get("sellable") or {}).get(code, 0))
+        if sellable <= 0:
+            return "insufficient_position", qty
+        if sellable < qty:
+            qty = sellable
+    return None, qty
 
-    开盘阶段（09:30 open 事件）在 5 分钟 K 数据模型下无法早于 09:35 评估；
-    `run_cycle` 首次回放会把开盘决策成交写进账本（`buys`/`sells` 的
-    `signal.decision_timestamp == 09:30`）。这里把这些账本成交转成待发决策，
-    使开盘买/卖点也能下单（市价，约延迟到首根 5 分钟 K 完成后）。
-    """
-    open_ts = market_at(day, "09:30")
-    decisions: list[dict] = []
-    for buy in result.get("buys") or []:
-        signal = buy.get("signal") or {}
-        if signal.get("decision_timestamp") != open_ts:
-            continue
-        ref = (signal.get("strategy_ref") or {})
-        decisions.append({
-            "code": buy["code"], "name": buy.get("name", ""),
-            "side": "BUY", "leg": "buy", "decision_ts": open_ts,
-            "bar_ts": result.get("bar_ts"),
-            "reason_code": buy.get("reason_code", ""),
-            "reason_text": buy.get("reason_text", ""),
-            "ref_price": buy.get("entry_price"), "qty": int(buy.get("qty") or 0),
-            "position_pct": None, "exit_fraction": None,
-            "strategy_id": ref.get("strategy_id", ""),
-        })
-    for sell in result.get("sells") or []:
-        signal = sell.get("signal") or {}
-        if signal.get("decision_timestamp") != open_ts:
-            continue
-        ref = (signal.get("strategy_ref") or {})
-        decisions.append({
-            "code": sell["code"], "name": sell.get("name", ""),
-            "side": "SELL",
-            "leg": "half_sell" if sell.get("partial") else "sell",
-            "decision_ts": open_ts, "bar_ts": result.get("bar_ts"),
-            "reason_code": sell.get("reason_code", ""),
-            "reason_text": sell.get("reason_text", ""),
-            "ref_price": sell.get("exit_price"), "qty": int(sell.get("qty") or 0),
-            "position_pct": None, "exit_fraction": None,
-            "strategy_id": ref.get("strategy_id", ""),
-        })
-    return decisions
+
+def _refresh_and_view(session, broker, now_ms: int) -> tuple[Optional[dict], dict]:
+    """刷新券商并重建账户视图；dry-run 返回隔离内存视图。"""
+    if session.dry_run:
+        return None, _empty_dry_view(session.cfg, session.trade_day)
+    if broker is None:
+        return session.last_snapshot, ledger.build_account_view(
+            session.account_id, session.trade_day, session.last_snapshot,
+            now_ms, broker_error="broker_unavailable",
+            explicit_initial_cash=session.explicit_initial_cash)
+    try:
+        snapshot = ledger.refresh_broker_state(
+            session.account_id, session.trade_day, broker, now_ms)
+        session.last_snapshot = snapshot
+        session.refresh_error = None
+    except BrokerError as exc:
+        if exc.code == "sidecar_exit":
+            raise
+        session.refresh_error = f"{exc.code}: {exc.message}"
+        snapshot = session.last_snapshot
+    view = ledger.build_account_view(
+        session.account_id, session.trade_day, snapshot, now_ms,
+        broker_error=session.refresh_error,
+        explicit_initial_cash=session.explicit_initial_cash)
+    session.last_view = view
+    return snapshot, view
 
 
-def _decisions_for_cycle(day: str, result: dict, now_ms: int) -> list[dict]:
-    decisions = list(result.get("decisions") or [])
-    bars = bar_times(day)
-    if bars and int(result.get("bar_ts") or 0) == bars[0]:
-        if 0 <= now_ms - market_at(day, "09:30") <= 6 * 60 * 1000:
-            decisions.extend(_open_phase_decisions(day, result))
-    return decisions
-
-
-def _plan_dry_run(decisions: list[dict]) -> list[dict]:
-    has_sell = any(d.get("side") == "SELL" for d in decisions)
+def _plan_dry_orders(intents: list[dict], *, view: dict, cfg, now: datetime,
+                     day: str) -> list[dict]:
     planned = []
-    for decision in sorted(decisions, key=lambda d: d.get("side") != "SELL"):
-        skip = _decision_skip(decision, has_sell=has_sell, snapshot=None,
-                              available_cash=None, positions_available={})
+    seen: list[dict] = []
+    sim_view = dict(view)
+    sim_view["available_cash"] = view.get("available_cash")
+    sim_view["sellable"] = dict(view.get("sellable") or {})
+    if view.get("account_state") is not None:
+        from dataclasses import replace as _replace
+        sim_view["account_state"] = _replace(
+            view["account_state"],
+            sold_today=bool(getattr(view["account_state"], "sold_today", False)),
+            buys_today=int(getattr(view["account_state"], "buys_today", 0)))
+    for intent in sorted(intents, key=lambda d: d.get("side") != "SELL"):
+        skip, qty = _precheck(intent, view=sim_view, fresh_now=now, cfg=cfg,
+                              account_id="dry-run", day=day,
+                              orders_override=seen)
+        if skip is None and qty > 0:
+            seen.append({"code": intent["code"], "side": intent["side"],
+                         "status": "pending"})
+            if intent.get("side") == "BUY":
+                if sim_view.get("available_cash") is not None:
+                    ref = float(intent.get("ref_price") or 0.0)
+                    sim_view["available_cash"] = max(
+                        0.0, float(sim_view["available_cash"]) - qty * ref * 1.01)
+                if sim_view.get("account_state") is not None:
+                    sim_view["account_state"].buys_today += 1
+            else:
+                code = intent.get("code")
+                if code in sim_view["sellable"]:
+                    sim_view["sellable"][code] = max(
+                        0, int(sim_view["sellable"][code]) - qty)
+                if sim_view.get("account_state") is not None:
+                    sim_view["account_state"].sold_today = True
         planned.append({
-            "decision": decision,
-            "symbol": gm_symbol(decision.get("code", "")),
-            "status": "skipped" if skip else "would_send",
+            "decision": intent,
+            "symbol": gm_symbol(intent.get("code", "")),
+            "status": "skipped" if skip else ("would_send" if qty > 0 else "skipped"),
             "local_skip_reason": skip or "",
+            "qty": qty,
         })
     return planned
 
 
-def _send_decisions(broker, snapshot: dict, decisions: list[dict],
-                    trade_date: str) -> list[dict]:
-    """把当前 bar 的决策转成委托：先落库（唯一键幂等）→ 预检 → 发市价单 → 更新。"""
-    if not decisions:
-        return []
-    has_sell = any(d.get("side") == "SELL" for d in decisions)
-    available_cash = float((snapshot.get("cash") or {}).get("available") or 0.0)
-    positions_available = {p["code"]: dict(p) for p in snapshot.get("positions") or []}
+def _send_batch(session, broker, intents: list[dict], view: dict,
+                now: datetime) -> tuple[list[dict], dict]:
+    """发送一批同向/混合意图：每次发单前重新校验时钟/行情/账户/在途。"""
+    if not intents:
+        return [], view
     results: list[dict] = []
-    for decision in sorted(decisions, key=lambda d: d.get("side") != "SELL"):
-        code = decision.get("code", "")
-        side = decision.get("side")
-        qty = int(decision.get("qty") or 0)
+    day = session.trade_day
+    account_id = session.account_id
+    for intent in intents:
+        code = intent.get("code", "")
+        side = intent.get("side", "")
+        qty = int(intent.get("qty") or 0)
         symbol = gm_symbol(code)
-        skip = _decision_skip(decision, has_sell=has_sell, snapshot=snapshot,
-                              available_cash=available_cash,
-                              positions_available=positions_available)
+        decision_ts = int(intent.get("decision_ts") or 0)
+        client_id = _client_order_id(account_id, day, decision_ts, code, side)
+        # 先刷新券商/账本，再校验（慢 I/O 后重新取时钟）
+        if broker is not None and not session.dry_run:
+            try:
+                session.last_snapshot = ledger.refresh_broker_state(
+                    account_id, day, broker, int(now.timestamp() * 1000))
+                session.refresh_error = None
+            except BrokerError as exc:
+                if exc.code == "sidecar_exit":
+                    raise
+                session.refresh_error = f"{exc.code}: {exc.message}"
+            view = ledger.build_account_view(
+                account_id, day, session.last_snapshot,
+                int(now.timestamp() * 1000), broker_error=session.refresh_error,
+                explicit_initial_cash=session.explicit_initial_cash)
+            session.last_view = view
+        fresh_now = _now(session.clock_obj)
+        fresh_ms = int(fresh_now.timestamp() * 1000)
+        if session.refresh_error:
+            skip, effective_qty = "broker_unavailable", qty
+        else:
+            skip, effective_qty = _precheck(
+                intent, view=view, fresh_now=fresh_now, cfg=session.cfg,
+                account_id=account_id, day=day)
+        hard_block = {
+            "account_identity_missing", "account_identity_mismatch",
+            "account_identity_unverified", "broker_unavailable",
+            "account_blocked", "account_identity",
+        }
+        if skip in hard_block:
+            # 账户身份/券商不可信：不落任何新委托/跳过行，仅输出阻断结果
+            results.append({
+                "id": None, "account_id": account_id, "trade_date": day,
+                "decision_ts": decision_ts, "code": code, "name": intent.get("name", ""),
+                "side": side, "leg": intent.get("leg") or "", "qty": qty,
+                "ref_price": intent.get("ref_price"), "status": "skipped",
+                "local_skip_reason": skip, "filled_qty": 0,
+            })
+            continue
         order_id, created = storage.create_order_if_absent(
-            trade_date=trade_date, decision_ts=int(decision.get("decision_ts") or 0),
-            code=code, name=decision.get("name", ""), symbol=symbol or "",
-            side=side, leg=decision.get("leg", "buy"), qty=qty,
-            ref_price=decision.get("ref_price"),
-            order_type="market", reason_code=decision.get("reason_code", ""),
-            reason_text=decision.get("reason_text", ""),
-            strategy_id=decision.get("strategy_id", ""),
+            trade_date=day, decision_ts=decision_ts, code=code,
+            name=intent.get("name", ""), symbol=symbol or "",
+            side=side, leg=intent.get("leg") or ("buy" if side == "BUY" else "sell"),
+            qty=effective_qty if (not skip and effective_qty > 0) else qty,
+            ref_price=intent.get("ref_price"),
+            order_type="market", reason_code=intent.get("reason_code", ""),
+            reason_text=intent.get("reason_text", ""),
+            strategy_id=intent.get("strategy_id", ""),
+            account_id=account_id, strategy_ref=intent.get("strategy_ref") or {},
+            client_order_id=client_id,
         )
         if not created:
             existing = storage.get_order(order_id)
             if existing is not None:
                 results.append(existing)
             continue
+        raw_decision = {
+            "decision": intent, "effective_qty": effective_qty,
+            "requested_qty": intent.get("qty"),
+            "window": intent.get("window"),
+            "phase": intent.get("phase"),
+            "data_quality": intent.get("data_quality"),
+            "observed_at": intent.get("observed_at"),
+        }
         if skip:
-            storage.update_order(order_id, status="skipped",
-                                 local_skip_reason=skip,
-                                 raw_json={"decision": decision})
+            storage.update_order(
+                order_id, status="skipped", local_skip_reason=skip,
+                raw_json={"decision": raw_decision})
             results.append(storage.get_order(order_id))
             continue
+        if intent.get("capped_by_broker_available"):
+            raw_decision["capped_by_broker_available"] = True
+        if effective_qty != qty:
+            raw_decision["capped_by_cash"] = True
+            raw_decision["requested_qty_original"] = qty
+        # 落库后的最后一次新鲜时钟/窗口/账户校验（慢 I/O 后不沿用旧时点）
+        final_now = _now(session.clock_obj)
+        final_ms = int(final_now.timestamp() * 1000)
+        if not _can_send_market(final_now.strftime("%H:%M:%S")):
+            storage.update_order(
+                order_id, status="skipped", local_skip_reason="order_window_closed",
+                raw_json={"decision": raw_decision})
+            results.append(storage.get_order(order_id))
+            continue
+        obs_at = int(intent.get("observed_at") or 0)
+        if obs_at <= 0 or obs_at > final_ms + 1000 or (
+                final_ms - obs_at > int(session.cfg.quote_max_age_seconds) * 1000):
+            storage.update_order(
+                order_id, status="skipped", local_skip_reason="stale_quote",
+                raw_json={"decision": raw_decision})
+            results.append(storage.get_order(order_id))
+            continue
+        storage.update_order(
+            order_id, submitted_at=_iso_now(final_now), raw_json={"decision": raw_decision})
         try:
             sent = broker.order_volume(
-                symbol=symbol, volume=qty, side=side,
+                symbol=symbol, volume=int(effective_qty), side=side,
                 position_effect="open" if side == "BUY" else "close",
-                order_type="market", price=0.0)
-        except BrokerError as exc:
+                order_type="market", price=0.0, cl_ord_id=client_id)
+        except (BrokerError, TypeError) as exc:
+            err_code = getattr(exc, "code", "ambiguous_type_error")
+            message = getattr(exc, "message", str(exc))
+            detail = getattr(exc, "detail", "")
             storage.update_order(
                 order_id, status="unknown",
-                reject_reason=f"{exc.code}: {exc.message}",
-                raw_json={"error": {"code": exc.code, "message": exc.message,
-                                    "detail": exc.detail}})
+                reject_reason=f"{err_code}: {message}",
+                raw_json={"decision": raw_decision,
+                          "error": {"code": err_code, "message": message,
+                                    "detail": detail}})
+            storage.insert_recovery_audit(
+                account_id, order_id, "submit_transport_error",
+                {"error": err_code, "message": message})
+            storage.record_unresolved(
+                account_id, f"order_unknown:{order_id}", "unknown_order",
+                code=code, permanent=False,
+                detail={"order_id": order_id, "error": err_code,
+                        "message": message})
             results.append(storage.get_order(order_id))
-            if exc.code == "sidecar_exit":
+            if err_code == "sidecar_exit":
                 raise
             continue
         if not sent:
-            storage.update_order(order_id, status="unknown",
-                                 reject_reason="券商未返回委托",
-                                 raw_json={"orders": []})
+            storage.update_order(
+                order_id, status="unknown", reject_reason="券商未返回委托",
+                raw_json={"decision": raw_decision, "orders": []})
+            storage.insert_recovery_audit(
+                account_id, order_id, "submit_empty_response", {})
+            storage.record_unresolved(
+                account_id, f"order_unknown:{order_id}", "unknown_order",
+                code=code, permanent=False,
+                detail={"order_id": order_id, "error": "submit_empty_response"})
             results.append(storage.get_order(order_id))
             continue
-        order = normalize_order(sent[0])
-        storage.update_order(
-            order_id, status=order["status"],
-            cl_ord_id=order["cl_ord_id"] or None,
+        raw_receipt = sent[0] if sent else None
+        order, problem, _permanent = ledger._normalize_validated_order(
+            raw_receipt, account_id)
+        mismatch = problem
+        if not mismatch and order is not None:
+            if order.get("symbol") != symbol or order.get("code") != code:
+                mismatch = "receipt_symbol_mismatch"
+            elif order.get("side") != side:
+                mismatch = "receipt_side_mismatch"
+            elif int(order.get("volume") or 0) != int(effective_qty):
+                mismatch = "receipt_volume_mismatch"
+            elif (order.get("cl_ord_id")
+                  and order["cl_ord_id"] != client_id):
+                mismatch = "receipt_client_id_mismatch"
+            else:
+                other = storage.find_order_by_broker_id(
+                    order.get("broker_order_id"), account_id=account_id) \
+                    if order.get("broker_order_id") else None
+                if other is not None and int(other["id"]) != int(order_id):
+                    mismatch = "receipt_broker_id_conflict"
+        if mismatch:
+            storage.update_order(
+                order_id, status="unknown",
+                reject_reason=f"券商回执非法（{mismatch}）",
+                raw_json={"decision": raw_decision,
+                          "invalid_receipt": raw_receipt})
+            storage.insert_recovery_audit(
+                account_id, order_id, "submit_invalid_receipt",
+                {"mismatch": mismatch, "receipt": raw_receipt})
+            storage.record_unresolved(
+                account_id, f"order_unknown:{order_id}", "invalid_order_receipt",
+                code=code, permanent=True,
+                detail={"order_id": order_id, "mismatch": mismatch,
+                        "receipt": raw_receipt})
+            results.append(storage.get_order(order_id))
+            continue
+        local = storage.get_order(order_id)
+        updates = ledger._monotonic_update(
+            local, status=order["status"],
+            cl_ord_id=order["cl_ord_id"] or client_id,
             broker_order_id=order["broker_order_id"] or None,
             filled_qty=order["filled_qty"], filled_vwap=order["filled_vwap"],
             commission=order["commission"],
-            reject_reason=order["reject_reason"] or "",
-            raw_json=order["raw"])
-        current = storage.get_order(order_id)
-        results.append(current)
-        if order["status"] not in ("rejected", "cancelled", "unknown"):
-            if side == "BUY":
-                ref_price = float(decision.get("ref_price") or 0.0)
-                available_cash -= qty * ref_price * 1.01
-            else:
-                pos = positions_available.get(code)
-                if pos is not None:
-                    pos["available"] = max(0, int(pos.get("available") or 0) - qty)
-    return results
+            reject_reason=order["reject_reason"] or None,
+            raw_json={"decision": raw_decision,
+                      "broker_order": order["raw"]})
+        if updates:
+            storage.update_order(order_id, **updates)
+        # 成交后立即刷新券商/账本（真实成交驱动账本）
+        if broker is not None:
+            try:
+                session.last_snapshot = ledger.refresh_broker_state(
+                    account_id, day, broker,
+                    int(_now(session.clock_obj).timestamp() * 1000))
+                session.refresh_error = None
+            except BrokerError as exc:
+                if exc.code == "sidecar_exit":
+                    raise
+                session.refresh_error = f"{exc.code}: {exc.message}"
+            view = ledger.build_account_view(
+                account_id, day, session.last_snapshot,
+                int(_now(session.clock_obj).timestamp() * 1000),
+                broker_error=session.refresh_error,
+                explicit_initial_cash=session.explicit_initial_cash)
+            session.last_view = view
+        results.append(storage.get_order(order_id))
+    return results, view
 
 
-def _reconcile(cycle_result: dict, snapshot: dict | None,
-               trade_date: str) -> list[dict]:
-    """账本持仓（run_cycle.held）与券商持仓对比；只输出差异、不自动修正。"""
-    if snapshot is None:
-        return []
-    ledger = {h["code"]: int(h.get("qty") or 0) for h in cycle_result.get("held") or []}
-    broker = {p["code"]: p for p in snapshot.get("positions") or []}
-    local_orders = storage.list_orders(trade_date)
-    settling = {o["code"] for o in local_orders
-                if o["status"] in ("pending", "accepted", "partial", "unknown", "filled")}
-    diffs = []
-    for code in sorted(set(ledger) | set(broker)):
-        ledger_qty = ledger.get(code, 0)
-        pos = broker.get(code)
-        broker_volume = int(pos.get("volume") or 0) if pos else 0
-        if ledger_qty == broker_volume:
-            continue
-        if code in settling:
-            continue
-        diffs.append({
-            "code": code,
-            "ledger_qty": ledger_qty,
-            "broker_volume": broker_volume,
-            "broker_available": int(pos.get("available") or 0) if pos else 0,
-            "diff": broker_volume - ledger_qty,
-        })
-    return diffs
+# ── 会话与 tick ─────────────────────────────────────────────────────────
+
+class _Session:
+    def __init__(self, *, cfg: SimAccountConfig | None, account_id: str,
+                 strategy_cfg, runtime, resolver, data: LiveMarketData,
+                 dry_run: bool, clock_obj, services, prep_fn, strategy_params,
+                 selection, out, as_json, explicit_initial_cash=None):
+        self.account_cfg = cfg
+        self.account_id = account_id
+        self.cfg = strategy_cfg
+        self.runtime = runtime
+        self.resolver = resolver
+        self.data = data
+        self.dry_run = dry_run
+        self.clock_obj = clock_obj
+        self.services = services
+        self.prep_fn = prep_fn
+        self.strategy_params = strategy_params
+        self.selection = selection
+        self.out = out
+        self.as_json = as_json
+        self.explicit_initial_cash = explicit_initial_cash
+        self.trade_day: Optional[str] = None
+        self.prep: Optional[dict] = None
+        self.last_prep: Optional[dict] = None
+        self.prep_attempts = 0
+        self.prep_job: Optional[dict] = None
+        self.prep_identity: str = ""
+        self.prep_persisted = False
+        self.recovery_done = False
+        self.prior_day_audited = False
+        self.recovered: list[dict] = []
+        self.last_snapshot: Optional[dict] = None
+        self.last_view: Optional[dict] = None
+        self.refresh_error: Optional[str] = None
+        self.cycles = 0
+        self.final_done = False
+        self.final_settled = False
+        self.buy_plan: Optional[list[dict]] = None
+        self.errors: list[dict] = []
+        self.degraded: list[str] = []
+        self.cycle_results: list[dict] = []
+        self.last_result: Optional[dict] = None
+        self.once = False
+        self.incomplete_reasons: list[str] = []
+        self.tick_errors: list[dict] = []
 
 
-def _heartbeat_quotes(services, codes: list[str]) -> dict[str, tuple[float, float]]:
-    """分时级盯盘：对持仓代码批量取实时行情（失败静默降级，仅展示、不参与决策）。"""
-    codes = [c for c in sorted(set(codes)) if c]
-    if not codes or services is None:
-        return {}
-    bundle = getattr(services, "providers", None)
-    tdx = getattr(bundle, "tdx", None)
-    if tdx is None:
-        return {}
+def _validate_trading_day(data: LiveMarketData, day: str) -> None:
     try:
-        quotes = tdx.batch_get_quotes(codes)
-    except Exception:
-        return {}
-    out = {}
-    for quote in quotes or []:
-        code = getattr(quote, "code", None)
-        price = getattr(quote, "price", None)
-        pct = getattr(quote, "pct", None)
-        if code and isinstance(price, (int, float)):
-            out[str(code)] = (float(price), float(pct or 0.0))
-    return out
+        cal = data.calendar(day)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"{day} 交易日历不可用：{exc}") from exc
+    if day not in cal:
+        raise ValueError(f"{day} 不是已确认的交易日")
 
 
-# ── 输出 ─────────────────────────────────────────────────────────────────
+def _prep_status(session) -> dict:
+    prep = session.prep
+    if session.dry_run:
+        return {
+            "ok": True, "auction_ok": True, "factor_ok": True,
+            "dry_run": True, "buy_allowed": True,
+            "degraded": ["dry_run_live_inputs_isolated: 未执行 auction/factor 构建；"
+                         "使用只读已有行情/候选输入，缺失项不伪造"],
+        }
+    if prep is not None:
+        return prep
+    last = session.last_prep or {}
+    reason = "prep_pending"
+    if session.last_prep is not None and not last.get("ok"):
+        reason = "prep_failed"
+    running = bool(session.prep_job and not session.prep_job["done"].is_set())
+    return {"ok": False, "attempts": session.prep_attempts,
+            "buy_allowed": False, "reason": reason,
+            "running": running,
+            "auction_failed_codes": list(last.get("auction_failed_codes") or []),
+            "auction": last.get("auction") or {},
+            "factor": last.get("factor") or {},
+            "factor_dates": last.get("factor_dates") or [],
+            "degraded": list(last.get("degraded") or []),
+            "last": last}
+
+
+def _prep_identity(session) -> str:
+    if session.prep_identity:
+        return session.prep_identity
+    payload = {
+        "account_id": session.account_id,
+        "strategy_params": session.strategy_params or {},
+        "selection": None,
+    }
+    sel = session.selection
+    if sel is not None:
+        ws = getattr(sel, "workspace", None)
+        payload["selection"] = {
+            "strategy_id": getattr(sel, "strategy_id", ""),
+            "source": getattr(getattr(sel, "descriptor", None), "source", ""),
+            "parameters": dict(getattr(sel, "parameters", None) or {}),
+            "workspace": str(getattr(ws, "root", "")) if ws is not None else "",
+            "workspace_id": getattr(ws, "workspace_id", "") if ws is not None else "",
+            "revision": getattr(ws, "revision", None) if ws is not None else None,
+        }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    session.prep_identity = hashlib.sha256(raw.encode()).hexdigest()[:20]
+    return session.prep_identity
+
+
+def _load_persisted_prep(session, day: str) -> None:
+    if session.dry_run or session.prep is not None:
+        return
+    if session.prep_persisted:
+        return
+    try:
+        saved = storage.get_day_prep(
+            session.account_id, day, _prep_identity(session))
+    except Exception as exc:  # noqa: BLE001
+        session.degraded.append(f"prep_persisted_read_error: {exc}")
+        session.prep_persisted = True
+        return
+    session.prep_persisted = True
+    if isinstance(saved, dict) and saved.get("_persisted_ok") and saved.get(
+            "_persisted_buy_allowed") and saved.get("ok") and saved.get("buy_allowed"):
+        saved.pop("_persisted", None)
+        saved.pop("_persisted_ok", None)
+        saved.pop("_persisted_buy_allowed", None)
+        saved["persisted"] = True
+        session.prep = saved
+        session.last_prep = saved
+
+
+def _prep_accepts_cancel(fn) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = signature.parameters
+    if "cancel" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD
+               for p in params.values())
+
+
+def _cancelled_prep_result(stage: str) -> dict:
+    return {"ok": False, "buy_allowed": False, "cancelled": True,
+            "degraded": [f"prep_cancelled:{stage}"]}
+
+
+def _run_prep_job(job: dict, day: str) -> None:
+    session = job["session"]
+    stop = job["stop"]
+    try:
+        if stop.is_set():
+            result = _cancelled_prep_result("before_start")
+        else:
+            workspace_config = getattr(session.selection, "workspace", None)
+            if _prep_accepts_cancel(session.prep_fn):
+                result = session.prep_fn(
+                    day, services=session.services,
+                    workspace_config=workspace_config, cancel=stop)
+            else:
+                result = session.prep_fn(
+                    day, services=session.services,
+                    workspace_config=workspace_config)
+            if stop.is_set():
+                result = _cancelled_prep_result("after_worker")
+            elif not isinstance(result, dict):
+                result = {"ok": False, "buy_allowed": False,
+                          "degraded": [f"prep_invalid_result: {type(result).__name__}"]}
+    except Exception as exc:  # noqa: BLE001
+        if stop.is_set():
+            result = _cancelled_prep_result("exception_after_cancel")
+        else:
+            result = {"ok": False, "buy_allowed": False,
+                      "degraded": [f"prep_worker_error: {type(exc).__name__}: {exc}"]}
+    job["result"] = result
+    job["done"].set()
+
+
+def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
+    """收取后台前置结果（默认非阻塞；短宽限让快速准备在卖出后可用）。"""
+    job = session.prep_job
+    if not job:
+        return False
+    if not job["done"].is_set() and wait_timeout > 0:
+        job["done"].wait(timeout=wait_timeout)
+    if not job["done"].is_set():
+        return False
+    job["thread"].join(timeout=1.0)
+    result = job.get("result") or {"ok": False, "buy_allowed": False,
+                                   "degraded": ["prep_empty_result"]}
+    session.last_prep = result
+    session.prep_job = None
+    if result.get("buy_allowed") and result.get("ok") and not result.get("cancelled"):
+        session.prep = result
+    if (session.trade_day and not session.dry_run
+            and not result.get("cancelled") and not job["stop"].is_set()):
+        try:
+            storage.save_day_prep(
+                session.account_id, session.trade_day,
+                _prep_identity(session), result)
+        except Exception as exc:  # noqa: BLE001
+            session.degraded.append(f"prep_persist_error: {exc}")
+    session.degraded.extend(result.get("degraded") or [])
+    return True
+
+
+def _maybe_prep(session, now: datetime) -> dict:
+    if session.dry_run:
+        return _prep_status(session)
+    if session.trade_day:
+        _load_persisted_prep(session, session.trade_day)
+    _poll_prep_job(session)
+    time_str = now.strftime("%H:%M:%S")
+    if session.prep is not None and session.prep.get("buy_allowed"):
+        return session.prep
+    if time_str < "09:25:00" or time_str >= "15:00:00":
+        return _prep_status(session)
+    if session.prep_attempts >= 3:
+        return _prep_status(session)
+    job = session.prep_job
+    if job is not None and not job["done"].is_set():
+        return _prep_status(session)
+    if job is None and session.trade_day:
+        session.prep_attempts += 1
+        job = {
+            "session": session, "done": threading.Event(),
+            "stop": threading.Event(), "result": None,
+        }
+        thread = threading.Thread(
+            target=_run_prep_job, args=(job, session.trade_day),
+            name=f"sim-trade-prep-{session.account_id}", daemon=True)
+        job["thread"] = thread
+        session.prep_job = job
+        thread.start()
+    return _prep_status(session)
+
+
+def _close_prep_job(session) -> None:
+    """协作取消 + 确定性有界 join；仍存活的隔离 worker 之后不再写会话/存储。"""
+    job = session.prep_job
+    if job is None:
+        return
+    job["stop"].set()
+    try:
+        job["thread"].join(timeout=0.25)
+    except Exception:  # noqa: BLE001
+        pass
+    if job["thread"].is_alive():
+        session.degraded.append("prep_worker_still_running_on_close")
+        # 丢弃引用；worker 返回后检测 stop 只会写自身 job 字典，不触碰会话/DB
+        session.prep_job = None
+        return
+    _poll_prep_job(session)
+    session.prep_job = None
+
+
+def _load_auction_prices(session, candidates: list[dict]) -> dict:
+    prices = {}
+    for cand in candidates or []:
+        code = cand.get("code")
+        if not code:
+            continue
+        try:
+            val = session.data.opening_from_auction(code, session.trade_day)
+        except Exception:
+            val = None
+        if val:
+            prices[code] = val
+    return prices
+
+
+def _prep_summary(prep_status: dict) -> dict:
+    return {k: v for k, v in (prep_status or {}).items()
+            if k in ("ok", "auction_ok", "factor_ok", "auction_empty",
+                     "factor_empty", "buy_allowed", "attempts", "reason",
+                     "degraded", "dry_run", "auction", "factor",
+                     "factor_dates", "auction_failed_codes", "persisted",
+                     "running")}
+
+
+def _note_incomplete(session, result: dict, reason: str) -> None:
+    if not reason:
+        return
+    reasons = result.setdefault("incomplete", [])
+    if reason not in reasons:
+        reasons.append(reason)
+    if session is not None and reason not in session.incomplete_reasons:
+        session.incomplete_reasons.append(reason)
+
+
+def _persist_peak_updates(session, updates: list[dict],
+                          result: Optional[dict] = None) -> int:
+    if session.dry_run or not updates:
+        return 0
+    count = 0
+    for upd in updates:
+        if not upd.get("position_id"):
+            continue
+        fields = {
+            "highest_price": upd["highest_price"],
+            "highest_return": upd["highest_return"],
+            "last_eval_bar_ts": upd.get("last_eval_bar_ts"),
+        }
+        if upd.get("late_eval_ts") is not None:
+            fields["late_eval_ts"] = int(upd["late_eval_ts"])
+        if fields["last_eval_bar_ts"] is None:
+            fields.pop("last_eval_bar_ts")
+        storage.update_ledger_position(upd["position_id"], **fields)
+        count += 1
+    if result is not None:
+        result["peak_updates"] = int(result.get("peak_updates") or 0) + count
+    return count
+
+
+def _final_tick_payload(session, broker, now: datetime, *, force: bool = False) -> dict:
+    time_str = now.strftime("%H:%M:%S")
+    now_ms = int(now.timestamp() * 1000)
+    day = session.trade_day or now.strftime("%Y-%m-%d")
+    result = {
+        "type": "tick", "time": time_str,
+        "trade_date": day, "as_of": now_ms,
+        "dry_run": session.dry_run, "phase": session_phase(now),
+        "prep": _prep_status(session), "buy_status": {"allowed": False,
+                                                       "block_reason": "final_refresh",
+                                                       "mode": "idle"},
+        "sells": [], "sell_orders": [], "buys": [], "buy_orders": [],
+        "planned_orders": [], "peak_updates": 0, "reconciliation": [],
+        "diagnostics": [], "errors": [], "recovered": [],
+        "final": True, "settled": False, "orders": [],
+        "order_status_counts": {}, "unresolved": [],
+        "closed_unresolved": [], "refresh_error": session.refresh_error,
+        "stale_snapshot": bool(session.refresh_error), "incomplete": [],
+    }
+    if session.dry_run:
+        session.final_done = True
+        session.final_settled = True
+        result["settled"] = True
+        session.last_result = result
+        return result
+    snapshot, view = _refresh_and_view(session, broker, now_ms)
+    if snapshot is not None:
+        view = ledger.build_account_view(
+            session.account_id, day, snapshot, now_ms,
+            broker_error=session.refresh_error,
+            explicit_initial_cash=session.explicit_initial_cash)
+        session.last_view = view
+    account_ok = (not session.refresh_error
+                  and bool((view or {}).get("broker_confirmed"))
+                  and not (view or {}).get("block_all"))
+    close_rows = []
+    if account_ok:
+        # 收盘前捕获 14:57–15:00（含 15:00 已完成分钟）的持仓高点，仅审计不发单
+        try:
+            track_res = live_sell_intents(
+                day, now_ms, session.cfg, session.data, view,
+                None, None, persist_peaks=True, track_only=True)
+            _persist_peak_updates(
+                session, track_res.get("peak_updates") or [], result)
+            result["diagnostics"].extend(track_res.get("degraded") or [])
+        except Exception as exc:  # noqa: BLE001
+            result["diagnostics"].append(
+                f"final_peak_track_error: {type(exc).__name__}: {exc}")
+        close_rows = ledger.mark_close_unresolved(session.account_id, day)
+    else:
+        result["diagnostics"].append(
+            "close_unresolved_skipped_account_unverified")
+    result["closed_unresolved"] = close_rows
+    orders = storage.list_orders(trade_date=day, account_id=session.account_id)
+    counts: dict[str, int] = {}
+    for o in orders:
+        counts[o["status"]] = counts.get(o["status"], 0) + 1
+    rec = (view or {}).get("reconciliation") or {}
+    unresolved = list((view or {}).get("unresolved") or [])
+    # 确保收盘未终态显式出现在 unresolved（即使持久化之前已记录）
+    for row in close_rows:
+        if not any(u.get("reason") == "closed_unresolved"
+                   and u.get("order_id") == row.get("order_id")
+                   for u in unresolved):
+            unresolved.append({
+                "code": row.get("code") or "*",
+                "reason": "closed_unresolved",
+                "order_id": row.get("order_id"),
+                "status": row.get("status"),
+                "issue_key": f"close_unresolved:{row.get('order_id')}",
+                "retryable": True, "permanent": False,
+            })
+    nonterminal = [o for o in orders if o["status"] in ledger.NONTERMINAL]
+    settled = (not nonterminal and not unresolved
+               and bool(rec.get("ok", True)) and not session.refresh_error)
+    session.final_settled = bool(settled)
+    if settled or force or time_str >= "15:06:00":
+        session.final_done = True
+    result.update({
+        "orders": orders, "order_status_counts": counts,
+        "reconciliation": list(rec.get("diffs") or []),
+        "diagnostics": sorted(set(list((view or {}).get("diagnostics") or [])
+                                  + list(result.get("diagnostics") or []))),
+        "unresolved": unresolved,
+        "settled": bool(settled),
+        "final_done": session.final_done,
+        "positions": [
+            {"code": p.code, "name": p.name, "qty": p.qty}
+            for p in ((view or {}).get("positions") or [])],
+        "cash": (view or {}).get("cash"),
+        "equity": (view or {}).get("equity"),
+        "refresh_error": session.refresh_error,
+        "stale_snapshot": bool(session.refresh_error),
+    })
+    session.last_result = result
+    return result
+
+
+def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dict:
+    day = now.strftime("%Y-%m-%d")
+    time_str = now.strftime("%H:%M:%S")
+    now_ms = int(now.timestamp() * 1000)
+    if session.trade_day != day:
+        _validate_trading_day(session.data, day)
+        session.trade_day = day
+        session.final_done = False
+        session.final_settled = False
+        session.prep_persisted = False
+        session.incomplete_reasons = []
+        session.tick_errors = []
+    result = {
+        "type": "tick", "time": time_str, "trade_date": day, "as_of": now_ms,
+        "dry_run": session.dry_run, "phase": session_phase(now),
+        "prep": None, "buy_status": None, "sells": [], "sell_orders": [],
+        "buys": [], "buy_orders": [], "planned_orders": [],
+        "peak_updates": 0, "reconciliation": [],
+        "diagnostics": [], "errors": [], "recovered": [],
+        "final": bool(final), "orders": [],
+        "data_quality": "strict_1min", "incomplete": [],
+    }
+    if session.dry_run:
+        session.trade_day = day
+    # 1) 前置（后台非阻塞启动/收取；失败不阻断卖出）
+    prep_status = _maybe_prep(session, now)
+    result["prep"] = _prep_summary(prep_status)
+    if prep_status.get("degraded"):
+        result["diagnostics"].extend(prep_status["degraded"])
+    now = _now(session.clock_obj)
+    time_str = now.strftime("%H:%M:%S")
+    now_ms = int(now.timestamp() * 1000)
+    result["time"] = time_str
+    result["as_of"] = now_ms
+    result["phase"] = session_phase(now)
+    # 2) 收盘最终刷新/审计
+    if time_str >= "15:00:00":
+        final_result = _final_tick_payload(session, broker, now)
+        final_result["prep"] = result["prep"]
+        final_result["diagnostics"] = sorted(set(
+            (final_result.get("diagnostics") or [])
+            + (result.get("diagnostics") or [])))
+        return final_result
+    # 3) 券商刷新/启动恢复
+    snapshot, view = _refresh_and_view(session, broker, now_ms)
+    account_ok = (not session.refresh_error
+                  and bool((view or {}).get("broker_confirmed"))
+                  and not (view or {}).get("block_all"))
+    recovered_now: list[dict] = []
+    if not session.dry_run and not session.recovery_done:
+        if account_ok:
+            recovered_now = ledger.recover_stale_pending(session.account_id)
+            session.recovery_done = True
+            session.recovered = recovered_now
+            if recovered_now:
+                snapshot, view = _refresh_and_view(session, broker, now_ms)
+                account_ok = (not session.refresh_error
+                              and bool((view or {}).get("broker_confirmed"))
+                              and not (view or {}).get("block_all"))
+        else:
+            result["diagnostics"].append(
+                "startup_recovery_skipped_account_unverified")
+    if not session.dry_run and not session.prior_day_audited:
+        if account_ok:
+            prior = ledger.audit_prior_day_unresolved(session.account_id, day)
+            session.prior_day_audited = True
+            if prior:
+                result["prior_day_unresolved"] = prior
+                if session.last_snapshot is not None:
+                    view = ledger.build_account_view(
+                        session.account_id, day, session.last_snapshot, now_ms,
+                        broker_error=session.refresh_error,
+                        explicit_initial_cash=session.explicit_initial_cash)
+                    session.last_view = view
+        else:
+            result["diagnostics"].append(
+                "prior_day_audit_skipped_account_unverified")
+    result["recovered"] = list(recovered_now)
+    now = _now(session.clock_obj)
+    time_str = now.strftime("%H:%M:%S")
+    now_ms = int(now.timestamp() * 1000)
+    result["time"] = time_str
+    result["as_of"] = now_ms
+    if time_str >= "15:00:00":
+        final_result = _final_tick_payload(session, broker, now)
+        final_result["prep"] = result["prep"]
+        final_result["diagnostics"] = sorted(set(
+            (final_result.get("diagnostics") or [])
+            + (result.get("diagnostics") or [])))
+        return final_result
+    # 4) 每分钟卖出（独立于买入/前置）
+    sell_intents: list[dict] = []
+    has_sell_intent = False
+    if _can_eval_sell(time_str):
+        if time_str < "14:57:00":
+            sell_res = live_sell_intents(
+                day, now_ms, session.cfg, session.data, view,
+                session.runtime, session.resolver,
+                persist_peaks=not session.dry_run,
+                allow_unconfirmed=False)
+            sell_intents = sell_res.get("intents") or []
+            result["sell_details"] = sell_res.get("details") or []
+            result["errors"].extend(sell_res.get("errors") or [])
+            result["diagnostics"].extend(sell_res.get("degraded") or [])
+            peak_updates = sell_res.get("peak_updates") or []
+            immediate = [u for u in peak_updates if not u.get("had_intent")]
+            deferred = [u for u in peak_updates if u.get("had_intent")]
+            if session.dry_run:
+                result["peak_updates"] = len(peak_updates)
+            elif account_ok:
+                _persist_peak_updates(session, immediate, result)
+            has_sell_intent = bool(sell_intents)
+            result["sells"] = sell_intents
+            if session.dry_run:
+                planned = _plan_dry_orders(
+                    sell_intents, view=view, cfg=session.cfg, now=now, day=day)
+                result["planned_orders"].extend(planned)
+            elif sell_intents and broker is not None and not session.refresh_error:
+                fresh_now = _now(session.clock_obj)
+                if fresh_now.strftime("%H:%M:%S") < "14:57:00":
+                    orders, view = _send_batch(
+                        session, broker, sell_intents, view, fresh_now)
+                    result["sell_orders"] = orders
+                    result["orders"].extend(orders)
+                    session.last_view = view
+                    audited_codes = {
+                        o.get("code") for o in orders if o.get("id") is not None}
+                    if account_ok and audited_codes:
+                        _persist_peak_updates(
+                            session,
+                            [u for u in deferred if u.get("code") in audited_codes],
+                            result)
+                    if not session.dry_run:
+                        snapshot, view = _refresh_and_view(
+                            session, broker,
+                            int(_now(session.clock_obj).timestamp() * 1000))
+    elif time_str >= "14:57:00" and not session.dry_run and account_ok:
+        # 14:57–15:00：仅捕获已确认分钟高点供 T+1/次日峰值，不评估/不发卖单
+        try:
+            track_res = live_sell_intents(
+                day, now_ms, session.cfg, session.data, view,
+                None, None, persist_peaks=True, track_only=True)
+            _persist_peak_updates(
+                session, track_res.get("peak_updates") or [], result)
+            result["diagnostics"].extend(track_res.get("degraded") or [])
+        except Exception as exc:  # noqa: BLE001
+            result["diagnostics"].append(
+                f"post_1457_peak_track_error: {type(exc).__name__}: {exc}")
+    # 5) 买入阶段（后台 prep 结果收取 + 有效窗口内新鲜重验 + 实际发送）
+    _poll_prep_job(session, wait_timeout=0.05)
+    prep_status = _prep_status(session)
+    result["prep"] = _prep_summary(prep_status)
+    now = _now(session.clock_obj)
+    time_str = now.strftime("%H:%M:%S")
+    now_ms = int(now.timestamp() * 1000)
+    result["time"] = time_str
+    result["as_of"] = now_ms
+    buy_allowed = bool(prep_status.get("buy_allowed")) if not session.dry_run else True
+    buy_reason = None
+    window_probe = buy_eval_window(day, now_ms, time_str, allow_plan_only=True)
+    if not buy_allowed:
+        buy_reason = prep_status.get("reason") or "prep_unavailable"
+        if prep_status.get("degraded"):
+            result["diagnostics"].extend(prep_status["degraded"])
+        result["buy_status"] = {"allowed": False, "block_reason": buy_reason,
+                                "prep": result["prep"],
+                                "window_ok": bool(window_probe.get("window_ok")),
+                                "window": window_probe.get("reason")}
+        if (not session.dry_run and window_probe.get("window_ok")
+                and (prep_status.get("reason") == "prep_failed"
+                     or (prep_status.get("last") or {}).get("ok") is False)):
+            _note_incomplete(session, result,
+                             f"prep_unavailable:{buy_reason}")
+    elif not session.dry_run and session.refresh_error:
+        buy_reason = "broker_unavailable"
+        result["buy_status"] = {"allowed": False, "block_reason": buy_reason,
+                                "refresh_error": session.refresh_error}
+    else:
+        window = window_probe
+        if not window.get("window_ok") or window.get("mode") == "idle":
+            result["buy_status"] = {
+                "allowed": True, "mode": "idle",
+                "reason": window.get("reason"),
+                "window": window.get("reason"),
+            }
+            buy_reason = window.get("reason")
+        else:
+            try:
+                context = load_live_context(
+                    day, session.cfg, session.data, now_ms=now_ms,
+                    include_factor=True)
+            except Exception as exc:  # noqa: BLE001
+                context = {"candidates": [], "degraded": [
+                    f"live_context_error: {exc}"],
+                    "sentiment_pct": None, "auction_rows": 0,
+                    "ranking_mode": "legacy", "pool_source": "unavailable",
+                    "pool_empty": True, "factor_mode": "degraded"}
+                result["diagnostics"].append(f"live_context_error: {exc}")
+            result["diagnostics"].extend(context.get("degraded") or [])
+            if (context.get("pool_source") == "unavailable"
+                    or context.get("fallback_reason") == "candidate_pool_error"
+                    or any("live_context_error" in str(d)
+                           for d in (context.get("degraded") or []))):
+                _note_incomplete(session, result,
+                                 "candidate_or_context_unavailable")
+            candidates = context.get("candidates") or []
+            auction_prices = _load_auction_prices(session, candidates)
+            blocked_codes = set(prep_status.get("auction_failed_codes") or [])
+            if window.get("mode") == "plan_only":
+                buy_res = live_buy_intents(
+                    day, now_ms, session.cfg, session.data, context, view,
+                    session.runtime, session.resolver, phase="open",
+                    plan_only=True, auction_prices=auction_prices,
+                    has_sell_intent=has_sell_intent,
+                    blocked_codes=blocked_codes)
+                result["buys"] = buy_res.get("intents") or []
+                session.buy_plan = result["buys"]
+                result["buy_details"] = buy_res.get("details") or []
+                result["diagnostics"].extend(buy_res.get("degraded") or [])
+                if session.dry_run:
+                    result["planned_orders"].extend(_plan_dry_orders(
+                        result["buys"], view=view, cfg=session.cfg,
+                        now=now, day=day))
+                result["buy_status"] = {
+                    "allowed": True, "mode": "plan_only",
+                    "window": "open", "window_reason": window.get("reason"),
+                }
+                buy_reason = "plan_only"
+            else:
+                buy_res = live_buy_intents(
+                    day, now_ms, session.cfg, session.data, context, view,
+                    session.runtime, session.resolver,
+                    phase=window.get("phase") or "bar",
+                    plan_only=False, bar_ts=window.get("bar_ts"),
+                    auction_prices=auction_prices,
+                    has_sell_intent=has_sell_intent,
+                    blocked_codes=blocked_codes,
+                    minute_row=bool(window.get("minute_row")))
+                intents = buy_res.get("intents") or []
+                result["buys"] = intents
+                result["buy_details"] = buy_res.get("details") or []
+                result["diagnostics"].extend(buy_res.get("degraded") or [])
+                if intents:
+                    if session.dry_run:
+                        result["planned_orders"].extend(_plan_dry_orders(
+                            intents, view=view, cfg=session.cfg,
+                            now=now, day=day))
+                    elif broker is not None and not session.refresh_error:
+                        fresh_now = _now(session.clock_obj)
+                        orders, view = _send_batch(
+                            session, broker, intents, view, fresh_now)
+                        result["buy_orders"] = orders
+                        result["orders"].extend(orders)
+                        if not session.dry_run:
+                            snapshot, view = _refresh_and_view(
+                                session, broker,
+                                int(_now(session.clock_obj).timestamp() * 1000))
+                result["buy_status"] = {
+                    "allowed": True, "mode": "evaluate",
+                    "window": window.get("reason"),
+                    "phase": window.get("phase"),
+                    "bar_ts": window.get("bar_ts"),
+                    "minute_row": bool(window.get("minute_row")),
+                    "skipped_reason": buy_res.get("skipped_reason"),
+                    "fired_gate": buy_res.get("fired_gate") or [],
+                }
+                buy_reason = (result["buy_status"].get("skipped_reason")
+                              or buy_res.get("skipped_reason"))
+            if result.get("buy_status") is not None:
+                result["buy_status"]["block_reason"] = buy_reason
+    # 6) 最终对账/输出状态（从数据库重读真实委托/成交）
+    if session.last_view is not None:
+        view = session.last_view
+    result["reconciliation"] = list((view.get("reconciliation") or {}).get("diffs") or [])
+    result["unresolved"] = list(view.get("unresolved") or [])
+    result["diagnostics"].extend(view.get("diagnostics") or [])
+    result["diagnostics"] = sorted(set(result["diagnostics"]))
+    if view.get("flow_block_reason"):
+        _note_incomplete(session, result,
+                         f"flow_block:{view.get('flow_block_reason')}")
+    for item in result.get("errors") or []:
+        if isinstance(item, dict):
+            reason = (f"tick_error:{item.get('code', '')}:"
+                      f"{item.get('error', item.get('message', ''))}")
+            entry = {"time": result.get("time"), **item}
+        else:
+            reason = f"tick_error:{item}"
+            entry = {"time": result.get("time"), "error": str(item)}
+        _note_incomplete(session, result, reason)
+        if entry not in session.tick_errors:
+            session.tick_errors.append(entry)
+    for detail in result.get("buy_details") or []:
+        if not isinstance(detail, dict):
+            continue
+        if detail.get("error"):
+            _note_incomplete(
+                session, result,
+                f"buy_strategy_error:{detail.get('code', '')}:"
+                f"{detail.get('reason_text', '')}")
+        elif detail.get("reason_code") in (
+                "strategy_required_factor_missing", "strategy_degraded"):
+            _note_incomplete(
+                session, result,
+                f"buy_strategy_degraded:{detail.get('code', '')}:"
+                f"{detail.get('reason_code')}")
+    for detail in result.get("sell_details") or []:
+        if (isinstance(detail, dict)
+                and detail.get("reason_code") in (
+                    "strategy_required_factor_missing", "strategy_degraded")):
+            _note_incomplete(
+                session, result,
+                f"sell_strategy_degraded:{detail.get('code', '')}:"
+                f"{detail.get('reason_code')}")
+    session.cycles += 1
+    session.last_result = result
+    session.cycle_results.append(result)
+    return result
+
+
+def _reflect_recovered(session) -> None:
+    # 恢复动作在主流程中即时落审计；当前 tick 刷新视图即可
+    return None
+
+
+# ── 摘要/输出 ────────────────────────────────────────────────────────────
+
+def _orders_for_summary(session, day: str) -> list[dict]:
+    if session.dry_run:
+        return []
+    orders = storage.list_orders(trade_date=day, account_id=session.account_id)
+    return orders
+
+
+def _summary_payload(session, day: str, mode: str, *, errors: list[dict]) -> dict:
+    orders = _orders_for_summary(session, day)
+    counts: dict[str, int] = {}
+    for o in orders:
+        counts[o["status"]] = counts.get(o["status"], 0) + 1
+    view = session.last_view or {}
+    rec = view.get("reconciliation") or {}
+    unresolved = list(view.get("unresolved") or [])
+    last_res = session.last_result or {}
+    for item in last_res.get("unresolved") or []:
+        if not any((u.get("issue_key") == item.get("issue_key")
+                    and u.get("reason") == item.get("reason")
+                    and u.get("code") == item.get("code"))
+                   for u in unresolved):
+            unresolved.append(item)
+    diagnostics = sorted(set(
+        list(view.get("diagnostics") or [])
+        + list(last_res.get("diagnostics") or [])
+        + list(session.degraded or [])))
+    closed_unresolved = [
+        u for u in unresolved if u.get("reason") == "closed_unresolved"]
+    refresh_error = session.refresh_error or last_res.get("refresh_error")
+    reconciliation_ok = bool(rec.get("ok", True)) and not unresolved
+    incomplete: list[str] = []
+    for reason in list(session.incomplete_reasons or []) + list(
+            last_res.get("incomplete") or []):
+        if reason and reason not in incomplete:
+            incomplete.append(str(reason))
+    if session.once and not session.dry_run:
+        last_time = str(last_res.get("time") or "00:00:00")
+        last_ms = int(last_res.get("as_of") or 0)
+        window = buy_eval_window(day, last_ms, last_time, allow_plan_only=True)
+        prep_now = _prep_status(session)
+        if window.get("window_ok") and not (
+                prep_now.get("ok") and prep_now.get("buy_allowed")):
+            reason = (f"prep_incomplete:"
+                      f"{prep_now.get('reason') or 'prep_unavailable'}")
+            if reason not in incomplete:
+                incomplete.append(reason)
+    all_errors: list = list(errors or [])
+    for item in session.tick_errors or []:
+        if item not in all_errors:
+            all_errors.append(item)
+    if session.dry_run:
+        ok = True
+    else:
+        ok = (not all_errors and not unresolved and reconciliation_ok
+              and not refresh_error and not incomplete)
+    payload = {
+        "ok": bool(ok), "mode": mode, "dry_run": session.dry_run,
+        "trade_date": day, "cycles": session.cycles,
+        "order_count": len(orders), "order_status_counts": counts,
+        "orders": orders,
+        "reconciliation": list(rec.get("diffs") or []),
+        "reconciliation_ok": reconciliation_ok,
+        "unresolved": unresolved,
+        "closed_unresolved": closed_unresolved,
+        "diagnostics": diagnostics,
+        "errors": all_errors,
+        "incomplete": incomplete,
+        "refresh_error": refresh_error,
+        "stale_snapshot": bool(refresh_error),
+        "final": bool(session.final_done or last_res.get("final")),
+        "final_settled": bool(session.final_settled) if session.final_done else None,
+        "prep": _prep_status(session),
+        "buy_plan": session.buy_plan,
+    }
+    if not session.dry_run:
+        snap = session.last_snapshot or {}
+        payload["cash"] = snap.get("cash")
+        payload["positions"] = snap.get("positions") or []
+    if view:
+        payload["equity"] = view.get("equity")
+        payload["available_cash"] = view.get("available_cash")
+        payload["flow_status"] = view.get("flow_status")
+        payload["peak_equity"] = view.get("peak_equity")
+    if last_res:
+        payload["data_quality"] = last_res.get(
+            "data_quality", "strict_1min")
+    return payload
+
+
+def _print_cycle(result: dict, session, out: Callable) -> None:
+    label = _fmt_ts(result["as_of"])
+    out(f"▶ [{result['time']}] 实时决策 ｜{result['phase']} ｜数据: 1分钟/5分钟已确认")
+    prep = result.get("prep") or {}
+    if prep:
+        status = "就绪" if prep.get("buy_allowed") else (
+            "dry-run（隔离）" if prep.get("dry_run") else
+            f"未就绪（第{prep.get('attempts', 0)}次）")
+        out(f"  前置 竞价/因子: {status}")
+    for note in (result.get("diagnostics") or [])[:5]:
+        out(f"  ⚠️ {note}")
+    for order in result.get("orders") or []:
+        mark = "🟢 买入" if order.get("side") == "BUY" else "🔴 卖出"
+        status = order.get("status")
+        sk = order.get("local_skip_reason")
+        extra = f"（{_SKIP_LABEL.get(sk, sk)}）" if status == "skipped" else ""
+        if order.get("reject_reason") and status != "skipped":
+            extra += f" 原因:{order.get('reject_reason')}"
+        filled = (f" 成交 {order.get('filled_qty')}@{order.get('filled_vwap')}"
+                  if int(order.get("filled_qty") or 0) else "")
+        out(f"  {mark} {order.get('name') or order.get('code')}"
+            f"（{order.get('code')}）qty={order.get('qty')} 市价 → "
+            f"{_STATUS_LABEL.get(status, status)}{filled}{extra}")
+    planned = result.get("planned_orders") or []
+    for p in planned:
+        decision = p.get("decision") or {}
+        mark = "🟢 买入" if decision.get("side") == "BUY" else "🔴 卖出"
+        if p.get("status") == "would_send":
+            out(f"  [dry-run] {mark} {decision.get('name') or decision.get('code')}"
+                f"（{decision.get('code')}）参考价 {decision.get('ref_price')} "
+                f"qty={p.get('qty')} ｜{decision.get('reason_code')}｜将按市价发送")
+        else:
+            sk = p.get("local_skip_reason") or ""
+            out(f"  [dry-run] ⏸ 跳过 {mark} {decision.get('code')}"
+                f"（{_SKIP_LABEL.get(sk, sk)}）")
+    if not result.get("orders") and not planned and result.get("buys") == [] \
+            and result.get("sells") == []:
+        out("  本分钟无新买卖决策")
+    if result.get("reconciliation"):
+        for diff in result["reconciliation"]:
+            out(f"  ⚠️ 对账差异 {diff['code']}: 账本 {diff['ledger_qty']} vs "
+                f"券商 {diff['broker_volume']} 可用 {diff['broker_available']}"
+                f"（{'已解释' if diff.get('explained') else '未解释'}）")
+    for item in result.get("unresolved") or []:
+        out(f"  ⛔ 未解决 {item.get('code')}: {item.get('reason')}")
+
 
 def _emit_json_line(out: Callable, payload: dict) -> None:
     out(json.dumps(payload, ensure_ascii=False, default=str))
 
 
-def _print_cycle(result: dict, orders: list[dict], *, dry_run: bool,
-                 out: Callable) -> None:
-    persisted_buys = sum(1 for b in result.get("buys") or [] if b.get("persisted"))
-    persisted_sells = sum(1 for s in result.get("sells") or [] if s.get("persisted"))
-    bar_label = _fmt_ts(result.get("bar_ts") or 0)
-    out(f"▶ [{bar_label}] 5分钟K ｜新成交信号: 买{persisted_buys} 卖{persisted_sells}"
-        f" ｜新决策/委托: {len(orders)} ｜数据质量: {result.get('data_quality')}")
-    for order in orders:
-        if dry_run:
-            decision = order.get("decision") or {}
-            side = decision.get("side")
-            mark = "🟢 买入" if side == "BUY" else "🔴 卖出"
-            qty = int(decision.get("qty") or 0)
-            ref = decision.get("ref_price")
-            reason = decision.get("reason_code") or ""
-            status = order.get("status")
-            if status == "would_send":
-                out(f"  [dry-run] {mark} {decision.get('name') or decision.get('code')}"
-                    f"（{decision.get('code')}）参考价 {ref} qty={qty} ｜{reason}｜将按市价发送")
-            else:
-                skip = order.get("local_skip_reason") or ""
-                out(f"  [dry-run] ⏸ 跳过 {mark} {decision.get('code')} qty={qty}"
-                    f"（{_SKIP_LABEL.get(skip, skip)}）")
-            continue
-        side = order.get("side")
-        mark = "🟢 买入" if side == "BUY" else "🔴 卖出"
-        status = order.get("status") or ""
-        label = _STATUS_LABEL.get(status, status)
-        extra = ""
-        if status == "skipped":
-            skip = order.get("local_skip_reason") or ""
-            extra = f"（{_SKIP_LABEL.get(skip, skip)}）"
-        elif order.get("reject_reason"):
-            extra = f" 原因: {order.get('reject_reason')}"
-        filled = ""
-        if int(order.get("filled_qty") or 0):
-            filled = f" 成交 {order.get('filled_qty')}@{order.get('filled_vwap')}"
-        out(f"  {mark} {order.get('name') or order.get('code')}"
-            f"（{order.get('code')}）qty={order.get('qty')} 市价"
-            f" → {label}{filled}{extra} ｜{order.get('reason_code') or ''}")
-    for note in (result.get("degraded") or [])[:3]:
-        out(f"  ⚠️ {note}")
-
-
-def _print_heartbeat(now: datetime, snapshot: dict | None, quotes: dict,
-                     out: Callable) -> None:
-    time_str = now.strftime("%H:%M:%S")
-    if snapshot is None:
-        out(f"[{time_str}] 盯盘（dry-run：未连接券商）")
-        return
-    cash = snapshot.get("cash") or {}
-    nav = cash.get("nav")
-    available = cash.get("available")
-    positions = snapshot.get("positions") or []
-    inflight = sum(1 for o in snapshot.get("orders") or []
-                   if o.get("status") in ("accepted", "partial"))
-    parts = [f"[{time_str}] 盯盘 净值={nav} 可用={available} 持仓={len(positions)} 在途={inflight}"]
-    for pos in positions:
-        code = pos.get("code")
-        quote = quotes.get(code)
-        if quote:
-            parts.append(f"{code} {quote[0]:.2f}({quote[1]:+.2f}%)")
-        elif pos.get("price"):
-            parts.append(f"{code} {pos.get('price')}")
-        else:
-            parts.append(code)
-    out(" ｜ ".join(parts))
-
-
-def _summary_payload(*, mode: str, dry_run: bool, trade_date: str,
-                     cycles: int, orders: list[dict],
-                     reconcile: list[dict], snapshot: dict | None) -> dict:
-    counts: dict[str, int] = {}
-    for order in orders:
-        key = order.get("status") or ""
-        counts[key] = counts.get(key, 0) + 1
-    payload = {
-        "ok": True,
-        "mode": mode,
-        "dry_run": dry_run,
-        "trade_date": trade_date,
-        "cycles": cycles,
-        "order_count": len(orders),
-        "order_status_counts": counts,
-        "reconciliation": reconcile,
-    }
-    if snapshot is not None:
-        payload["cash"] = snapshot.get("cash")
-        payload["positions"] = snapshot.get("positions")
-    return payload
-
-
 # ── 用例入口 ─────────────────────────────────────────────────────────────
 
-def _run_once(*, cfg, dry_run: bool, strategy_params, services, selection,
-              out: Callable, as_json: bool, clock_obj) -> dict:
-    now = _now(clock_obj)
-    day = now.strftime("%Y-%m-%d")
-    time_str = now.strftime("%H:%M:%S")
-    if time_str < "09:30:00":
-        raise ValueError("当前尚未开盘（09:30 开始），请开盘后执行")
-    if "11:30:01" <= time_str < "13:00:00":
-        raise ValueError("当前午间休市（11:30–13:00），请 13:00 后执行")
-    if time_str >= "15:06:00":
-        raise ValueError("当前已收盘，请在交易时段执行")
-    if dry_run:
-        result = run_cycle(day, source="v2", strategy_params=strategy_params,
-                           services=services, selection=selection)
-        decisions = _decisions_for_cycle(day, result, int(now.timestamp() * 1000))
-        planned = _plan_dry_run(decisions)
-        if not as_json:
-            _print_cycle(result, planned, dry_run=True, out=out)
-        payload = {
-            "ok": True, "mode": "once", "dry_run": True, "trade_date": day,
-            "bar_ts": result.get("bar_ts"),
-            "cycle": {k: result.get(k) for k in (
-                "trade_date", "as_of", "bar_ts", "decisions", "buys", "sells",
-                "held", "sentiment_pct", "data_quality", "degraded",
-                "suspended_codes", "unavailable_codes", "fired_gate",
-                "buy_eval_skipped", "ranking_mode", "pool_source",
-                "fallback_reason", "pool_empty", "prep_snapshot_date",
-                "auction_rows", "priority_degraded", "reason_text")},
-            "planned_orders": planned,
-            "orders": [],
-            "reconciliation": [],
-        }
-        if as_json:
-            out(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-        return payload
-    lock = _lock_for(cfg.account_id)
-    with lock:
-        broker = JimengSidecarBroker(cfg, sidecar_cmd=cfg.sidecar_cmd or None)
-        broker.connect()
-        try:
-            snapshot = _refresh_broker(broker, day)
-            cum_inout = (snapshot.get("cash") or {}).get("cum_inout")
-            eff_params, cash_source = _resolve_initial_cash(
-                strategy_params, selection, cum_inout)
-            result = run_cycle(day, source="v2", strategy_params=eff_params,
-                               services=services, selection=selection)
-            decisions = _decisions_for_cycle(day, result, int(now.timestamp() * 1000))
-            orders = _send_decisions(broker, snapshot, decisions, day)
-            try:
-                snapshot = _refresh_broker(broker, day)
-            except BrokerError as exc:
-                if exc.code == "sidecar_exit":
-                    raise
-            orders = [storage.get_order(o["id"]) or o for o in orders if o.get("id")]
-            reconcile = _reconcile(result, snapshot, day)
-        finally:
-            broker.close()
-    payload = _summary_payload(
-        mode="once", dry_run=False, trade_date=day, cycles=1,
-        orders=orders, reconcile=reconcile, snapshot=snapshot)
-    payload.update({
-        "bar_ts": result.get("bar_ts"),
-        "initial_cash_source": cash_source,
-        "cycle": {k: result.get(k) for k in (
-            "trade_date", "as_of", "bar_ts", "decisions", "buys", "sells",
-            "held", "sentiment_pct", "data_quality", "degraded",
-            "suspended_codes", "unavailable_codes", "fired_gate",
-            "buy_eval_skipped", "ranking_mode", "pool_source",
-            "fallback_reason", "pool_empty", "prep_snapshot_date",
-            "auction_rows", "priority_degraded", "reason_text")},
-        "orders": orders,
-        "messages": [],
-    })
-    if as_json:
-        out(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-    else:
-        _print_cycle(result, orders, dry_run=False, out=out)
-        out(f"  initial_cash 来源: {cash_source}")
-        for diff in reconcile:
-            out(f"  ⚠️ 对账差异 {diff['code']}: 账本 {diff['ledger_qty']} vs "
-                f"券商 {diff['broker_volume']}（可用 {diff['broker_available']}）")
-    return payload
+def _resolve_runtime(strategy_params, selection):
+    from dragon_quant.review_account.live_trade.service import _strategy_runtime
+    cfg = build_live_config("v2", strategy_params, selection)
+    runtime, resolver = _strategy_runtime(selection, cfg)
+    return cfg, runtime, resolver
 
 
-def _run_loop(*, cfg, dry_run: bool, poll_seconds: int, strategy_params,
-              services, selection, out: Callable, as_json: bool, clock_obj,
-              sleep_fn: Callable[[float], None],
-              max_iterations: int | None = None) -> dict:
-    start_now = _now(clock_obj)
-    start_day = start_now.strftime("%Y-%m-%d")
-    start_time = start_now.strftime("%H:%M:%S")
-    if start_time >= "15:06:00":
-        raise ValueError("当前已收盘，请在交易时段执行")
-    if not as_json:
-        if dry_run:
-            out(f"【模拟交易 · {start_day}】dry-run（不连券商；每 {poll_seconds}s 盯盘，"
-                f"5 分钟 K 完成触发决策）")
-        else:
-            out(f"【模拟交易 · {start_day}】账户 {cfg.account_id} ｜终端 {cfg.endpoint}"
-                f" ｜每 {poll_seconds}s 盯盘，5 分钟 K 完成触发决策")
-    lock = _lock_for(cfg.account_id) if not dry_run else _NullLock()
-    with lock:
-        broker = None
-        snapshot = None
-        eff_params = strategy_params
-        cash_source = "default"
-        if not dry_run:
-            broker = JimengSidecarBroker(cfg, sidecar_cmd=cfg.sidecar_cmd or None)
-            broker.connect()
-            try:
-                snapshot = _refresh_broker(broker, start_day)
-                cum_inout = (snapshot.get("cash") or {}).get("cum_inout")
-                eff_params, cash_source = _resolve_initial_cash(
-                    strategy_params, selection, cum_inout)
-                if not as_json:
-                    initial = (eff_params or {}).get("initial_cash")
-                    out(f"  登录成功：账户 {cfg.account_id} ｜初始资金来源={cash_source}"
-                        f"（initial_cash={initial if initial is not None else '默认'}）")
-            except BaseException:
-                broker.close()
-                raise
-        last_bar_ts: int | None = None
-        cycles = 0
-        all_orders: list[dict] = []
-        last_reconcile: list[dict] = []
-        iterations = 0
-        try:
-            while True:
-                iterations += 1
-                now = _now(clock_obj)
-                day = now.strftime("%Y-%m-%d")
-                if day != start_day:
-                    break
-                time_str = now.strftime("%H:%M:%S")
-                now_ms = int(now.timestamp() * 1000)
-                if time_str >= "15:06:00":
-                    break
-                refresh_failed = False
-                if broker is not None:
-                    try:
-                        snapshot = _refresh_broker(broker, day)
-                    except BrokerError as exc:
-                        if exc.code == "sidecar_exit":
-                            raise
-                        refresh_failed = True
-                        if not as_json:
-                            out(f"  ⚠️ 券商状态刷新失败（{exc.code}）：{exc.message}；本 tick 不评估")
-                phase_ok = in_session(time_str)
-                last_bar = latest_completed_bar(day, now_ms)
-                # 仅处理“刚刚完成”的 bar（窗口 < 5 分钟）：午休/晚启动时不把旧 bar 当
-                # 新决策发单（旧 bar 成交仍由下一 bar 的整日回放补进账本，但不补单）。
-                fresh_bar = (last_bar is not None and now_ms - last_bar <= 240_000)
-                if (phase_ok and fresh_bar and last_bar != last_bar_ts
-                        and not refresh_failed):
-                    try:
-                        result = run_cycle(day, source="v2", strategy_params=eff_params,
-                                           services=services, selection=selection)
-                    except DataCoverageError as exc:
-                        if not as_json:
-                            out(f"  ⏳ 5分钟K/行情尚未就绪，稍后重试：{exc}")
-                        result = None
-                    except ValueError as exc:
-                        if "不是已确认的交易日" in str(exc):
-                            raise
-                        if not as_json:
-                            out(f"  ⏳ 暂不评估：{exc}")
-                        result = None
-                    if result is not None:
-                        last_bar_ts = int(result.get("bar_ts") or last_bar)
-                        decisions = _decisions_for_cycle(day, result, now_ms)
-                        if dry_run:
-                            orders = _plan_dry_run(decisions)
-                        else:
-                            orders = _send_decisions(
-                                broker, snapshot, decisions, day)
-                        if broker is not None and not dry_run:
-                            try:
-                                snapshot = _refresh_broker(broker, day)
-                            except BrokerError as exc:
-                                if exc.code == "sidecar_exit":
-                                    raise
-                            orders = [storage.get_order(o["id"]) or o for o in orders
-                                      if o.get("id")]
-                        reconcile = _reconcile(result, snapshot, day)
-                        last_reconcile = reconcile
-                        if not dry_run:
-                            all_orders.extend(orders)
-                        cycles += 1
-                        if as_json:
-                            _emit_json_line(out, {
-                                "type": "cycle", "time": now.strftime("%H:%M:%S"),
-                                "bar_ts": result.get("bar_ts"),
-                                "dry_run": dry_run,
-                                "orders": orders, "reconciliation": reconcile,
-                                "bar": _fmt_ts(result.get("bar_ts") or 0),
-                                "buys": [b for b in result.get("buys") or [] if b.get("persisted")],
-                                "sells": [s for s in result.get("sells") or [] if s.get("persisted")],
-                                "decisions": result.get("decisions") or [],
-                                "data_quality": result.get("data_quality"),
-                            })
-                        else:
-                            _print_cycle(result, orders, dry_run=dry_run, out=out)
-                            for diff in reconcile:
-                                out(f"  ⚠️ 对账差异 {diff['code']}: 账本 {diff['ledger_qty']} "
-                                    f"vs 券商 {diff['broker_volume']}")
-                        if last_bar_ts == last_bar_of_day(day):
-                            break
-                if phase_ok and not as_json and snapshot is not None and broker is not None:
-                    codes = [p["code"] for p in snapshot.get("positions") or []]
-                    quotes = _heartbeat_quotes(services, codes)
-                    _print_heartbeat(now, snapshot, quotes, out)
-                if max_iterations is not None and iterations >= max_iterations:
-                    break
-                sleep_fn(poll_seconds)
-        finally:
-            if broker is not None:
-                broker.close()
-    payload = _summary_payload(
-        mode="loop", dry_run=dry_run, trade_date=start_day, cycles=cycles,
-        orders=all_orders, reconcile=last_reconcile, snapshot=snapshot)
-    payload["initial_cash_source"] = cash_source
-    if as_json:
-        _emit_json_line(out, {"type": "summary", **payload})
-    else:
-        counts = payload.get("order_status_counts") or {}
-        detail = "、".join(f"{_STATUS_LABEL.get(k, k)}={v}" for k, v in counts.items()) or "无"
-        out(f"【模拟交易结束】交易日 {start_day} ｜周期 {cycles} ｜委托 {len(all_orders)}"
-            f"（{detail}）")
-    return payload
-
-
-class _NullLock:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
+def _make_data(services, injected=None, *, read_only: bool = False):
+    if injected is not None:
+        return injected
+    provider = None
+    if services is not None:
+        bundle = getattr(services, "providers", None)
+        provider = getattr(bundle, "tdx", None)
+    return LiveMarketData(provider=provider, read_only=read_only)
 
 
 def run_sim_trade(*, once: bool = False, dry_run: bool = False,
@@ -716,21 +1437,269 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                   as_json: bool = False, out: Callable[[str], None] = print,
                   sleep: Callable[[float], None] | None = None,
                   clock_obj=None,
-                  max_iterations: int | None = None) -> dict:
-    """sim-trade 用例入口（handler 调用；测试可注入 sleep/clock/max_iterations）。"""
+                  max_iterations: int | None = None,
+                  data=None, prep_fn=None, broker_factory=None) -> dict:
+    """sim-trade 用例入口（run / --once / dry-run 共用同一 tick 策略门禁）。"""
     if int(poll_seconds) < 5:
         raise ValueError("--poll-seconds 不能小于 5")
-    cfg = None
+    cfg_acc = None
+    account_id = "dry-run"
     if not dry_run:
-        cfg = load_config(env=env, overrides=cli_overrides)
-        validate_for_run(cfg)
+        cfg_acc = load_config(env=env, overrides=cli_overrides)
+        validate_for_run(cfg_acc)
+        account_id = cfg_acc.account_id
+    if dry_run and selection is not None and getattr(
+            selection.descriptor, "source", None) == "user":
+        raise ValueError(
+            "dry-run 不写入用户策略冻结快照（请使用内建策略，或显式隔离 workspace 后执行）")
+    strategy_cfg, runtime, resolver = _resolve_runtime(strategy_params, selection)
+    explicit_keys = explicit_parameter_keys(strategy_params, selection)
+    explicit_initial_cash = (strategy_cfg.initial_cash
+                             if "initial_cash" in explicit_keys else None)
+    market_data = _make_data(services, data, read_only=dry_run)
+    prep_fn = prep_fn or prepare_live_inputs
     sleep_fn = sleep or time.sleep
+    broker_factory = broker_factory or (
+        lambda: JimengSidecarBroker(cfg_acc, sidecar_cmd=cfg_acc.sidecar_cmd or None))
+    session = _Session(
+        cfg=cfg_acc, account_id=account_id, strategy_cfg=strategy_cfg,
+        runtime=runtime, resolver=resolver, data=market_data, dry_run=dry_run,
+        clock_obj=clock_obj, services=services, prep_fn=prep_fn,
+        strategy_params=strategy_params, selection=selection, out=out,
+        as_json=as_json, explicit_initial_cash=explicit_initial_cash)
+    errors: list[dict] = []
+    session.once = bool(once)
+    close_resolver = getattr(resolver, "close", None)
     if once:
-        return _run_once(cfg=cfg, dry_run=dry_run, strategy_params=strategy_params,
-                         services=services, selection=selection, out=out,
-                         as_json=as_json, clock_obj=clock_obj)
-    return _run_loop(cfg=cfg, dry_run=dry_run, poll_seconds=int(poll_seconds),
-                     strategy_params=strategy_params, services=services,
-                     selection=selection, out=out, as_json=as_json,
-                     clock_obj=clock_obj, sleep_fn=sleep_fn,
-                     max_iterations=max_iterations)
+        now = _now(clock_obj)
+        day = now.strftime("%Y-%m-%d")
+        time_str = now.strftime("%H:%M:%S")
+        if time_str < "09:25:00":
+            raise ValueError("当前尚未开盘（09:25 集合竞价后开始），请稍后执行")
+        if not ("09:25:00" <= time_str < "11:30:00"
+                or "13:00:00" <= time_str < "15:06:00"):
+            if "11:30:00" <= time_str < "13:00:00":
+                raise ValueError("当前午间休市（11:30–13:00），请 13:00 后执行")
+            raise ValueError("当前已收盘，请在交易时段执行")
+        _validate_trading_day(market_data, day)
+        broker = None
+        lock = _lock_for(account_id) if not dry_run else _NullLock()
+        try:
+            with lock:
+                if not dry_run:
+                    broker = broker_factory()
+                    broker.connect()
+                try:
+                    result = _execute_tick(session, broker, now,
+                                           final=time_str >= "15:00:00")
+                    _close_prep_job(session)
+                    final_summary = _summary_payload(
+                        session, day, "once", errors=errors)
+                finally:
+                    if broker is not None:
+                        broker.close()
+                    if callable(close_resolver):
+                        close_resolver()
+        finally:
+            _close_prep_job(session)
+        payload = {**final_summary, "tick": result, "bar_ts": result.get("as_of")}
+        if result.get("final"):
+            payload["final"] = True
+            payload["positions"] = result.get("positions")
+            payload["cash"] = result.get("cash")
+            payload["unresolved"] = result.get("unresolved") or payload.get("unresolved")
+            payload["closed_unresolved"] = result.get("closed_unresolved") or payload.get(
+                "closed_unresolved")
+        if as_json:
+            out(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        else:
+            if dry_run:
+                out("  [dry-run] 隔离预演：不连接券商/不发单/不写信号或交易数据")
+            _print_cycle(result, session, out)
+            counts = payload.get("order_status_counts") or {}
+            detail = "、".join(
+                f"{_STATUS_LABEL.get(k, k)}={v}" for k, v in counts.items()) or "无"
+            out(f"【模拟交易摘要 · {day}】委托 {payload.get('order_count', 0)}"
+                f"（{detail}）｜对账{'通过' if payload.get('reconciliation_ok') else '存在未解决项'}")
+        return payload
+
+    # 常驻循环
+    sleep_fn_used = sleep_fn
+    start_now = _now(clock_obj)
+    start_day = start_now.strftime("%Y-%m-%d")
+    if start_now.strftime("%H:%M:%S") >= "15:06:00":
+        raise ValueError("当前已收盘，请在交易时段执行")
+    _validate_trading_day(market_data, start_day)
+    broker = None
+    lock = _lock_for(account_id) if not dry_run else _NullLock()
+    last_slot = None
+    try:
+        with lock:
+            if not dry_run:
+                broker = broker_factory()
+                broker.connect()
+                try:
+                    session.last_snapshot = ledger.refresh_broker_state(
+                        account_id, start_day, broker,
+                        int(start_now.timestamp() * 1000))
+                except BrokerError as exc:
+                    if exc.code == "sidecar_exit":
+                        broker.close()
+                        raise
+                    session.refresh_error = f"{exc.code}: {exc.message}"
+            iterations = 0
+            while True:
+                now = _now(clock_obj)
+                day = now.strftime("%Y-%m-%d")
+                if day != start_day:
+                    break
+                time_str = now.strftime("%H:%M:%S")
+                if time_str >= "15:06:00":
+                    if not session.final_done and not dry_run:
+                        final_res = _final_tick_payload(
+                            session, broker, now, force=True)
+                        if as_json:
+                            _emit_json_line(out, {"type": "cycle", **final_res})
+                        else:
+                            _print_cycle(final_res, session, out)
+                    break
+                slot = now.replace(second=0, microsecond=0)
+                if last_slot is not None and slot <= last_slot:
+                    next_slot = slot + timedelta(minutes=1)
+                    wait = max(0.01, (next_slot - now).total_seconds())
+                    if poll_seconds:
+                        wait = min(wait, float(poll_seconds))
+                    before = _now(clock_obj)
+                    sleep_fn_used(wait)
+                    after = _now(clock_obj)
+                    if after <= before:
+                        break
+                    continue
+                final = time_str >= "15:00:00"
+                try:
+                    result = _execute_tick(session, broker, now, final=final)
+                except BrokerError as exc:
+                    if exc.code == "sidecar_exit":
+                        raise
+                    errors.append({"time": time_str, "error": str(exc)})
+                    result = {"type": "tick", "time": time_str,
+                              "trade_date": day, "as_of": int(now.timestamp() * 1000),
+                              "phase": session_phase(now), "diagnostics": [str(exc)],
+                              "errors": [{"error": str(exc)}],
+                              "orders": [], "planned_orders": [],
+                              "buys": [], "sells": [], "reconciliation": []}
+                iterations += 1
+                last_slot = slot
+                if as_json:
+                    _emit_json_line(out, {"type": "cycle", **result})
+                else:
+                    _print_cycle(result, session, out)
+                if result.get("final") and session.final_done:
+                    break
+                if max_iterations is not None and iterations >= max_iterations:
+                    break
+                fresh = _now(clock_obj)
+                if fresh.strftime("%Y-%m-%d") != start_day:
+                    break
+                next_slot = slot + timedelta(minutes=1)
+                if fresh >= next_slot:
+                    # 上一轮工作超过整分钟：立即处理当前新鲜分钟槽（不补旧槽）
+                    continue
+                wait = max(0.01, (next_slot - fresh).total_seconds())
+                if poll_seconds and wait > float(poll_seconds):
+                    wait = float(poll_seconds)
+                before = fresh
+                sleep_fn_used(wait)
+                after = _now(clock_obj)
+                if after <= before:
+                    break
+    finally:
+        _close_prep_job(session)
+        if broker is not None:
+            broker.close()
+        if callable(close_resolver):
+            close_resolver()
+    payload = _summary_payload(session, start_day, "loop", errors=errors)
+    if as_json:
+        _emit_json_line(out, {"type": "summary", **payload})
+    else:
+        counts = payload.get("order_status_counts") or {}
+        detail = "、".join(
+            f"{_STATUS_LABEL.get(k, k)}={v}" for k, v in counts.items()) or "无"
+        out(f"【模拟交易结束】交易日 {start_day} ｜周期 {session.cycles} ｜委托 "
+            f"{len(payload.get('orders') or [])}（{detail}）｜对账"
+            f"{'通过' if payload.get('reconciliation_ok') else '存在未解决项'}")
+        for item in payload.get("unresolved") or []:
+            out(f"  ⛔ 未解决 {item.get('code')}: {item.get('reason')}")
+        for err in payload.get("errors") or []:
+            out(f"  ❌ 错误 {err}")
+    return payload
+
+
+class _NullLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+# ── 精确 ID 审计恢复入口 ─────────────────────────────────────────────────
+
+def run_recover(*, order_id: int, broker_order_id: Optional[str] = None,
+                cl_ord_id: Optional[str] = None, confirm_not_sent: bool = False,
+                note: str = "", cli_overrides: Mapping[str, str | None] | None = None,
+                env: Mapping[str, str] | None = None, as_json: bool = False,
+                out: Callable[[str], None] = print, clock_obj=None,
+                broker_factory=None) -> dict:
+    """``sim-trade recover``：账户锁内只读校验，再精确 ID/人工确认审计恢复。"""
+    cfg = load_config(env=env, overrides=cli_overrides)
+    validate_for_run(cfg)
+    snapshot = None
+    lock = _lock_for(cfg.account_id)
+    with lock:
+        local_order = storage.get_order(int(order_id))
+        need_broker = bool(broker_order_id or confirm_not_sent)
+        if local_order is None or local_order["account_id"] not in (
+                cfg.account_id, ""):
+            need_broker = False
+        elif local_order["status"] not in ledger.NONTERMINAL:
+            need_broker = False
+        elif confirm_not_sent:
+            if (local_order["status"] not in ("pending", "unknown")
+                    or not str(local_order.get("submitted_at") or "").strip()
+                    or local_order.get("broker_order_id")
+                    or local_order.get("cl_ord_id")
+                    or int(local_order.get("filled_qty") or 0) > 0
+                    or storage.list_fills(order_id=int(order_id),
+                                          account_id=cfg.account_id)
+                    or local_order.get("account_id") == ""
+                    or not str(note or "").strip()):
+                need_broker = False
+        if need_broker:
+            broker_factory = broker_factory or (
+                lambda: JimengSidecarBroker(cfg, sidecar_cmd=cfg.sidecar_cmd or None))
+            broker = broker_factory()
+            try:
+                broker.connect()
+                # 只读原始券商证据：不在校验前刷新/写入本地账本；confirm-not-sent
+                # 也必须基于当前已验证快照，不能凭失败/跨日空查询推断未发单。
+                snapshot = {
+                    "cash": broker.get_cash() or {},
+                    "positions": list(broker.get_positions() or []),
+                    "orders": list(broker.get_orders() or []),
+                    "exec_reports": list(broker.get_execution_reports() or []),
+                    "queried_date": _now(clock_obj).strftime("%Y-%m-%d"),
+                }
+            finally:
+                broker.close()
+        payload = ledger.recover_order(
+            account_id=cfg.account_id, order_id=int(order_id),
+            broker_order_id=broker_order_id, cl_ord_id=cl_ord_id,
+            confirm_not_sent=confirm_not_sent, note=note, snapshot=snapshot)
+    if as_json:
+        out(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    else:
+        out(f"✅ 恢复完成：委托 #{payload['order_id']} → "
+            f"{payload['order']['status']}（{', '.join(payload['actions'])}）")
+    return payload

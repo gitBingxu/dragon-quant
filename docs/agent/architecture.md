@@ -169,8 +169,11 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 | `dragon_review_strict` | 严格口径 review 结果（侧表） | [review](review.md) |
 | `review_account_runs` / `_snapshots` / `_trades` / `_positions` / `_events` | 账户回测批次、每日快照、交割单、已平仓持仓、决策时间线 | [trading](trading.md) |
 | `buy_sell_signals` | 实盘辅助买卖信号（含半仓腿） | [trading](trading.md) |
-| `sim_trade_orders` | sim-trade 决策→委托映射（唯一键 + 本地/券商状态） | [trading](trading.md) |
-| `sim_trade_fills` | sim-trade 券商成交回报（exec_id 幂等去重） | [trading](trading.md) |
+| `sim_trade_orders` | sim-trade 决策→委托映射（账户作用域唯一键 + 本地/券商状态 + 提交审计） | [trading](trading.md) |
+| `sim_trade_fills` | sim-trade 券商成交回报（`account_id + exec_id` 幂等去重 + 账本应用标记） | [trading](trading.md) |
+| `sim_trade_ledger_positions` | 真实成交驱动的账户持仓账本（成本/峰值/半仓腿/冻结策略归属） | [trading](trading.md) |
+| `sim_trade_account_state` | 每账户日状态与风险峰值/连亏 | [trading](trading.md) |
+| `sim_trade_recovery_audit` | 委托恢复审计记录 | [trading](trading.md) |
 | `bs_runs` | BS 回放批次元数据（策略/评测器版本、计数器、note） | [bs_eval](bs_eval.md) |
 | `bs_signals` | BS 假想买卖点一行一只龙头（双口径入场、买卖后 5 日窗口、半仓腿） | [bs_eval](bs_eval.md) |
 | `prep_assets` / `prep_snapshots` | 复盘原始资产与计算结果 | [prep-auction](prep-auction.md) |

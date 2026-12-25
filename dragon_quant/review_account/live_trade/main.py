@@ -7,5 +7,6 @@
 from __future__ import annotations
 
 from dragon_quant.review_account.live_trade.service import run_buy, run_cycle, run_sell
+from dragon_quant.review_account.live_trade.live_plan import run_live_plan
 
-__all__ = ["run_buy", "run_cycle", "run_sell"]
+__all__ = ["run_buy", "run_cycle", "run_sell", "run_live_plan"]

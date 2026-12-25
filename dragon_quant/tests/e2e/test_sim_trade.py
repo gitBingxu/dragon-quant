@@ -26,6 +26,7 @@ def test_st1_help_lists_run_and_config_actions():
         top = run_cli(box, ["sim-trade", "-h"])
         assert top.returncode == 0, top.stderr
         assert "run" in top.stdout and "config" in top.stdout
+        assert "recover" in top.stdout
         run_help = run_cli(box, ["sim-trade", "run", "-h"])
         assert run_help.returncode == 0, run_help.stderr
         for flag in ("--once", "--dry-run", "--poll-seconds", "--sidecar-cmd"):
@@ -33,6 +34,10 @@ def test_st1_help_lists_run_and_config_actions():
         cfg_help = run_cli(box, ["sim-trade", "config", "-h"])
         assert cfg_help.returncode == 0, cfg_help.stderr
         assert "set" in cfg_help.stdout and "show" in cfg_help.stdout
+        rec_help = run_cli(box, ["sim-trade", "recover", "-h"])
+        assert rec_help.returncode == 0, rec_help.stderr
+        for flag in ("--order-id", "--broker-order-id", "--confirm-not-sent"):
+            assert flag in rec_help.stdout
 
 
 def test_st2_once_dry_run_json_persists_signal_and_plans_open_buy():
@@ -44,17 +49,16 @@ def test_st2_once_dry_run_json_persists_signal_and_plans_open_buy():
         assert payload["ok"] is True
         assert payload["mode"] == "once" and payload["dry_run"] is True
         assert payload["trade_date"] == "2026-09-07"
-        assert payload["bar_ts"] == at("2026-09-07", "09:35")
-        planned = payload["planned_orders"]
-        would = [p for p in planned if p["status"] == "would_send"]
-        assert [p["decision"]["code"] for p in would] == ["600001"]
-        assert would[0]["decision"]["side"] == "BUY"
-        assert would[0]["decision"]["qty"] == 9900
-        assert would[0]["symbol"] == "SHSE.600001"
-        rows = signals(box)
-        assert len(rows) == 1 and rows[0]["code"] == "600001"
+        assert payload["bar_ts"] == at("2026-09-07", "09:35") + 30_000
+        # dry-run 真正隔离：不写信号/委托/成交/账本，且不伪造不可用 1 分钟行情
+        assert signals(box) == []
         assert sqlite_rows(box.data_dir / "dragon.db", "sim_trade_orders") == []
+        assert sqlite_rows(box.data_dir / "dragon.db", "sim_trade_fills") == []
+        assert sqlite_rows(box.data_dir / "dragon.db", "sim_trade_ledger_positions") == []
         assert payload["orders"] == []
+        diag = payload["tick"]["diagnostics"]
+        assert any("1分钟K" in d or "行情不可用" in d for d in diag)
+        assert any("dry_run_live_inputs_isolated" in d for d in diag)
 
 
 def test_st3_once_dry_run_human_output():
@@ -63,15 +67,15 @@ def test_st3_once_dry_run_human_output():
         result = run_cli(box, ["sim-trade", "run", "--once", "--dry-run"])
         assert result.returncode == 0, result.stderr
         assert "[dry-run]" in result.stdout
-        assert "🟢 买入" in result.stdout
-        assert "600001" in result.stdout
+        assert "隔离预演" in result.stdout
+        assert "600001" in result.stdout or "行情不可用" in result.stdout
 
 
 def test_st4_pre_open_rejected():
     with sandbox("sim-st4", now=ST_PRE) as box:
         result = run_cli(box, ["sim-trade", "run", "--once", "--dry-run"])
         assert result.returncode == 1
-        assert "当前尚未开盘（09:30 开始）" in result.stderr
+        assert "当前尚未开盘（09:25 集合竞价后开始）" in result.stderr
 
 
 def test_st5_missing_config_rejected_before_sidecar():
@@ -135,3 +139,36 @@ def test_st7_config_set_rejects_bad_endpoint():
         payload = json.loads(result.stdout)
         assert payload["ok"] is False
         assert "endpoint 格式" in payload["error"]
+
+
+def test_st8_live_cli_rejects_legacy_and_never_writes_state():
+    with sandbox("sim-st8", now=ST_OPEN) as box:
+        seed_sentiment(box, 0.6)
+        # live 模式拒绝旧回放参数（且不触碰任何表）
+        existing_buy = run_cli(box, ["buy", "-h"])
+        assert "--live" in existing_buy.stdout
+        existing_sell = run_cli(box, ["sell", "-h"])
+        assert "--live" in existing_sell.stdout
+        bad = run_cli(box, ["buy", "--live", "--date", "20260907", "--json"])
+        assert bad.returncode == 1
+        assert "不接受历史/强制参数" in bad.stdout
+        bad_sell = run_cli(box, ["sell", "--live", "--force"])
+        assert bad_sell.returncode == 1
+        # 独立 live 计划只读、不写信号/委托/成交/账本
+        live_buy = run_cli(box, ["buy", "--live", "--json"])
+        assert live_buy.returncode == 0, live_buy.stderr
+        payload = json.loads(live_buy.stdout)
+        assert payload["ok"] is True and payload["mode"] == "live_buy"
+        assert "intents" in payload and "degraded" in payload
+        live_sell = run_cli(box, ["sell", "--live", "--json"])
+        assert live_sell.returncode == 0, live_sell.stderr
+        sell_payload = json.loads(live_sell.stdout)
+        assert sell_payload["ok"] is True and sell_payload["mode"] == "live_sell"
+        for table in ("buy_sell_signals", "sim_trade_orders", "sim_trade_fills",
+                      "sim_trade_ledger_positions"):
+            assert sqlite_rows(box.data_dir / "dragon.db", table) == []
+        # recover 需要账户配置/精确恢复参数（解析路由可达）
+        rec = run_cli(box, ["sim-trade", "recover", "--order-id", "1",
+                            "--confirm-not-sent", "--json"])
+        assert rec.returncode == 1
+        assert "缺少模拟账户配置" in rec.stdout

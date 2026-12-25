@@ -312,6 +312,7 @@ CREATE INDEX IF NOT EXISTS idx_bs_runs_created ON bs_runs(started_at);
 
 CREATE TABLE IF NOT EXISTS sim_trade_orders (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id        TEXT NOT NULL DEFAULT '',
     trade_date        TEXT NOT NULL,
     decision_ts       INTEGER NOT NULL,
     code              TEXT NOT NULL,
@@ -325,10 +326,13 @@ CREATE TABLE IF NOT EXISTS sim_trade_orders (
     reason_code       TEXT,
     reason_text       TEXT,
     strategy_id       TEXT,
+    strategy_ref_json TEXT,
     status            TEXT NOT NULL,
     local_skip_reason TEXT,
     cl_ord_id         TEXT,
+    client_order_id   TEXT,
     broker_order_id   TEXT,
+    submitted_at      TEXT,
     filled_qty        INTEGER NOT NULL DEFAULT 0,
     filled_vwap       REAL,
     commission        REAL,
@@ -336,27 +340,115 @@ CREATE TABLE IF NOT EXISTS sim_trade_orders (
     raw_json          TEXT,
     created_at        TEXT DEFAULT (datetime('now', 'localtime')),
     updated_at        TEXT DEFAULT (datetime('now', 'localtime')),
-    UNIQUE(trade_date, decision_ts, code, side)
+    UNIQUE(account_id, trade_date, decision_ts, code, side)
 );
 CREATE INDEX IF NOT EXISTS idx_sim_trade_orders_date
     ON sim_trade_orders(trade_date, status);
+CREATE INDEX IF NOT EXISTS idx_sim_trade_orders_account
+    ON sim_trade_orders(account_id, trade_date, status);
 
 CREATE TABLE IF NOT EXISTS sim_trade_fills (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id        TEXT NOT NULL DEFAULT '',
     order_id          INTEGER NOT NULL,
     trade_date        TEXT NOT NULL,
-    exec_id           TEXT NOT NULL UNIQUE,
+    exec_id           TEXT NOT NULL,
     exec_type         INTEGER,
     price             REAL NOT NULL,
     volume            INTEGER NOT NULL,
     amount            REAL,
     commission        REAL,
     executed_at       TEXT,
+    applied           INTEGER NOT NULL DEFAULT 1,
     raw_json          TEXT,
-    created_at        TEXT DEFAULT (datetime('now', 'localtime'))
+    created_at        TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(account_id, exec_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sim_trade_fills_order
     ON sim_trade_fills(order_id);
+
+CREATE TABLE IF NOT EXISTS sim_trade_ledger_positions (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id         TEXT NOT NULL,
+    code               TEXT NOT NULL,
+    name               TEXT,
+    qty                INTEGER NOT NULL,
+    entry_price        REAL NOT NULL,
+    cost               REAL NOT NULL,
+    entry_date         TEXT NOT NULL,
+    entry_ts           INTEGER NOT NULL,
+    highest_price      REAL NOT NULL,
+    highest_return     REAL NOT NULL DEFAULT 0,
+    last_eval_bar_ts   INTEGER NOT NULL DEFAULT 0,
+    late_eval_ts       INTEGER NOT NULL DEFAULT 0,
+    took_profit_half   INTEGER NOT NULL DEFAULT 0,
+    half_exit_qty      INTEGER,
+    half_exit_date     TEXT,
+    half_exit_price    REAL,
+    strategy_ref_json  TEXT,
+    strategy_id        TEXT,
+    opened_order_id    INTEGER,
+    opened_fill_id     INTEGER,
+    status             TEXT NOT NULL DEFAULT 'open',
+    closed_ts          INTEGER,
+    realized_pnl       REAL NOT NULL DEFAULT 0,
+    created_at         TEXT DEFAULT (datetime('now','localtime')),
+    updated_at         TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_sim_ledger_pos_account
+    ON sim_trade_ledger_positions(account_id, status, code);
+
+CREATE TABLE IF NOT EXISTS sim_trade_account_state (
+    account_id          TEXT PRIMARY KEY,
+    trade_date          TEXT,
+    realized_today      REAL NOT NULL DEFAULT 0,
+    sold_today          INTEGER NOT NULL DEFAULT 0,
+    consecutive_losses  INTEGER NOT NULL DEFAULT 0,
+    peak_equity         REAL NOT NULL DEFAULT 0,
+    cum_inout           REAL,
+    flow_asof           TEXT,
+    updated_at          TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS sim_trade_unresolved (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  TEXT NOT NULL,
+    issue_key   TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    code        TEXT NOT NULL DEFAULT '',
+    permanent   INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'open',
+    detail_json TEXT,
+    created_at  TEXT DEFAULT (datetime('now','localtime')),
+    updated_at  TEXT DEFAULT (datetime('now','localtime')),
+    resolved_at TEXT,
+    UNIQUE(account_id, issue_key)
+);
+CREATE INDEX IF NOT EXISTS idx_sim_unresolved_account
+    ON sim_trade_unresolved(account_id, status, id);
+
+CREATE TABLE IF NOT EXISTS sim_trade_day_prep (
+    account_id  TEXT NOT NULL,
+    trade_date  TEXT NOT NULL,
+    identity    TEXT NOT NULL,
+    ok          INTEGER NOT NULL DEFAULT 0,
+    buy_allowed INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT,
+    created_at  TEXT DEFAULT (datetime('now','localtime')),
+    updated_at  TEXT DEFAULT (datetime('now','localtime')),
+    PRIMARY KEY (account_id, trade_date, identity)
+);
+
+CREATE TABLE IF NOT EXISTS sim_trade_recovery_audit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  TEXT NOT NULL,
+    order_id    INTEGER,
+    action      TEXT NOT NULL,
+    detail_json TEXT,
+    created_at  TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_sim_recovery_audit_account
+    ON sim_trade_recovery_audit(account_id, order_id, id);
 """
 
 # 行业板块黑名单默认种子（行业板块为真实行业分类，默认无需屏蔽；
@@ -365,6 +457,7 @@ _BLACKLIST_SEED: list[str] = []
 
 
 def _ensure_schema(conn: sqlite3.Connection):
+    _ensure_sim_trade_migration(conn)
     conn.executescript(BASE_SCHEMA)
     _ensure_review_account_columns(conn)
     _ensure_signal_columns(conn)
@@ -375,6 +468,135 @@ def _ensure_schema(conn: sqlite3.Connection):
         _ensure_dragon_columns(conn, source)
     _seed_blacklist(conn)
     conn.commit()
+
+
+def _ensure_sim_trade_migration(conn: sqlite3.Connection):
+    """旧 sim_trade 表升级：账户作用域、唯一键迁移与补列（幂等、保留旧行）。
+
+    旧库 ``sim_trade_orders`` 唯一键为 (trade_date, decision_ts, code, side) 且没有
+    ``account_id``；跨账户会冲突。这里在列缺失时重建表，把旧行迁为
+    ``account_id=''``（保留但不归属任何新账户，不伪造身份）。
+    """
+    order_cols = {r[1] for r in conn.execute("PRAGMA table_info(sim_trade_orders)")}
+    if order_cols and "account_id" not in order_cols:
+        conn.execute("ALTER TABLE sim_trade_orders RENAME TO sim_trade_orders_legacy")
+        conn.executescript("""
+CREATE TABLE sim_trade_orders (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id        TEXT NOT NULL DEFAULT '',
+    trade_date        TEXT NOT NULL,
+    decision_ts       INTEGER NOT NULL,
+    code              TEXT NOT NULL,
+    name              TEXT,
+    symbol            TEXT NOT NULL,
+    side              TEXT NOT NULL,
+    leg               TEXT NOT NULL,
+    qty               INTEGER NOT NULL,
+    ref_price         REAL,
+    order_type        TEXT NOT NULL DEFAULT 'market',
+    reason_code       TEXT,
+    reason_text       TEXT,
+    strategy_id       TEXT,
+    strategy_ref_json TEXT,
+    status            TEXT NOT NULL,
+    local_skip_reason TEXT,
+    cl_ord_id         TEXT,
+    client_order_id   TEXT,
+    broker_order_id   TEXT,
+    submitted_at      TEXT,
+    filled_qty        INTEGER NOT NULL DEFAULT 0,
+    filled_vwap       REAL,
+    commission        REAL,
+    reject_reason     TEXT,
+    raw_json          TEXT,
+    created_at        TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at        TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(account_id, trade_date, decision_ts, code, side)
+);
+CREATE INDEX IF NOT EXISTS idx_sim_trade_orders_date
+    ON sim_trade_orders(trade_date, status);
+CREATE INDEX IF NOT EXISTS idx_sim_trade_orders_account
+    ON sim_trade_orders(account_id, trade_date, status);
+""")
+        legacy_cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(sim_trade_orders_legacy)")}
+        common = [c for c in (
+            "id", "trade_date", "decision_ts", "code", "name", "symbol",
+            "side", "leg", "qty", "ref_price", "order_type", "reason_code",
+            "reason_text", "strategy_id", "status", "local_skip_reason",
+            "cl_ord_id", "broker_order_id", "filled_qty", "filled_vwap",
+            "commission", "reject_reason", "raw_json", "created_at", "updated_at",
+        ) if c in legacy_cols]
+        cols_sql = ", ".join(common)
+        conn.execute(
+            f"INSERT OR IGNORE INTO sim_trade_orders({cols_sql}) "
+            f"SELECT {cols_sql} FROM sim_trade_orders_legacy")
+        conn.execute("DROP TABLE sim_trade_orders_legacy")
+        conn.commit()
+    fill_cols = {r[1] for r in conn.execute("PRAGMA table_info(sim_trade_fills)")}
+    if fill_cols and "account_id" not in fill_cols:
+        conn.execute("ALTER TABLE sim_trade_fills RENAME TO sim_trade_fills_legacy")
+        conn.executescript("""
+CREATE TABLE sim_trade_fills (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id        TEXT NOT NULL DEFAULT '',
+    order_id          INTEGER NOT NULL,
+    trade_date        TEXT NOT NULL,
+    exec_id           TEXT NOT NULL,
+    exec_type         INTEGER,
+    price             REAL NOT NULL,
+    volume            INTEGER NOT NULL,
+    amount            REAL,
+    commission        REAL,
+    executed_at       TEXT,
+    applied           INTEGER NOT NULL DEFAULT 1,
+    raw_json          TEXT,
+    created_at        TEXT DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(account_id, exec_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sim_trade_fills_order
+    ON sim_trade_fills(order_id);
+""")
+        legacy_cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(sim_trade_fills_legacy)")}
+        common = [c for c in (
+            "id", "order_id", "trade_date", "exec_id", "exec_type", "price",
+            "volume", "amount", "commission", "executed_at", "raw_json",
+            "created_at",
+        ) if c in legacy_cols]
+        cols_sql = ", ".join(common)
+        conn.execute(
+            f"INSERT OR IGNORE INTO sim_trade_fills({cols_sql}) "
+            f"SELECT {cols_sql} FROM sim_trade_fills_legacy")
+        conn.execute("DROP TABLE sim_trade_fills_legacy")
+        conn.commit()
+    elif fill_cols:
+        for name, decl in (("applied", "INTEGER NOT NULL DEFAULT 1"),
+                           ("account_id", "TEXT NOT NULL DEFAULT ''")):
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(sim_trade_fills)")}
+            if name not in cols:
+                conn.execute(f"ALTER TABLE sim_trade_fills ADD COLUMN {name} {decl}")
+    order_cols = {r[1] for r in conn.execute("PRAGMA table_info(sim_trade_orders)")}
+    for name, decl in (("strategy_ref_json", "TEXT"),
+                       ("client_order_id", "TEXT"),
+                       ("submitted_at", "TEXT")):
+        if order_cols and name not in order_cols:
+            conn.execute(f"ALTER TABLE sim_trade_orders ADD COLUMN {name} {decl}")
+    ledger_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(sim_trade_ledger_positions)")}
+    if ledger_cols and "last_eval_bar_ts" not in ledger_cols:
+        conn.execute("ALTER TABLE sim_trade_ledger_positions ADD COLUMN "
+                     "last_eval_bar_ts INTEGER NOT NULL DEFAULT 0")
+    if ledger_cols and "late_eval_ts" not in ledger_cols:
+        conn.execute("ALTER TABLE sim_trade_ledger_positions ADD COLUMN "
+                     "late_eval_ts INTEGER NOT NULL DEFAULT 0")
+    state_cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(sim_trade_account_state)")}
+    if state_cols:
+        for name, decl in (("cum_inout", "REAL"), ("flow_asof", "TEXT")):
+            if name not in state_cols:
+                conn.execute(
+                    f"ALTER TABLE sim_trade_account_state ADD COLUMN {name} {decl}")
 
 
 def _ensure_signal_columns(conn: sqlite3.Connection):

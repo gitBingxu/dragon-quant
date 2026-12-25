@@ -19,10 +19,19 @@ def _make_config(source: str, strategy_params: Optional[dict],
     return cfg
 
 
-def _strategy_runtime(selection, cfg):
+def _strategy_runtime(selection, cfg, *, read_only=False):
     from dragon_quant.review_account.service import _build_strategy_runtime
 
+    if read_only:
+        return _build_strategy_runtime_readonly(selection, cfg)
     runtime, resolver, _ref = _build_strategy_runtime(selection, cfg)
+    return runtime, resolver
+
+
+def _build_strategy_runtime_readonly(selection, cfg):
+    from dragon_quant.review_account.service import _build_strategy_runtime
+
+    runtime, resolver, _ref = _build_strategy_runtime(selection, cfg, read_only=True)
     return runtime, resolver
 
 

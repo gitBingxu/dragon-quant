@@ -4,7 +4,7 @@
   "parser_snapshot": {
     "source": "/tmp/dragon-quant-architecture-research/parser_dump.json",
     "sha256": "8a7543cac6438ee357f9cfd2f627ca78fe4f4c74d716c2afb15605760903d2a2",
-    "node_count": 84,
+    "node_count": 85,
     "top_level_count": 22,
     "nodes": [
       {
@@ -515,6 +515,7 @@
           "--force",
           "--help",
           "--json",
+          "--live",
           "--source",
           "--strategy",
           "--workspace",
@@ -530,6 +531,7 @@
           "--force",
           "--help",
           "--json",
+          "--live",
           "--source",
           "--strategy",
           "--workspace",
@@ -889,6 +891,24 @@
         "flags": [
           "--help",
           "--json",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade recover",
+        "flags": [
+          "--account-id",
+          "--broker-order-id",
+          "--cl-ord-id",
+          "--confirm-not-sent",
+          "--endpoint",
+          "--help",
+          "--json",
+          "--note",
+          "--order-id",
+          "--sidecar-cmd",
+          "--strategy-id",
+          "--token",
           "-h"
         ]
       }
@@ -1312,7 +1332,8 @@
           "dragon_quant/tests/e2e/test_buy_sell.py::test_bu10_sentiment_ban_rejects_before_pattern_rules",
           "dragon_quant/tests/e2e/test_buy_sell.py::test_bu11_suspended_candidate_is_reported",
           "dragon_quant/tests/e2e/test_buy_sell.py::test_bu_data_quality_daily_fallback_is_observable",
-          "dragon_quant/tests/e2e/test_buy_sell.py::test_bu12_runtime_clock_mode_midday_gate_uses_the_runtime_clock"
+          "dragon_quant/tests/e2e/test_buy_sell.py::test_bu12_runtime_clock_mode_midday_gate_uses_the_runtime_clock",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st8_live_cli_rejects_legacy_and_never_writes_state"
         ],
         "notes": ""
       },
@@ -1324,7 +1345,8 @@
           "dragon_quant/tests/e2e/test_buy_sell.py::test_se4_time_gates_match_buy",
           "dragon_quant/tests/e2e/test_buy_sell.py::test_se5_suspended_position_is_frozen",
           "dragon_quant/tests/e2e/test_buy_sell.py::test_se6_sell_accepts_json_option",
-          "dragon_quant/tests/e2e/test_buy_sell.py::test_se7_runtime_clock_mode_midday_gate_matches_buy"
+          "dragon_quant/tests/e2e/test_buy_sell.py::test_se7_runtime_clock_mode_midday_gate_matches_buy",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st8_live_cli_rejects_legacy_and_never_writes_state"
         ],
         "notes": ""
       },
@@ -1580,6 +1602,12 @@
           "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions"
         ],
         "notes": "删除配置。"
+      },
+      "sim-trade recover": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st8_live_cli_rejects_legacy_and_never_writes_state"
+        ],
+        "notes": "精确委托 ID/人工确认未发单的审计恢复入口；E2E 验证解析路由与缺配置错误。"
       }
     },
     "hidden_aliases": {

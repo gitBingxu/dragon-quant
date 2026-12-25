@@ -19,6 +19,9 @@ def handle(args, services):
     if action == "run":
         _handle_run(args, services, as_json)
         return
+    if action == "recover":
+        _handle_recover(args, as_json)
+        return
     print("未知 sim-trade 子命令", file=sys.stderr)  # pragma: no cover - argparse 保证
     sys.exit(2)
 
@@ -40,7 +43,7 @@ def _handle_run(args, services, as_json: bool) -> None:
             "endpoint": getattr(args, "endpoint", None),
             "sidecar_cmd": getattr(args, "sidecar_cmd", None),
         }
-        run_sim_trade(
+        payload = run_sim_trade(
             once=bool(getattr(args, "once", False)),
             dry_run=bool(getattr(args, "dry_run", False)),
             poll_seconds=int(getattr(args, "poll_seconds", 60)),
@@ -50,11 +53,53 @@ def _handle_run(args, services, as_json: bool) -> None:
             cli_overrides=overrides,
             as_json=as_json,
         )
+        if isinstance(payload, dict) and payload.get("ok") is False:
+            if not as_json:
+                print("⏸ 模拟交易存在未解决/错误项，退出非零", file=sys.stderr)
+            sys.exit(1)
     except (ValueError, SimConfigError, BrokerError, SimTradeBusy) as exc:
         if as_json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         else:
             print(f"⏸ 模拟交易未执行：{exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _handle_recover(args, as_json: bool) -> None:
+    from dragon_quant.sim_trade.main import (
+        BrokerError, SimConfigError, run_recover,
+    )
+
+    if getattr(args, "broker_order_id", None) and getattr(args, "confirm_not_sent", False):
+        print("⏸ --broker-order-id 与 --confirm-not-sent 不能同时使用", file=sys.stderr)
+        sys.exit(2)
+    if not getattr(args, "broker_order_id", None) and not getattr(
+            args, "confirm_not_sent", False):
+        print("⏸ 需要 --broker-order-id（精确关联）或 --confirm-not-sent（人工确认未发单）",
+              file=sys.stderr)
+        sys.exit(2)
+    overrides = {
+        "account_id": getattr(args, "account_id", None),
+        "token": getattr(args, "token", None),
+        "strategy_id": getattr(args, "strategy_id", None),
+        "endpoint": getattr(args, "endpoint", None),
+        "sidecar_cmd": getattr(args, "sidecar_cmd", None),
+    }
+    try:
+        run_recover(
+            order_id=int(args.order_id),
+            broker_order_id=getattr(args, "broker_order_id", None),
+            cl_ord_id=getattr(args, "cl_ord_id", None),
+            confirm_not_sent=bool(getattr(args, "confirm_not_sent", False)),
+            note=getattr(args, "note", ""),
+            cli_overrides=overrides,
+            as_json=as_json,
+        )
+    except (ValueError, SimConfigError, BrokerError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"⏸ 恢复失败：{exc}", file=sys.stderr)
         sys.exit(1)
 
 

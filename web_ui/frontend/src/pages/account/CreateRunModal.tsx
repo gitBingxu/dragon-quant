@@ -21,6 +21,7 @@ export function CreateRunModal({
   const [initialCash, setInitialCash] = useState("100000");
   const [strategies, setStrategies] = useState<StrategyItem[]>([]);
   const [strategyId, setStrategyId] = useState("");
+  const [useMarketCache, setUseMarketCache] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -31,6 +32,7 @@ export function CreateRunModal({
     setDateTo(range.dateTo);
     setName(defaultRunName(range.dateFrom, range.dateTo));
     setInitialCash("100000");
+    setUseMarketCache(true);
     setError(null);
     void fetchStrategies()
       .then((payload) => {
@@ -67,6 +69,7 @@ export function CreateRunModal({
         date_from: dateFrom,
         date_to: dateTo,
         initial_cash: cash,
+        use_market_cache: useMarketCache,
         ...(strategyId ? { strategy_id: strategyId } : {}),
       });
       onCreated(resp.data);
@@ -170,6 +173,20 @@ export function CreateRunModal({
         <p className="text-caption text-ink-3">
           省略选择时消费「策略」页保存的同一状态；此处的显式选择只影响本次回测。
         </p>
+        <div className="grid gap-1">
+          <label className="flex items-center gap-2 text-body">
+            <input
+              type="checkbox"
+              checked={useMarketCache}
+              disabled={submitting}
+              onChange={(event) => setUseMarketCache(event.currentTarget.checked)}
+            />
+            <span>使用个股 K 线缓存</span>
+          </label>
+          <p className="text-caption text-ink-3">
+            优先使用本地日K/5分钟K，缺失时自动补采。
+          </p>
+        </div>
       </div>
     </Modal>
   );

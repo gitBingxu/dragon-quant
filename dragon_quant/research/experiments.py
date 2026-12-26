@@ -11,25 +11,18 @@ import contextlib
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from dragon_quant.infra.storage.lock import LockBusy, process_lock as _process_lock
+
 from .envelope import InvalidRequest, envelope, normalize_int
 
 
 class ConfirmationRequired(InvalidRequest):
     code = "confirmation_required"
 
-try:  # POSIX
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows
-    _fcntl = None
-try:  # Windows
-    import msvcrt as _msvcrt
-except ImportError:  # pragma: no cover - POSIX
-    _msvcrt = None
-
 
 class ExperimentBusy(RuntimeError):
-    def __init__(self, kind: str = "process"):
-        super().__init__("已有对照实验在运行，请稍后再试")
+    def __init__(self, kind: str = "process", message: str | None = None):
+        super().__init__(message or "已有对照实验在运行，请稍后再试")
         self.kind = kind
 
 
@@ -43,37 +36,15 @@ class ExperimentInputError(ValueError):
         self.status = status
 
 
+def _experiment_busy(_message: str) -> Exception:
+    return ExperimentBusy("process")
+
+
 @contextlib.contextmanager
 def process_lock(path: Path):
-    """数据目录中的进程级互斥（flock / msvcrt）；异常与退出自动释放。"""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "a+b")
-    try:
-        if _fcntl is not None:
-            try:
-                _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            except OSError as exc:
-                raise ExperimentBusy("process") from exc
-        elif _msvcrt is not None:  # pragma: no cover - Windows
-            try:
-                _msvcrt.locking(handle.fileno(), _msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise ExperimentBusy("process") from exc
-        else:  # pragma: no cover - 无可用原语
-            raise ExperimentBusy("process")
+    """数据目录中的进程级互斥（实现已下沉 infra.storage.lock；异常类型不变）。"""
+    with _process_lock(Path(path), busy_error=_experiment_busy):
         yield
-    finally:
-        try:
-            if _fcntl is not None:
-                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
-            elif _msvcrt is not None:  # pragma: no cover - Windows
-                try:
-                    _msvcrt.locking(handle.fileno(), _msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        finally:
-            handle.close()
 
 
 def validate_sell_rules(names: Optional[Iterable[str]]) -> list[str]:

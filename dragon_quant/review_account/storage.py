@@ -4,10 +4,28 @@
 ``_positions`` / ``_events`` 由本模块独占写入。
 """
 
+import functools
+import inspect
 import json
 from typing import Optional
 
 from dragon_quant.infra.storage._base import _connect, _ensure_schema, _lock, _normalize_source
+
+
+def _review_run_write_lock(fn):
+    """同一 run_id 的增量追加/删除互斥（立即 busy，不等待）。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        from dragon_quant.infra.storage.resource_locks import resource_lock
+
+        try:
+            bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+            run_id = bound.arguments.get("run_id")
+        except (TypeError, ValueError):
+            run_id = kwargs.get("run_id")
+        with resource_lock("review_account_run", f"run:{run_id}", immediate=True):
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def create_review_account_run(source: str,
@@ -223,6 +241,7 @@ def _insert_children(conn, run_id: int, *, snapshots: list[dict],
         )
 
 
+@_review_run_write_lock
 def append_review_account_results(run_id: int, *,
                                   date_to: str,
                                   final_equity: float,
@@ -274,6 +293,7 @@ def append_review_account_results(run_id: int, *,
             conn.close()
 
 
+@_review_run_write_lock
 def delete_review_account_run(run_id: int) -> bool:
     """删除一条账户级 review run 及其全部子表数据，返回是否删除成功。
 

@@ -61,6 +61,11 @@ dragon_quant/
 │   └── live_trade/              # 实盘辅助 buy/sell（纯信号记账）
 │       ├── __init__.py / main.py / service.py / trader.py / signal_engine.py / shadow.py
 │       └── storage.py
+├── sim_trade/                   # 自动模拟交易（sim-trade：生命周期 + 掘金仿真 gm sidecar）
+│   ├── __init__.py / main.py / loop.py / config.py / broker.py / jimeng.py
+│   ├── lifecycle.py / worker.py # 账户级运行记录/握手/协作停止/只读 check 支持
+│   ├── jimeng_sidecar.py        # 独立脚本（stdlib + gm SDK；不 import dragon_quant）
+│   ├── gm_strategy_stub.py / storage.py
 ├── vpa/                         # 量价分析
 │   ├── __init__.py / main.py / engine.py / types.py / report.py / storage.py
 │   └── factors/                 # vol_amount / trend_verify / breakout / divergence
@@ -106,7 +111,7 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 > 每个顶层命令的实现在 `commands/<name>.py` 的 `handle(args, services)`（buy/sell 共用
 > `commands/buy_sell.py` 的 `handle_buy`/`handle_sell`）。测试与脚本应直接走
 > `commands.dispatch` 或命令模块的公共 helper，不存在第二个转发层。真实导航链是
-> `cli → commands → feature 门面 → feature 用例 → 实现`；顶层命令共 19 个（含 `dashboard` 长驻面板——查询为主、BS 派生数据经子进程生成、`premarket` 只读盘前上下文与 `bs-eval` 只读回放）；`app.py`（Composition Root）只是
+> `cli → commands → feature 门面 → feature 用例 → 实现`；顶层命令共 22 个（含 `dashboard` 长驻面板——查询为主、BS 派生数据经子进程生成、`premarket` 只读盘前上下文与 `bs-eval` 只读回放、`sim-trade {start,status,stop,check,run,config,recover,logs}` 自动模拟交易——账户级生命周期记录/独立 worker 子进程 + gm sidecar 连掘金终端，`config`/`status`/`stop` 动作不构造 provider）；`app.py`（Composition Root）只是
 > commands 按需调用的装配支路，不在链上多一跳。
 
 > **入口事实（实测）**：`python -m dragon_quant`（不带子命令）与 `-h` 一样**打印帮助并 exit 0**，
@@ -118,7 +123,8 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 > **模块公共入口**：`scan`（可调用包）；`review.main.run_review/review_dragon`；
 > `review_account.main`（`run_review_account` / `run_incremental_review_account` + `StrategyConfig` / `MarketData`）；
 > `review_account.prep.main`（`run_prep` + `format_advice_lines` / `format_candidate_lines`）；
-> `review_account.live_trade.main.run_buy/run_sell`；
+> `review_account.live_trade.main.run_buy/run_sell/run_cycle`；
+> `sim_trade.main.run_sim_trade`（sim-trade 用例；`sim_trade.lifecycle` 生命周期记录/协作停止，`sim_trade.worker` 受管子进程；独立 `sim_trade.jimeng_sidecar` 只依赖 stdlib + gm SDK）；
 > `review_account.auction.main.run_auction/run_auction_recompute`；
 > `review_account.premarket.main.run_premarket`（只读盘前上下文，T0）；
 > `bs_eval.main.run_bs_eval`（BS 假想回放，写 `bs_*` 两表）；
@@ -164,6 +170,11 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 | `dragon_review_strict` | 严格口径 review 结果（侧表） | [review](review.md) |
 | `review_account_runs` / `_snapshots` / `_trades` / `_positions` / `_events` | 账户回测批次、每日快照、交割单、已平仓持仓、决策时间线 | [trading](trading.md) |
 | `buy_sell_signals` | 实盘辅助买卖信号（含半仓腿） | [trading](trading.md) |
+| `sim_trade_orders` | sim-trade 决策→委托映射（账户作用域唯一键 + 本地/券商状态 + 提交审计） | [trading](trading.md) |
+| `sim_trade_fills` | sim-trade 券商成交回报（`account_id + exec_id` 幂等去重 + 账本应用标记） | [trading](trading.md) |
+| `sim_trade_ledger_positions` | 真实成交驱动的账户持仓账本（成本/峰值/半仓腿/冻结策略归属） | [trading](trading.md) |
+| `sim_trade_account_state` | 每账户日状态与风险峰值/连亏 | [trading](trading.md) |
+| `sim_trade_recovery_audit` | 委托恢复审计记录 | [trading](trading.md) |
 | `bs_runs` | BS 回放批次元数据（策略/评测器版本、计数器、note） | [bs_eval](bs_eval.md) |
 | `bs_signals` | BS 假想买卖点一行一只龙头（双口径入场、买卖后 5 日窗口、半仓腿） | [bs_eval](bs_eval.md) |
 | `prep_assets` / `prep_snapshots` | 复盘原始资产与计算结果 | [prep-auction](prep-auction.md) |
@@ -177,3 +188,9 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 - **`assets.db`（独立库）**：数据资产仓（prep + auction + factor + fin + dragons 镜像），与 `dragon.db` 物理隔离，防止不可再生资产被 `storage clear --all` 连带清理；`storage status` 展示 dragon.db / assets.db / 旧 prep.db 体积。
 
 > **存储层重构（2026-10-20）**：旧 `prep.db`（`prep_assets`/`prep_snapshots`）与 dragon.db 的遗留 `auction_snapshots` 表保留但**不再读写、不自动迁移、不 DROP**。需要保留历史时按 README「持久化」段的手工迁移片段操作。
+
+## 2026-12-25 共享资源并发治理
+
+- 共享数据锁统一门面在 `infra/storage/resource_locks.py`（`resource_lock` / `multiple_resource_locks`）；底层原语在 `infra/storage/lock.py`（无等待 `process_lock` 兼容 research/sim-trade 账户运行锁）。按实际存储根 + 资源键 + 日期/对象 ID 加锁，锁文件在 `<实际根>/locks/<resource>__<id>.lock` 且稳定不删除；固定锁序与有界等待/协作取消/结构化 busy 诊断见 [方案](../solutions/2026-12-25-cli-resource-locks.md)。
+- `assets.db` 新增本地运行协调表 `auction_runs`（仅写路径惰性建表、不进云端同步；`schema.TABLE_NAMES` 仍为 15 张可同步资产表，`COORDINATION_TABLES=("auction_runs",)`）。表清单增加 `auction_runs`：竞价批次证据（request/input digest、状态 running/success/partial/failed/interrupted、候选/保存/空/失败/行情缺失、发布摘要、失效标记）。
+- 独立日期/只读查询仍并行；`assets purge-derived` 通过 `derived_guard` 独占与 prep/factor 共享写互斥；`DataCache._persist` 同目录临时文件 + `os.replace`。

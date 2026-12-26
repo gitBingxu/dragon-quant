@@ -51,6 +51,12 @@ def mutation_errors(fn):
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
         except Exception as exc:  # noqa: BLE001 - 单键 500
+            from dragon_quant.infra.storage.lock import LockBusy
+            from dragon_quant.infra.storage.resource_locks import lock_busy_payload
+            if isinstance(exc, LockBusy):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": str(exc), "lock": lock_busy_payload(exc)})
             return JSONResponse(status_code=500, content={"error": str(exc)})
 
     return wrapper

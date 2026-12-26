@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "description": "M1F2 machine-checkable coverage map: every parser node (70), hidden alias, invocation fact, and independent entry maps to real tests under dragon_quant/tests/e2e.",
+  "description": "M1F2 machine-checkable coverage map: every parser node (90), hidden alias, invocation fact, and independent entry maps to real tests under dragon_quant/tests/e2e.",
   "parser_snapshot": {
     "source": "/tmp/dragon-quant-architecture-research/parser_dump.json",
-    "sha256": "8a7543cac6438ee357f9cfd2f627ca78fe4f4c74d716c2afb15605760903d2a2",
-    "node_count": 78,
-    "top_level_count": 21,
+    "sha256": "e94d05c64c1e97111b0c209ac695d3e3792b8a46dd7e5620a200fa709e034d49",
+    "node_count": 90,
+    "top_level_count": 22,
     "nodes": [
       {
         "command": "scan",
@@ -515,6 +515,7 @@
           "--force",
           "--help",
           "--json",
+          "--live",
           "--source",
           "--strategy",
           "--workspace",
@@ -530,6 +531,7 @@
           "--force",
           "--help",
           "--json",
+          "--live",
           "--source",
           "--strategy",
           "--workspace",
@@ -826,6 +828,144 @@
           "--help",
           "--json",
           "--workspace",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade",
+        "flags": [
+          "--help",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade start",
+        "flags": [
+          "--config",
+          "--help",
+          "--json",
+          "--poll-seconds",
+          "--strategy",
+          "--workspace",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade status",
+        "flags": [
+          "--account-id",
+          "--help",
+          "--json",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade stop",
+        "flags": [
+          "--account-id",
+          "--help",
+          "--json",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade logs",
+        "flags": [
+          "--account-id",
+          "--date",
+          "--event",
+          "--follow",
+          "--help",
+          "--json",
+          "--level",
+          "--order-id",
+          "--run-id",
+          "--tail",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade check",
+        "flags": [
+          "--config",
+          "--help",
+          "--json",
+          "--strategy",
+          "--workspace",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade run",
+        "flags": [
+          "--account-id",
+          "--config",
+          "--dry-run",
+          "--endpoint",
+          "--help",
+          "--json",
+          "--once",
+          "--poll-seconds",
+          "--sidecar-cmd",
+          "--strategy",
+          "--strategy-id",
+          "--token",
+          "--workspace",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade config",
+        "flags": [
+          "--help",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade config set",
+        "flags": [
+          "--account-id",
+          "--endpoint",
+          "--help",
+          "--json",
+          "--sidecar-cmd",
+          "--strategy-id",
+          "--token",
+          "--token-stdin",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade config show",
+        "flags": [
+          "--help",
+          "--json",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade config clear",
+        "flags": [
+          "--help",
+          "--json",
+          "-h"
+        ]
+      },
+      {
+        "command": "sim-trade recover",
+        "flags": [
+          "--account-id",
+          "--broker-order-id",
+          "--cl-ord-id",
+          "--confirm-not-sent",
+          "--endpoint",
+          "--help",
+          "--json",
+          "--note",
+          "--order-id",
+          "--sidecar-cmd",
+          "--strategy-id",
+          "--token",
           "-h"
         ]
       }
@@ -1249,7 +1389,8 @@
           "dragon_quant/tests/e2e/test_buy_sell.py::test_bu10_sentiment_ban_rejects_before_pattern_rules",
           "dragon_quant/tests/e2e/test_buy_sell.py::test_bu11_suspended_candidate_is_reported",
           "dragon_quant/tests/e2e/test_buy_sell.py::test_bu_data_quality_daily_fallback_is_observable",
-          "dragon_quant/tests/e2e/test_buy_sell.py::test_bu12_runtime_clock_mode_midday_gate_uses_the_runtime_clock"
+          "dragon_quant/tests/e2e/test_buy_sell.py::test_bu12_runtime_clock_mode_midday_gate_uses_the_runtime_clock",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st8_live_cli_rejects_legacy_and_never_writes_state"
         ],
         "notes": ""
       },
@@ -1261,7 +1402,8 @@
           "dragon_quant/tests/e2e/test_buy_sell.py::test_se4_time_gates_match_buy",
           "dragon_quant/tests/e2e/test_buy_sell.py::test_se5_suspended_position_is_frozen",
           "dragon_quant/tests/e2e/test_buy_sell.py::test_se6_sell_accepts_json_option",
-          "dragon_quant/tests/e2e/test_buy_sell.py::test_se7_runtime_clock_mode_midday_gate_matches_buy"
+          "dragon_quant/tests/e2e/test_buy_sell.py::test_se7_runtime_clock_mode_midday_gate_matches_buy",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st8_live_cli_rejects_legacy_and_never_writes_state"
         ],
         "notes": ""
       },
@@ -1477,6 +1619,87 @@
           "dragon_quant/tests/e2e/test_workspace_strategy.py::test_ws7_retired_builtin_rejected_and_legacy_saved_selection_maps_on_read"
         ],
         "notes": "workspace/strategy 新命令：隔离沙箱真实子进程。"
+      },
+      "sim-trade": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st1_help_lists_run_and_config_actions",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags"
+        ],
+        "notes": "sim-trade 动作组帮助。"
+      },
+      "sim-trade run": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st2_once_dry_run_json_persists_signal_and_plans_open_buy",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st3_once_dry_run_human_output",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st4_pre_open_rejected",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st5_missing_config_rejected_before_sidecar"
+        ],
+        "notes": "run --once --dry-run / 时间闸门 / 缺配置（真实 sidecar 由单测覆盖）。"
+      },
+      "sim-trade config": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions"
+        ],
+        "notes": "config 动作组。"
+      },
+      "sim-trade config set": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st7_config_set_rejects_bad_endpoint"
+        ],
+        "notes": "写 0600 配置 / 掩码 / 校验。"
+      },
+      "sim-trade config show": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions"
+        ],
+        "notes": "显示掩码与来源。"
+      },
+      "sim-trade config clear": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st6_config_set_show_clear_masks_token_and_permissions"
+        ],
+        "notes": "删除配置。"
+      },
+      "sim-trade recover": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st8_live_cli_rejects_legacy_and_never_writes_state"
+        ],
+        "notes": "精确委托 ID/人工确认未发单的审计恢复入口；E2E 验证解析路由与缺配置错误。"
+      },
+      "sim-trade start": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
+        ],
+        "notes": "受管 start：帮助/缺配置/收盘拒绝（真实子进程生命周期由单测 test_sim_trade_lifecycle.py 覆盖）。"
+      },
+      "sim-trade status": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
+        ],
+        "notes": "只读状态：缺配置/不存在记录只读无 mkdir。"
+      },
+      "sim-trade stop": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
+        ],
+        "notes": "协作停止：帮助/无配置 no-op（真实子进程停止由单测覆盖）。"
+      },
+      "sim-trade check": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st9_lifecycle_leaf_help_exposes_documented_flags",
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
+        ],
+        "notes": "只读 check：帮助/缺配置拒绝且零写入（fake broker 验证由单测覆盖）。"
+      },
+      "sim-trade logs": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st11_logs_help_readonly_query_and_invalid_params"
+        ],
+        "notes": "只读事件日志查询：叶子帮助/无数据零写入/非法参数拒绝。"
       }
     },
     "hidden_aliases": {

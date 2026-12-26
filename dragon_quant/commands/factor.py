@@ -119,6 +119,11 @@ def handle(args, services):
         _emit_factor_error({"error": str(exc)}, as_json, 2)
         return
     except Exception as exc:  # schema/IO 等运行时失败：不抛栈
+        from dragon_quant.commands._shared import is_lock_busy, lock_busy_payload
+        if is_lock_busy(exc):
+            _emit_factor_error({"error": str(exc), **lock_busy_payload(exc)},
+                               as_json, 1)
+            return
         _emit_factor_error({"error": f"{type(exc).__name__}: {exc}"}, as_json, 1)
         return
 

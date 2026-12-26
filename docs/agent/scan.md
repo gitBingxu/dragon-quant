@@ -121,3 +121,7 @@ python -m dragon_quant data cookie-fetch    # 不启浏览器、不访问网络�
 - `scan/storage/research_reads.py` 是 owner 侧严格只读适配（`mode=ro`）：`scan_runs` / `scan_candidates` / `dragons` / `review_strict` / `scan_dates` / `contributions_by_date`。字段与既有 `scans.py` 投影一致，不建表、不写 WAL。
 - `research scan-quality` 与 Web `GET /api/research/scan-quality` 共用 `dragon_quant/research/scan_quality.py::run_scan_quality`；只替换连接适配层，不复制算法。分母、成熟度、排除原因、版本与 Web 相同 fixture 必须一致。
 - 数据源固定 v2；`scan_runs`/`scan_candidates` 的 `scan_id` 与 `scan_date` 是关联键；同日多次扫描的去重策略属于研究方，读回层不代为去重。
+
+## 2026-12-25 并发治理
+
+- scan 实时 Phase F 持久化按 `dragons:<source>:<scan_date>` 串行（不同 top 共享同一龙头日期源锁），主库 `dragons_v2` 写与 `assets.db.dragons` 锁外镜像在同一资源锁内依次完成，但不跨库持有底层 SQLite `_lock`；不同日期可并行。查询/历史读取不建锁文件。

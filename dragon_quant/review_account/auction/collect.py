@@ -7,7 +7,10 @@ provider 装配：显式 ``services`` 优先，缺失时走 runtime factory（�
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 from dragon_quant.review_account.auction.context import (
@@ -417,311 +420,687 @@ def _snapshot_outcome(trade_date: str, usable: dict[str, dict],
                           mode="snapshot")
 
 
+def _accepts_replace_kwargs(fn, names) -> bool:
+    """探测 replace_auction_snapshots 替身是否支持扩展关键字（测试 patch 兼容）。"""
+    target = getattr(fn, "side_effect", None)
+    inspect_target = target if callable(target) else fn
+    try:
+        sig = inspect.signature(inspect_target)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(name in params for name in names)
+
+
+def _call_replace_with_run_update(trade_date, payloads, source, run_update,
+                                  clear=False):
+    """发布快照 + 批次终态；生产实现同事务，旧/测试替身按旧签名兼容回退。"""
+    from dragon_quant.infra.assets import db as assets_db
+
+    fn = assets_db.replace_auction_snapshots
+    if _accepts_replace_kwargs(fn, ("run_update", "clear")):
+        if clear:
+            return assets_db.replace_auction_snapshots(
+                trade_date, payloads, source=source, run_update=run_update,
+                clear=True)
+        return assets_db.replace_auction_snapshots(
+            trade_date, payloads, source=source, run_update=run_update)
+    saved = assets_db.replace_auction_snapshots(
+        trade_date, payloads, source=source)
+    if run_update:
+        fields = dict(run_update)
+        batch_id = fields.pop("batch_id", None)
+        if batch_id:
+            assets_db.finish_auction_run(batch_id, **fields)
+    return saved
+
+
+def _outcome_from_batch_run(run):
+    payload = run.get("result_payload")
+    if not isinstance(payload, dict):
+        return None
+    outcome = AuctionOutcome(
+        payload=payload,
+        exit_code=int(run.get("exit_code") or 0),
+        render_names=dict(run.get("render_names") or {}),
+        mode=run.get("result_mode") or "collect",
+        warnings=list(run.get("warnings") or []),
+    )
+    outcome.batch = dict(run)
+    return outcome
+
+
+def _cancelled_error(trade_date: str):
+    from dragon_quant.infra.storage.resource_locks import ResourceLockCancelled
+
+    return ResourceLockCancelled("auction_v2", trade_date)
+
+
 def run_auction(*, pool: str = "prep", days=None, services=None,
-                today: str | None = None, force: bool = False) -> AuctionOutcome:
+                today: str | None = None, force: bool = False,
+                require_verified: bool = False, cancel=None) -> AuctionOutcome:
     """采集最近 N 日龙头的当日集合竞价盘口 + 行情，落原始资产并计算快照。
 
     ``pool`` 为 ``prep``（默认，严格 T-1 快照优先）或 ``legacy``；
     ``days`` 仅在 legacy/回退路径生效。``today`` 供命令层沿用既有日期 patch 点。
     默认先只读当日已存快照（命中即零采集/零评分/零写入）；``force=True`` 绕过缓存。
+
+    并发治理：完整采集/发布按 ``(实际存储根, auction_v2, trade_date)`` 串行；
+    相同有效请求在锁内复用已核验批次（SingleFlight），不同请求/不同候选/不同
+    血缘/损坏/失效证据不复用。``require_verified=True`` 供交易前置使用：在途发布
+    或无可核验成功批次时不直接复用旧快照。
     """
     from dragon_quant.infra.assets import db as assets_db, dragons_mirror
     from dragon_quant.infra.provider.data import get_auction
-    from dragon_quant.review_account.auction.serialize import quote_to_payload, quote_from_payload
+    from dragon_quant.infra.storage.resource_locks import (
+        is_cancelled, multiple_resource_locks, resource_lock,
+    )
+    from dragon_quant.review_account.auction import batch as batch_mod
+    from dragon_quant.review_account.auction.serialize import (
+        quote_to_payload, quote_from_payload,
+    )
 
     source = "v2"
     trade_date = today or _today()      # get_auction 仅返回当日竞价数据
     warnings: list[str] = []
 
-    # 快照优先：早于 provider/日历/候选池/行情执行，命中即只读返回。
-    if not force:
+    # 快照优先（普通 CLI）：保持旧库历史只读命中契约；但当日已有非成功/失效
+    # 批次（partial/failed/invalidated/running）时不返回 ok=true 的快照命中。
+    # require_verified（交易前置）不走无锁快路径：必须在锁内按有效请求核对。
+    if not force and not require_verified:
+        cache_allowed = True
         try:
-            rows = _load_snapshot_rows(trade_date)
-        except Exception as exc:
-            rows = None
-            warnings.append("⚠️ 竞价快照读取失败，回退完整采集"
-                            f"（{type(exc).__name__}: {exc}）")
-        if rows is not None:
-            usable, cache_failures = _split_snapshot_rows(rows)
-            if usable:
-                outcome = _snapshot_outcome(
-                    trade_date, usable, cache_failures)
-                if outcome is not None:
-                    return outcome
-
-    resolved_services = _resolve_collect_services(services)
-    pool_mode = pool or "prep"
-    days_arg = days
-    lookback = days_arg or 5
-
-    ctx = {
-        "pool_source": "legacy",
-        "fallback_reason": None,
-        "prep_snapshot_date": None,
-        "prep_unavailable_reason": None,
-        "recommended_count": 0,
-        "ignore_reasons": [],
-        "degraded": [],
-    }
-    by_code: dict = {}
-    recent_dates: list = []
-    days_ignored = False
-    calendar_dates: list[str] = []
-
-    if pool_mode == "prep":
-        calendar = None
-        try:
-            calendar = _trade_calendar(resolved_services)
-        except Exception as exc:
-            ctx["fallback_reason"] = "calendar"
-            ctx["degraded"].append(f"T-1 交易日历不可用：{type(exc).__name__}: {exc}")
-            warnings.append(
-                f"⚠️ T-1 交易日历不可用（{type(exc).__name__}: {exc}），回退 legacy 池")
-        if calendar:
-            calendar_dates = list(calendar)
-            from dragon_quant.review_account.market import (
-                candidate_dates, candidate_loader, collect_candidates_ex,
-            )
-            from dragon_quant.review_account.models import StrategyConfig
-            cfg = StrategyConfig(source=source, candidate_lookback_days=lookback)
+            latest_probe = assets_db.latest_auction_run(
+                trade_date, source, readonly=True)
+            if latest_probe is not None and (
+                    latest_probe.get("status") != "success"
+                    or latest_probe.get("invalidated_at")):
+                cache_allowed = False
+        except Exception:
+            pass
+        if cache_allowed:
             try:
-                # T 日竞价需要 prep 全池（含 position 0/null、not_qualified/unknown），
-                # 不按 prep 资格/仓位过滤；recommended_count 仍由共享函数按 prep
-                # 实际推荐只数给出。
-                candidates, ctx = collect_candidates_ex(
-                    calendar, trade_date, cfg, candidate_loader(source),
-                    include_all_review_candidates=True)
+                rows = _load_snapshot_rows(trade_date)
             except Exception as exc:
-                candidates = []
-                ctx = {**ctx, "fallback_reason": "candidate_pool_error",
-                       "degraded": [f"候选池构造失败：{type(exc).__name__}: {exc}"]}
-                warnings.append(f"⚠️ 候选池构造失败（{exc}），回退 legacy 池")
-            if ctx.get("pool_source") == "prep":
-                _freeze_prep_lineage(
-                    trade_date, ctx.get("prep_snapshot_date"), warnings)
-            by_code = {c["code"]: (c.get("name") or "")
-                       for c in (candidates or []) if c.get("code")}
-            if ctx.get("pool_source") == "legacy":
-                recent_dates = candidate_dates(calendar, trade_date, lookback)
-            elif days_arg is not None:
-                days_ignored = True
-                warnings.append("⚠️ --days 仅在 legacy 路径生效，本次已忽略")
+                rows = None
+                warnings.append("⚠️ 竞价快照读取失败，回退完整采集"
+                                f"（{type(exc).__name__}: {exc}）")
+            if rows is not None:
+                usable, cache_failures = _split_snapshot_rows(rows)
+                if usable:
+                    outcome = _snapshot_outcome(
+                        trade_date, usable, cache_failures)
+                    if outcome is not None:
+                        return outcome
 
-    if not by_code and not ctx.get("review_decision"):
-        # 显式 legacy，或旧 prep 路径回退后仍无候选：走旧口径（最近 N 日龙头并集）。
-        # 0.8 有效决策（review_decision=True）的空池绝不回落：第二套旧口径会
-        # 重新给出推荐，破坏唯一权威。
-        # 读源 = assets.db.dragons 镜像（AC5）；枚举型读路径必须逐日对账，
-        # 否则镜像整体缺行会让日期集合前移、池静默换日 + 变小。
-        try:
-            dates = [d for d in dragons_mirror.list_dragon_trade_dates(source=source)
-                     if d < trade_date]
-            if dates:
-                recent_dates = dates[-lookback:]
-                stale = dragons_mirror.stale_dates(recent_dates)
-                if stale:
-                    # auction 本就有回退路径：不硬失败，但让缺行与缺日原因可见
-                    if "dragons_mirror_missing_day" not in ctx["degraded"]:
-                        ctx["degraded"].append("dragons_mirror_missing_day")
-                    ctx["fallback_reason"] = "mirror_stale_day"
-                for d in recent_dates:
-                    for dr in dragons_mirror.get_dragons(d, source=source):
-                        code = dr.get("code")
-                        if not code:
-                            continue
-                        name = dr.get("name") or ""
-                        if code not in by_code or name:
-                            by_code[code] = name
-                if ctx.get("fallback_reason") is None and pool_mode == "prep":
-                    ctx["fallback_reason"] = "pool_unavailable"
-            elif pool_mode == "legacy":
-                return AuctionOutcome.error({"error": "最近 N 日无龙头，无需采集"})
-        except Exception as exc:
-            # 镜像不可用时 auction 不硬失败（无候选则走空池分支），但必须可见。
-            ctx["degraded"].append(
-                f"dragons_mirror_unavailable: {type(exc).__name__}: {exc}")
-            if ctx.get("fallback_reason") is None:
-                ctx["fallback_reason"] = "mirror_read_error"
-            if pool_mode == "legacy":
-                return AuctionOutcome.error(
-                    {"error": f"龙头镜像读取失败：{type(exc).__name__}: {exc}"})
-
-    if not by_code:
-        ignore_reasons = ctx.get("ignore_reasons") or []
-        empty_pool = {
-            "source": ctx.get("pool_source"),
-            "fallback_reason": ctx.get("fallback_reason"),
-            "snapshot_date": ctx.get("prep_snapshot_date"),
-            "candidate_codes": 0,
-        }
-        payload = {
-            "ok": True, "mode": "collect", "trade_date": trade_date, "source": source,
-            "pool_source": ctx.get("pool_source"),
-            "fallback_reason": ctx.get("fallback_reason"),
-            "prep_snapshot_date": ctx.get("prep_snapshot_date"),
-            "prep_unavailable_reason": ctx.get("prep_unavailable_reason"),
-            "pool_empty": True, "candidate_codes": 0,
-            "recommended_count": ctx.get("recommended_count", 0),
-            "ignore_reason_count": len(ignore_reasons),
-            "ignore_reason_samples": ignore_reasons[:3],
-            "prep_degraded": bool(ctx.get("prep_degraded")),
-            "days_ignored": days_ignored,
-            "message": "prep 与 legacy 均无可用候选，本次不采集竞价数据",
-            "strategy_context": build_strategy_context(
-                trade_date, mode="collect", evaluations=[], names={},
-                failed=[], empty=[], candidate_codes=[], pool=empty_pool,
-                empty_reason="pool_empty"),
-        }
-        if ctx.get("prep_degraded"):
-            warnings.append("⚠️ 本次未采集竞价原始资产（不可再生），可能因 prep 数据降级，"
-                            "请先补跑 prep")
-        return AuctionOutcome(payload=payload, exit_code=0, render_names={},
-                              mode="empty", warnings=warnings)
-
-    codes = sorted(by_code)
-
-    # 行情整批获取（TDX 主、tencent 兜底），绝不逐股请求
-    quote_map, quote_report = _fetch_auction_quotes(codes, resolved_services)
-
-    saved, empty, failed, run_assets = [], [], [], []
-    for code in codes:
-        try:
-            items = get_auction(code, services=resolved_services)
-        except Exception as exc:
-            failed.append({"code": code, "stage": "auction",
-                           "error": f"{type(exc).__name__}: {exc}"})
-            continue
-        if not items:
-            empty.append(code)
-            continue
-
-        raw_quote = quote_map.get(code)
-        try:
-            quote_payload = quote_to_payload(raw_quote)
-        except Exception as exc:
-            failed.append({"code": code, "stage": "quote",
-                           "error": f"{type(exc).__name__}: {exc}"})
-            quote_payload = None
-
-        try:
-            assets_db.save_auction_asset(trade_date, code, by_code[code], items,
-                                         quote=quote_payload)
-        except Exception as exc:   # 单股失败不中断整批（原始资产逐日积累）
-            failed.append({"code": code, "stage": "asset",
-                           "error": f"{type(exc).__name__}: {exc}"})
-            continue
-
-        # M2：评分输入与落库同源（payload 往返），保证采集与重算一致
-        try:
-            score_quote = quote_from_payload(quote_payload)
-        except Exception as exc:
-            failed.append({"code": code, "stage": "quote",
-                           "error": f"{type(exc).__name__}: {exc}"})
-            score_quote = None
-
-        saved.append({"code": code, "name": by_code[code], "n": len(items)})
-        run_assets.append({"code": code, "items": items, "quote": score_quote})
-
-    # 评分输入 = 该日全部已存资产（含同日早前批次），保证
-    # 「快照 code 集合 = 有 items 的资产 code 集合」。读取失败时回退本轮内存数据。
-    asset_read_error = None
+    latest_before = None
     try:
-        persisted = assets_db.list_auction_assets(trade_date)
-    except Exception as exc:
-        persisted = None
-        asset_read_error = f"{type(exc).__name__}: {exc}"
-        failed.append({"code": None, "stage": "asset_read", "error": asset_read_error})
+        latest_before = assets_db.latest_auction_run(
+            trade_date, source, readonly=True)
+    except Exception:
+        latest_before = None
+    before_id = int((latest_before or {}).get("id") or 0)
+    before_status = (latest_before or {}).get("status")
 
-    score_inputs, quote_missing = [], []
-    if persisted is None:
-        score_inputs = run_assets
-    else:
-        for asset in persisted:
-            code = asset["code"]
-            if asset.get("items_error"):
-                failed.append({"code": code, "stage": "asset",
-                               "error": asset["items_error"]})
-                continue
-            if asset.get("quote_error"):
-                failed.append({"code": code, "stage": "quote",
-                               "error": asset["quote_error"]})
-                continue
-            if not asset.get("items"):
-                continue
+    root = assets_db._assets_resource_root()
+    # derived_guard 共享持有整轮采集/发布：与 purge-derived 独占互斥（避免读完旧
+    # T-1 快照后清理已删快照又发布基于旧输入的新成功结果），同时不限制不同日期
+    # 竞价并行（共享读锁）；锁序 derived(10) → auction_v2(30) 不产生倒序。
+    with multiple_resource_locks([
+            ("derived_guard", "global", True),
+            ("auction_v2", trade_date, False),
+    ], root=root, cancel=cancel):
+        resolved_services = _resolve_collect_services(services)
+        pool_mode = pool or "prep"
+        days_arg = days
+        lookback = days_arg or 5
+
+        ctx = {
+            "pool_source": "legacy",
+            "fallback_reason": None,
+            "prep_snapshot_date": None,
+            "prep_unavailable_reason": None,
+            "recommended_count": 0,
+            "ignore_reasons": [],
+            "degraded": [],
+        }
+        by_code: dict = {}
+        recent_dates: list = []
+        days_ignored = False
+        calendar_dates: list[str] = []
+        prep_dep: str | None = None
+        prep_digest: str | None = None
+
+        if pool_mode == "prep":
+            calendar = None
             try:
-                score_quote = quote_from_payload(asset.get("quote"))
-            except Exception as exc:      # 有 quote_json 但损坏 → 单独计失败
-                failed.append({"code": code, "stage": "quote",
-                               "error": f"{type(exc).__name__}: {exc}"})
-                continue
-            if asset.get("quote") is None:
-                quote_missing.append(code)
-            score_inputs.append({"code": code, "items": asset["items"],
-                                 "quote": score_quote})
+                calendar = _trade_calendar(resolved_services)
+            except Exception as exc:
+                ctx["fallback_reason"] = "calendar"
+                ctx["degraded"].append(
+                    f"T-1 交易日历不可用：{type(exc).__name__}: {exc}")
+                warnings.append(
+                    f"⚠️ T-1 交易日历不可用（{type(exc).__name__}: {exc}），回退 legacy 池")
+            if calendar:
+                calendar_dates = list(calendar)
+                from dragon_quant.review_account.market import (
+                    candidate_dates, candidate_loader, collect_candidates_ex,
+                )
+                from dragon_quant.review_account.models import StrategyConfig
+                cfg = StrategyConfig(source=source, candidate_lookback_days=lookback)
+                try:
+                    dep_dates = candidate_dates(calendar, trade_date, 1)
+                except Exception:
+                    dep_dates = []
+                prep_dep = dep_dates[-1] if dep_dates else None
+                prep_guard = (
+                    resource_lock("prep_input", prep_dep, shared=True, root=root)
+                    if prep_dep else contextlib.nullcontext())
+                with prep_guard:
+                    try:
+                        candidates, ctx = collect_candidates_ex(
+                            calendar, trade_date, cfg, candidate_loader(source),
+                            include_all_review_candidates=True)
+                    except Exception as exc:
+                        candidates = []
+                        ctx = {**ctx, "fallback_reason": "candidate_pool_error",
+                               "degraded": [
+                                   f"候选池构造失败：{type(exc).__name__}: {exc}"]}
+                        warnings.append(f"⚠️ 候选池构造失败（{exc}），回退 legacy 池")
+                    if ctx.get("pool_source") == "prep":
+                        _freeze_prep_lineage(
+                            trade_date, ctx.get("prep_snapshot_date"), warnings)
+                    if prep_dep:
+                        try:
+                            snap = assets_db.get_prep_snapshot(
+                                prep_dep, source=source)
+                        except Exception:
+                            snap = None
+                        prep_digest = batch_mod.prep_snapshot_digest(snap)
+                by_code = {c["code"]: (c.get("name") or "")
+                           for c in (candidates or []) if c.get("code")}
+                if ctx.get("pool_source") == "legacy":
+                    recent_dates = candidate_dates(calendar, trade_date, lookback)
+                elif days_arg is not None:
+                    days_ignored = True
+                    warnings.append("⚠️ --days 仅在 legacy 路径生效，本次已忽略")
+        ctx["prep_dependency_date"] = prep_dep
+        ctx["prep_snapshot_digest"] = prep_digest
 
-    opening_by_code, opening_report = _collect_opening_prints(
-        trade_date, codes, calendar_dates, quote_map, resolved_services,
-        warnings)
-    payloads, score_failures, summaries, evaluations = _score_inputs(
-        assets_db, trade_date, score_inputs, by_code, persisted, saved, warnings,
-        opening_by_code=opening_by_code)
-    failed.extend(score_failures)
-    snapshot_saved_count, snapshot_error, snapshot_skipped = 0, None, None
-    if payloads:
+        if not by_code and not ctx.get("review_decision"):
+            # 显式 legacy，或旧 prep 路径回退后仍无候选：走旧口径（最近 N 日龙头并集）。
+            # 0.8 有效决策（review_decision=True）的空池绝不回落。
+            try:
+                dates = [d for d in dragons_mirror.list_dragon_trade_dates(source=source)
+                         if d < trade_date]
+                if dates:
+                    recent_dates = dates[-lookback:]
+                    stale = dragons_mirror.stale_dates(recent_dates)
+                    if stale:
+                        if "dragons_mirror_missing_day" not in ctx["degraded"]:
+                            ctx["degraded"].append("dragons_mirror_missing_day")
+                        ctx["fallback_reason"] = "mirror_stale_day"
+                    for d in recent_dates:
+                        for dr in dragons_mirror.get_dragons(d, source=source):
+                            code = dr.get("code")
+                            if not code:
+                                continue
+                            name = dr.get("name") or ""
+                            if code not in by_code or name:
+                                by_code[code] = name
+                    if ctx.get("fallback_reason") is None and pool_mode == "prep":
+                        ctx["fallback_reason"] = "pool_unavailable"
+                elif pool_mode == "legacy":
+                    return AuctionOutcome.error({"error": "最近 N 日无龙头，无需采集"})
+            except Exception as exc:
+                ctx["degraded"].append(
+                    f"dragons_mirror_unavailable: {type(exc).__name__}: {exc}")
+                if ctx.get("fallback_reason") is None:
+                    ctx["fallback_reason"] = "mirror_read_error"
+                if pool_mode == "legacy":
+                    return AuctionOutcome.error(
+                        {"error": f"龙头镜像读取失败：{type(exc).__name__}: {exc}"})
+
+        request_key, request_doc = batch_mod.effective_request_key(
+            trade_date=trade_date, source=source, pool_mode=pool_mode,
+            days_arg=days_arg, by_code=by_code, ctx=ctx, mode="collect")
+        request_doc = {
+            **request_doc,
+            "prep_snapshot_date": ctx.get("prep_snapshot_date"),
+            "prep_dependency_date": prep_dep,
+            "prep_snapshot_digest": prep_digest,
+        }
+
+        def _current_prep_digest():
+            if not prep_dep:
+                return None
+            try:
+                snap = assets_db.get_prep_snapshot(prep_dep, source=source)
+            except Exception:
+                snap = None
+            return batch_mod.prep_snapshot_digest(snap)
+
+        def _prep_guard():
+            if not prep_dep:
+                return contextlib.nullcontext()
+            return resource_lock("prep_input", prep_dep, shared=True, root=root)
+
+
+        # 锁内复查：相同有效请求已有可核验完整批次 -> 复用结果（不重复采集）。
+        latest_now = None
         try:
-            snapshot_saved_count = assets_db.replace_auction_snapshots(
-                trade_date, payloads, source=source)
+            latest_now = assets_db.latest_auction_run(
+                trade_date, source, readonly=True)
+        except Exception:
+            latest_now = None
+        allow_reuse = not force
+        if force and latest_now is not None:
+            now_id = int(latest_now.get("id") or 0)
+            if now_id > before_id or (now_id == before_id
+                                      and before_status == "running"):
+                allow_reuse = True
+        if allow_reuse:
+            try:
+                current = assets_db.get_current_auction_batch(
+                    trade_date, source=source, request_key=request_key,
+                    mode="collect")
+            except Exception:
+                current = None
+            if current and current.get("complete"):
+                reused = _outcome_from_batch_run(current)
+                if reused is not None:
+                    return reused
+
+        latest_now_id = int((latest_now or {}).get("id") or 0)
+        concurrent_wait = bool(
+            before_status == "running" or latest_now_id > before_id)
+        prior_failed: list = []
+        if (concurrent_wait and isinstance(latest_now, dict)
+                and latest_now.get("request_key") == request_key
+                and latest_now.get("status") in ("failed", "partial")):
+            prior_failed = list(latest_now.get("failed") or [])
+            failure_info = latest_now.get("failure") or latest_now.get(
+                "failure_info")
+            if isinstance(failure_info, dict) and isinstance(
+                    failure_info.get("failed"), list):
+                prior_failed = prior_failed or list(failure_info["failed"])
+
+        if not by_code:
+            ignore_reasons = ctx.get("ignore_reasons") or []
+            empty_pool = {
+                "source": ctx.get("pool_source"),
+                "fallback_reason": ctx.get("fallback_reason"),
+                "snapshot_date": ctx.get("prep_snapshot_date"),
+                "candidate_codes": 0,
+            }
+            payload = {
+                "ok": True, "mode": "collect", "trade_date": trade_date,
+                "source": source,
+                "pool_source": ctx.get("pool_source"),
+                "fallback_reason": ctx.get("fallback_reason"),
+                "prep_snapshot_date": ctx.get("prep_snapshot_date"),
+                "prep_unavailable_reason": ctx.get("prep_unavailable_reason"),
+                "pool_empty": True, "candidate_codes": 0,
+                "recommended_count": ctx.get("recommended_count", 0),
+                "ignore_reason_count": len(ignore_reasons),
+                "ignore_reason_samples": ignore_reasons[:3],
+                "prep_degraded": bool(ctx.get("prep_degraded")),
+                "days_ignored": days_ignored,
+                "message": "prep 与 legacy 均无可用候选，本次不采集竞价数据",
+                "strategy_context": build_strategy_context(
+                    trade_date, mode="collect", evaluations=[], names={},
+                    failed=[], empty=[], candidate_codes=[], pool=empty_pool,
+                    empty_reason="pool_empty"),
+            }
+            if ctx.get("prep_degraded"):
+                warnings.append("⚠️ 本次未采集竞价原始资产（不可再生），可能因 prep 数据降级，"
+                                "请先补跑 prep")
+            # 空池是合法无操作：不因空池查询在旧库/空数据目录里创建 assets.db。
+            if not Path(assets_db.ASSETS_DB_PATH).exists():
+                return AuctionOutcome(payload=payload, exit_code=0,
+                                      render_names={}, mode="empty",
+                                      warnings=warnings)
+            run = assets_db.begin_auction_run(
+                trade_date=trade_date, source=source, mode="collect",
+                request_key=request_key, request=request_doc,
+                candidate_codes=[], input_digest=batch_mod.input_digest([]))
+            run_update = {
+                "batch_id": run["batch_id"],
+                "status": "success",
+                "candidate_codes": [], "saved": [], "empty": [], "failed": [],
+                "quote_missing": [],
+                "failure_info": {"reason": "pool_empty"},
+                "snapshot_saved_count": 0,
+                "snapshot_ok": True,
+                "snapshot_digest": assets_db.auction_snapshot_digest_for_payloads({}),
+                "publish_error": None,
+                "empty_pool": True,
+                "exit_code": 0,
+                "result_mode": "empty",
+                "result_payload": payload,
+                "render_names": {},
+                "warnings": warnings,
+                "finished_at": assets_db._run_timestamp(),
+            }
+            try:
+                with _prep_guard():
+                    if prep_dep and _current_prep_digest() != prep_digest:
+                        raise RuntimeError("prep_input_changed_during_collection")
+                    _call_replace_with_run_update(
+                        trade_date, {}, source, run_update, clear=True)
+            except Exception as exc:
+                payload_error = f"{type(exc).__name__}: {exc}"
+                fields = dict(run_update)
+                batch_id = fields.pop("batch_id")
+                fields.update({"status": "failed", "snapshot_ok": False,
+                               "publish_error": payload_error,
+                               "snapshot_digest": None, "exit_code": 1})
+                assets_db.finish_auction_run(batch_id, **fields)
+                return AuctionOutcome.error({
+                    "ok": False, "mode": "collect", "trade_date": trade_date,
+                    "error": f"空池快照清理失败: {payload_error}"})
+            outcome = AuctionOutcome(payload=payload, exit_code=0,
+                                     render_names={}, mode="empty",
+                                     warnings=warnings)
+            outcome.batch = {
+                "batch_id": run["batch_id"], "status": "success",
+                "complete": True, "empty_pool": True,
+                "failed_count": 0, "empty_count": 0,
+                "quote_missing_count": 0,
+                "request_key": request_key, "mode": "collect",
+                "snapshot_digest": run_update["snapshot_digest"],
+            }
+            return outcome
+
+        codes = sorted(by_code)
+        run = assets_db.begin_auction_run(
+            trade_date=trade_date, source=source, mode="collect",
+            request_key=request_key, request=request_doc,
+            candidate_codes=codes, input_digest="")
+
+        def _abort_run(reason: str, *, cancelled: bool = False):
+            try:
+                assets_db.finish_auction_run(
+                    run["batch_id"], status="failed",
+                    failure_info={"reason": reason},
+                    exit_code=1, result_mode="collect",
+                    finished_at=assets_db._run_timestamp())
+            except Exception:
+                pass
+            if cancelled:
+                raise _cancelled_error(trade_date)
+
+        try:
+            # 行情整批获取（TDX 主、tencent 兜底），绝不逐股请求
+            quote_map, quote_report = _fetch_auction_quotes(codes, resolved_services)
+
+            saved, empty, failed, run_assets = [], [], [], []
+            for code in codes:
+                if is_cancelled(cancel):
+                    _abort_run("cancelled", cancelled=True)
+                try:
+                    items = get_auction(code, services=resolved_services)
+                except Exception as exc:
+                    failed.append({"code": code, "stage": "auction",
+                                   "error": f"{type(exc).__name__}: {exc}"})
+                    continue
+                if not items:
+                    empty.append(code)
+                    continue
+
+                raw_quote = quote_map.get(code)
+                try:
+                    quote_payload = quote_to_payload(raw_quote)
+                except Exception as exc:
+                    failed.append({"code": code, "stage": "quote",
+                                   "error": f"{type(exc).__name__}: {exc}"})
+                    quote_payload = None
+
+                try:
+                    assets_db.save_auction_asset(
+                        trade_date, code, by_code[code], items,
+                        quote=quote_payload)
+                except Exception as exc:   # 单股失败不中断整批（原始资产逐日积累）
+                    failed.append({"code": code, "stage": "asset",
+                                   "error": f"{type(exc).__name__}: {exc}"})
+                    continue
+
+                # M2：评分输入与落库同源（payload 往返），保证采集与重算一致
+                try:
+                    score_quote = quote_from_payload(quote_payload)
+                except Exception as exc:
+                    failed.append({"code": code, "stage": "quote",
+                                   "error": f"{type(exc).__name__}: {exc}"})
+                    score_quote = None
+
+                saved.append({"code": code, "name": by_code[code], "n": len(items)})
+                run_assets.append({"code": code, "items": items,
+                                   "quote": score_quote})
+
+            if is_cancelled(cancel):
+                _abort_run("cancelled", cancelled=True)
+
+            # 评分输入 = 该日全部已存资产（含同日早前批次）
+            asset_read_error = None
+            try:
+                persisted = assets_db.list_auction_assets(trade_date)
+            except Exception as exc:
+                persisted = None
+                asset_read_error = f"{type(exc).__name__}: {exc}"
+                failed.append({"code": None, "stage": "asset_read",
+                               "error": asset_read_error})
+
+            score_inputs, quote_missing = [], []
+            if persisted is None:
+                score_inputs = run_assets
+            else:
+                for asset in persisted:
+                    code = asset["code"]
+                    if asset.get("items_error"):
+                        failed.append({"code": code, "stage": "asset",
+                                       "error": asset["items_error"]})
+                        continue
+                    if asset.get("quote_error"):
+                        failed.append({"code": code, "stage": "quote",
+                                       "error": asset["quote_error"]})
+                        continue
+                    if not asset.get("items"):
+                        continue
+                    try:
+                        score_quote = quote_from_payload(asset.get("quote"))
+                    except Exception as exc:
+                        failed.append({"code": code, "stage": "quote",
+                                       "error": f"{type(exc).__name__}: {exc}"})
+                        continue
+                    if asset.get("quote") is None:
+                        quote_missing.append(code)
+                    score_inputs.append({"code": code, "items": asset["items"],
+                                         "quote": score_quote})
+
+            digest_assets = []
+            for asset in score_inputs:
+                raw_quote = asset.get("quote")
+                try:
+                    quote_payload = (quote_to_payload(raw_quote)
+                                     if raw_quote is not None else None)
+                except Exception:
+                    quote_payload = raw_quote
+                digest_assets.append({
+                    "code": asset.get("code"),
+                    "items": asset.get("items"),
+                    "quote": quote_payload,
+                })
+            input_hash = batch_mod.input_digest(digest_assets)
+
+            opening_by_code, opening_report = _collect_opening_prints(
+                trade_date, codes, calendar_dates, quote_map, resolved_services,
+                warnings)
+            if is_cancelled(cancel):
+                _abort_run("cancelled", cancelled=True)
+            payloads, score_failures, summaries, evaluations = _score_inputs(
+                assets_db, trade_date, score_inputs, by_code, persisted, saved,
+                warnings, opening_by_code=opening_by_code)
+            failed.extend(score_failures)
+
+            # 并发失败传递给等待方：本轮也失败时合并先前失败标的与原因（去重）。
+            tentative_bad = bool(failed or empty or quote_missing
+                                 or asset_read_error or not payloads)
+            if tentative_bad and prior_failed:
+                import json as _json
+                seen = {_json.dumps(item, ensure_ascii=False, sort_keys=True,
+                                    default=str) for item in failed}
+                for item in prior_failed:
+                    key = _json.dumps(item, ensure_ascii=False, sort_keys=True,
+                                      default=str)
+                    if key not in seen:
+                        seen.add(key)
+                        failed.append(item)
+
+            names = _render_names(by_code, persisted, saved)
+            strategy_context = build_strategy_context(
+                trade_date, mode="collect", evaluations=evaluations, names=names,
+                failed=failed, empty=empty, candidate_codes=codes,
+                pool={"source": ctx.get("pool_source"),
+                      "fallback_reason": ctx.get("fallback_reason"),
+                      "snapshot_date": ctx.get("prep_snapshot_date"),
+                      "candidate_codes": len(codes)})
+
+            expected_saved = len(payloads) if payloads else 0
+            # 保持既有 payload 契约：行情降级/空盘口不算 payload 失败（证据层单独
+            # 标 partial/failed，阻止交易前置把缺失当成功复用）。
+            expected_snapshot_ok = (len(payloads) > 0
+                                    or (not saved and not failed))
+            ok = not failed and expected_snapshot_ok
+            if saved and not expected_snapshot_ok:
+                warnings.append(
+                    "⚠️ 竞价原始资产已写入，但快照未产出；请检查 failed/snapshot_error")
+            snapshot_digest = (
+                assets_db.auction_snapshot_digest_for_payloads(payloads)
+                if payloads else None)
+            payload = {
+                "ok": ok,
+                "mode": "collect",
+                "trade_date": trade_date,
+                "source": source,
+                "pool_source": ctx.get("pool_source"),
+                "fallback_reason": ctx.get("fallback_reason"),
+                "prep_snapshot_date": ctx.get("prep_snapshot_date"),
+                "prep_unavailable_reason": ctx.get("prep_unavailable_reason"),
+                "recommended_count": ctx.get("recommended_count", 0),
+                "days_ignored": days_ignored,
+                "lookback_dates": recent_dates,
+                "candidate_codes": len(codes),
+                "saved_count": len(saved),
+                "saved": saved,
+                "empty": empty,
+                "failed": failed,
+                "quote": quote_report,
+                "quote_missing": quote_missing,
+                "asset_read_error": asset_read_error,
+                "scored_count": len(payloads),
+                "snapshot_saved_count": expected_saved,
+                "snapshot_ok": expected_snapshot_ok,
+                "snapshot_skipped": None if payloads else "no_payloads",
+                "snapshot_error": None,
+                "snapshots": [summaries[c] for c in sorted(summaries)],
+                "opening_prints": opening_report,
+                "strategy_context": strategy_context,
+            }
+            exit_code = 1 if (len(saved) == 0 and (failed or asset_read_error)) else 0
+            incomplete = bool(failed or empty or quote_missing or asset_read_error
+                              or not payloads)
+            if payloads:
+                status = "failed" if not expected_snapshot_ok else (
+                    "partial" if incomplete else "success")
+            else:
+                status = "failed" if incomplete else "success"
+
+            failure_info = {
+                "failed": failed,
+                "empty": empty,
+                "quote_missing": quote_missing,
+                "asset_read_error": asset_read_error,
+                "snapshot_error": None,
+                "snapshot_skipped": payload["snapshot_skipped"],
+            }
+            run_update = {
+                "batch_id": run["batch_id"],
+                "status": status,
+                "candidate_codes": codes,
+                "saved": saved,
+                "empty": empty,
+                "failed": failed,
+                "quote_missing": quote_missing,
+                "failure_info": failure_info,
+                "snapshot_saved_count": expected_saved,
+                "snapshot_ok": expected_snapshot_ok,
+                "snapshot_digest": snapshot_digest,
+                "publish_error": None,
+                "empty_pool": False,
+                "exit_code": exit_code,
+                "result_mode": "collect",
+                "result_payload": payload,
+                "render_names": names,
+                "warnings": warnings,
+                "input_digest": input_hash,
+                "finished_at": assets_db._run_timestamp(),
+            }
+            if payloads:
+                try:
+                    with _prep_guard():
+                        if prep_dep and _current_prep_digest() != prep_digest:
+                            raise RuntimeError("prep_input_changed_during_collection")
+                        _call_replace_with_run_update(
+                            trade_date, payloads, source, run_update)
+                except Exception as exc:
+                    snapshot_error = f"{type(exc).__name__}: {exc}"
+                    status = "failed"
+                    warnings.append(
+                        "⚠️ 竞价原始资产已写入，但快照未产出；请检查 failed/snapshot_error")
+                    payload["snapshot_saved_count"] = 0
+                    payload["snapshot_ok"] = False
+                    payload["snapshot_error"] = snapshot_error
+                    payload["ok"] = False
+                    exit_code = 1 if (len(saved) == 0 and (failed or snapshot_error)) else 0
+                    failure_info = {
+                        **failure_info, "snapshot_error": snapshot_error,
+                    }
+                    failed_fields = dict(run_update)
+                    batch_id = failed_fields.pop("batch_id")
+                    failed_fields.update({
+                        "status": "failed",
+                        "snapshot_saved_count": 0,
+                        "snapshot_ok": False,
+                        "snapshot_digest": None,
+                        "publish_error": snapshot_error,
+                        "failure_info": failure_info,
+                        "exit_code": exit_code,
+                        "result_payload": payload,
+                        "warnings": warnings,
+                        "finished_at": assets_db._run_timestamp(),
+                    })
+                    assets_db.finish_auction_run(batch_id, **failed_fields)
+            else:
+                fields = dict(run_update)
+                batch_id = fields.pop("batch_id")
+                assets_db.finish_auction_run(batch_id, **fields)
+
+            outcome = AuctionOutcome(
+                payload=payload, exit_code=exit_code, render_names=names,
+                mode="collect", warnings=warnings)
+            outcome.batch = {
+                "batch_id": run["batch_id"], "status": status,
+                "complete": status == "success" and expected_snapshot_ok,
+                "failed_count": len(failed), "empty_count": len(empty),
+                "quote_missing_count": len(quote_missing),
+                "request_key": request_key, "mode": "collect",
+                "snapshot_digest": snapshot_digest,
+            }
+            return outcome
         except Exception as exc:
-            snapshot_error = f"{type(exc).__name__}: {exc}"
-    else:
-        # 不调用 replace：空 payload 不删除既有快照
-        snapshot_skipped = "no_payloads"
-
-    snapshot_ok = (snapshot_error is None
-                   and (snapshot_saved_count > 0 or (not saved and not failed)))
-    ok = not failed and snapshot_error is None and snapshot_ok
-    if saved and not snapshot_ok:
-        warnings.append("⚠️ 竞价原始资产已写入，但快照未产出；请检查 failed/snapshot_error")
-
-    names = _render_names(by_code, persisted, saved)
-    strategy_context = build_strategy_context(
-        trade_date, mode="collect", evaluations=evaluations, names=names,
-        failed=failed, empty=empty, candidate_codes=codes,
-        pool={"source": ctx.get("pool_source"),
-              "fallback_reason": ctx.get("fallback_reason"),
-              "snapshot_date": ctx.get("prep_snapshot_date"),
-              "candidate_codes": len(codes)})
-
-    payload = {
-        "ok": ok,
-        "mode": "collect",
-        "trade_date": trade_date,
-        "source": source,
-        "pool_source": ctx.get("pool_source"),
-        "fallback_reason": ctx.get("fallback_reason"),
-        "prep_snapshot_date": ctx.get("prep_snapshot_date"),
-        "prep_unavailable_reason": ctx.get("prep_unavailable_reason"),
-        "recommended_count": ctx.get("recommended_count", 0),
-        "days_ignored": days_ignored,
-        "lookback_dates": recent_dates,
-        "candidate_codes": len(codes),
-        "saved_count": len(saved),
-        "saved": saved,
-        "empty": empty,
-        "failed": failed,
-        "quote": quote_report,
-        "quote_missing": quote_missing,
-        "asset_read_error": asset_read_error,
-        "scored_count": len(payloads),
-        "snapshot_saved_count": snapshot_saved_count,
-        "snapshot_ok": snapshot_ok,
-        "snapshot_skipped": snapshot_skipped,
-        "snapshot_error": snapshot_error,
-        "snapshots": [summaries[c] for c in sorted(summaries)],
-        "opening_prints": opening_report,
-        "strategy_context": strategy_context,
-    }
-
-    exit_code = 1 if (len(saved) == 0 and (failed or snapshot_error)) else 0
-    return AuctionOutcome(payload=payload, exit_code=exit_code, render_names=names,
-                          mode="collect", warnings=warnings)
+            if exc.__class__.__name__ == "ResourceLockCancelled":
+                _abort_run("cancelled", cancelled=True)
+            _abort_run(f"{type(exc).__name__}: {exc}")
+            raise

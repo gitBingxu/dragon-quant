@@ -134,3 +134,7 @@ python -m dragon_quant review --ui-only               # 仅看结果
 - 新增独立研究口径 `tradable_open_v1`（`evaluate_tradable_open`）：T+1 开盘入场，
   一字板（`high==low`）排除、不顺延；固定 1/3/5 持有期收盘净收益，扣固定成本。
   它只作可成交估算，不替代历史严格公式，也不宣称真实成交。
+
+## 2026-12-25 并发治理
+
+- review 回写（宽松/严格侧表 + 龙头镜像 review 字段）与 scan 龙头写共用 `dragons:<source>:<trade_date>` 锁；写入口失败为结构化 `lock_busy`（非零），不再把 busy 吞成单条 warning；dry-run 只读零锁文件。

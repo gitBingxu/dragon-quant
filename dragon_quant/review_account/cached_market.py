@@ -43,6 +43,20 @@ _ANCHOR_CLOSE_GATE = "15:05"
 _DEFAULT_PROVIDER_NAME = "tdx"
 
 
+def close_gate_stage(moment: datetime) -> str:
+    """上海时点阶段：15:05 前 ``preclose``、之后 ``postclose``。
+
+    anchor 收盘门禁与 Web 自动命名共用同一门限，避免两处阈值漂移。
+    """
+    return "postclose" if moment.strftime("%H:%M") >= _ANCHOR_CLOSE_GATE else "preclose"
+
+
+def auto_cache_name(moment: Optional[datetime] = None) -> str:
+    """Web 自动模式命名缓存名：上海自然日 + 收盘阶段，稳定且只含安全文件名字符。"""
+    now = moment or clock.now(SHANGHAI)
+    return f"webui-{now.strftime('%Y%m%d')}-{close_gate_stage(now)}"
+
+
 def _provider_name(provider) -> str:
     if provider is None:
         return _DEFAULT_PROVIDER_NAME
@@ -88,9 +102,12 @@ class CachedAccountMarket:
     """``MarketData`` 的命名缓存适配器（惰性初始化，不触网直到首次真实访问）。"""
 
     def __init__(self, *, name: str, provider=None, only: bool = False,
-                 cache_root=None) -> None:
+                 cache_root=None, clamp_calendar_end: bool = False) -> None:
         self.name = validate_cache_name(name)
         self.only = bool(only)
+        # 仅 Web 自动模式开启：calendar 的请求 end 晚于固定 anchor 时收敛到
+        # anchor（与普通 Web 按最后快照落库一致）；daily/intraday 仍严格 cutoff。
+        self.clamp_calendar_end = bool(clamp_calendar_end)
         self._provider = provider
         self._store = AccountMarketStore(self.name, cache_root=cache_root,
                                          readonly=self.only)
@@ -234,10 +251,11 @@ class CachedAccountMarket:
                 f"命名缓存 {self.name} 建立失败：无法获取上证指数日K确定截止日"
                 f"（{last_error}）")
         today_hm = now.strftime("%H:%M")
+        post_close = close_gate_stage(now) == "postclose"
         eligible = []
         for bar in fetch.bars:
             bar_day = event_date(bar.timestamp)
-            if bar_day < today or (bar_day == today and today_hm >= _ANCHOR_CLOSE_GATE):
+            if bar_day < today or (bar_day == today and post_close):
                 eligible.append(bar_day)
         if not eligible:
             raise MarketCacheFetchError(
@@ -630,12 +648,15 @@ class CachedAccountMarket:
         self._ensure_metadata(start, _INDEX_CODE, "day", _norm_day(start))
         anchor = self._metadata["anchor_date"]
         start_day, end_day = _norm_day(start), _norm_day(end)
-        if _beyond_anchor(end_day, anchor):
-            raise MarketCacheCutoffError(
-                f"命名缓存 {self.name} 研究行情截止日固定为 {anchor}，"
-                f"请求结束日 {end_day} 晚于截止日（code={_INDEX_CODE} "
-                f"period=day date={end_day}）；请新建缓存名称重新采集")
+        if end_day > anchor and _beyond_anchor(end_day, anchor):
+            if not self.clamp_calendar_end:
+                raise MarketCacheCutoffError(
+                    f"命名缓存 {self.name} 研究行情截止日固定为 {anchor}，"
+                    f"请求结束日 {end_day} 晚于截止日（code={_INDEX_CODE} "
+                    f"period=day date={end_day}）；请新建缓存名称重新采集")
         effective_end = min(end_day, anchor)
+        if self.clamp_calendar_end and start_day > effective_end:
+            raise DataCoverageError("请求区间没有可验证的交易日历，不生成空回测")
         bars = self.daily(_INDEX_CODE, start_day)
         dates = {event_date(bar.timestamp) for bar in bars}
         if not dates:

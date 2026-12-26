@@ -15,6 +15,8 @@ DIST = REPO / "web_ui" / "dist"
 
 TOOLTIP = "在当前回测记录与操盘策略的基础上对增量数据执行回测"
 INCREMENTAL_PATH = "/api/account/runs/incremental"
+MARKET_CACHE_LABEL = "使用个股 K 线缓存"
+MARKET_CACHE_HINT = "优先使用本地日K/5分钟K，缺失时自动补采"
 
 
 def _read(path: Path) -> str:
@@ -96,4 +98,29 @@ def test_dist_is_built_and_carries_incremental_contract():
     assert (DIST / "index.html").is_file()
     js = _dist_js()
     for token in (TOOLTIP, "增量回测中…", INCREMENTAL_PATH):
+        assert token in js, token
+
+
+def test_create_run_modal_has_native_market_cache_checkbox_default_true():
+    modal = _read(FRONTEND / "pages" / "account" / "CreateRunModal.tsx")
+    api = _account_api()
+    assert MARKET_CACHE_LABEL in modal
+    assert MARKET_CACHE_HINT in modal
+    assert 'type="checkbox"' in modal
+    assert "const [useMarketCache, setUseMarketCache] = useState(true);" in modal
+    assert "setUseMarketCache(true);" in modal  # 每次弹窗打开重新初始化 true
+    assert "use_market_cache: useMarketCache" in modal  # 显式传当前布尔值
+    # 提交中禁用 checkbox（与提交按钮同一状态）。
+    checkbox = modal[modal.index('type="checkbox"'):]
+    checkbox = checkbox[:checkbox.index("/>" )]
+    assert "checked={useMarketCache}" in checkbox
+    assert "disabled={submitting}" in checkbox
+    # 位于策略选择/说明之后。
+    assert modal.index("省略选择时消费") < modal.index(MARKET_CACHE_LABEL)
+    assert "use_market_cache?: boolean;" in api
+
+
+def test_dist_is_built_and_carries_market_cache_contract():
+    js = _dist_js()
+    for token in (MARKET_CACHE_LABEL, MARKET_CACHE_HINT, "use_market_cache"):
         assert token in js, token

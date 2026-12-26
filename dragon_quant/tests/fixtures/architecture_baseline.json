@@ -14,6 +14,51 @@
         "sqlite_autoindex_auction_assets_1"
       ]
     },
+    "auction_runs": {
+      "columns": [
+        "id",
+        "batch_id",
+        "trade_date",
+        "source",
+        "mode",
+        "request_key",
+        "request_json",
+        "input_digest",
+        "status",
+        "candidate_codes_json",
+        "candidate_count",
+        "saved_json",
+        "saved_count",
+        "empty_json",
+        "empty_count",
+        "failed_json",
+        "failed_count",
+        "quote_missing_json",
+        "quote_missing_count",
+        "failure_json",
+        "snapshot_saved_count",
+        "snapshot_ok",
+        "snapshot_digest",
+        "publish_error",
+        "empty_pool",
+        "exit_code",
+        "result_mode",
+        "result_payload_json",
+        "render_names_json",
+        "warnings_json",
+        "started_at",
+        "finished_at",
+        "invalidated_at",
+        "invalidated_reason",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "idx_auction_runs_date_status",
+        "idx_auction_runs_request",
+        "sqlite_autoindex_auction_runs_1"
+      ]
+    },
     "auction_snapshots": {
       "columns": [
         "id",
@@ -764,6 +809,162 @@
       ],
       "indexes": [
         "sqlite_autoindex_sector_blacklist_1"
+      ]
+    },
+    "sim_trade_account_state": {
+      "columns": [
+        "account_id",
+        "trade_date",
+        "realized_today",
+        "sold_today",
+        "consecutive_losses",
+        "peak_equity",
+        "cum_inout",
+        "flow_asof",
+        "updated_at"
+      ],
+      "indexes": [
+        "sqlite_autoindex_sim_trade_account_state_1"
+      ]
+    },
+    "sim_trade_day_prep": {
+      "columns": [
+        "account_id",
+        "trade_date",
+        "identity",
+        "ok",
+        "buy_allowed",
+        "result_json",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "sqlite_autoindex_sim_trade_day_prep_1"
+      ]
+    },
+    "sim_trade_fills": {
+      "columns": [
+        "id",
+        "account_id",
+        "order_id",
+        "trade_date",
+        "exec_id",
+        "exec_type",
+        "price",
+        "volume",
+        "amount",
+        "commission",
+        "executed_at",
+        "applied",
+        "raw_json",
+        "created_at"
+      ],
+      "indexes": [
+        "idx_sim_trade_fills_order",
+        "sqlite_autoindex_sim_trade_fills_1"
+      ]
+    },
+    "sim_trade_ledger_positions": {
+      "columns": [
+        "id",
+        "account_id",
+        "code",
+        "name",
+        "qty",
+        "entry_price",
+        "cost",
+        "entry_date",
+        "entry_ts",
+        "highest_price",
+        "highest_return",
+        "last_eval_bar_ts",
+        "late_eval_ts",
+        "took_profit_half",
+        "half_exit_qty",
+        "half_exit_date",
+        "half_exit_price",
+        "strategy_ref_json",
+        "strategy_id",
+        "opened_order_id",
+        "opened_fill_id",
+        "status",
+        "closed_ts",
+        "realized_pnl",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "idx_sim_ledger_pos_account"
+      ]
+    },
+    "sim_trade_orders": {
+      "columns": [
+        "id",
+        "account_id",
+        "trade_date",
+        "decision_ts",
+        "code",
+        "name",
+        "symbol",
+        "side",
+        "leg",
+        "qty",
+        "ref_price",
+        "order_type",
+        "reason_code",
+        "reason_text",
+        "strategy_id",
+        "strategy_ref_json",
+        "status",
+        "local_skip_reason",
+        "cl_ord_id",
+        "client_order_id",
+        "broker_order_id",
+        "submitted_at",
+        "filled_qty",
+        "filled_vwap",
+        "commission",
+        "reject_reason",
+        "raw_json",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "idx_sim_trade_orders_account",
+        "idx_sim_trade_orders_date",
+        "sqlite_autoindex_sim_trade_orders_1"
+      ]
+    },
+    "sim_trade_recovery_audit": {
+      "columns": [
+        "id",
+        "account_id",
+        "order_id",
+        "action",
+        "detail_json",
+        "created_at"
+      ],
+      "indexes": [
+        "idx_sim_recovery_audit_account"
+      ]
+    },
+    "sim_trade_unresolved": {
+      "columns": [
+        "id",
+        "account_id",
+        "issue_key",
+        "kind",
+        "code",
+        "permanent",
+        "status",
+        "detail_json",
+        "created_at",
+        "updated_at",
+        "resolved_at"
+      ],
+      "indexes": [
+        "idx_sim_unresolved_account",
+        "sqlite_autoindex_sim_trade_unresolved_1"
       ]
     },
     "vpa_analysis": {

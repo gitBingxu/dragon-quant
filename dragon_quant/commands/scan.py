@@ -13,17 +13,27 @@ def handle(args, services):
         return
 
     from dragon_quant.scan.orchestrator.main import scan as orchestrate_scan
+    from dragon_quant.commands._shared import is_lock_busy, lock_busy_payload
 
-    orchestrate_scan(
-        top_n=args.top,
-        candidates_n=args.candidates,
-        workers=args.workers,
-        verbose=True,
-        force=args.force,
-        scorers="v2",
-        refresh_provider_cache=args.no_cache,
-        services=services,
-    )
+    try:
+        orchestrate_scan(
+            top_n=args.top,
+            candidates_n=args.candidates,
+            workers=args.workers,
+            verbose=True,
+            force=args.force,
+            scorers="v2",
+            refresh_provider_cache=args.no_cache,
+            services=services,
+        )
+    except Exception as exc:
+        import sys
+        if not is_lock_busy(exc):
+            raise
+        print(json.dumps({"ok": False, "error": str(exc),
+                          **lock_busy_payload(exc)}, ensure_ascii=False),
+              file=sys.stderr)
+        sys.exit(1)
 
 
 def _scan_history(args, source: str = "v2"):

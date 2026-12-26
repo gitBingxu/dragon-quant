@@ -74,6 +74,20 @@ def _clear_dir(path: Path, days: Optional[int] = None):
     return removed
 
 
+def is_lock_busy(exc: BaseException) -> bool:
+    """公共存储门面：判断异常是否为共享资源互斥（命令层只走允许入口）。"""
+    from dragon_quant.infra.storage.lock import LockBusy
+
+    return isinstance(exc, LockBusy)
+
+
+def lock_busy_payload(exc: BaseException) -> dict:
+    """公共存储门面：脱敏的结构化 busy 诊断载荷。"""
+    from dragon_quant.infra.storage.resource_locks import lock_busy_payload as _payload
+
+    return _payload(exc)
+
+
 class StorageManager:
 
     def status(self) -> dict:

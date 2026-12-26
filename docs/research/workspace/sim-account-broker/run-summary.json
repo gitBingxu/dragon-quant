@@ -1,0 +1,31 @@
+{
+  "skill_version": "8.1",
+  "timestamp": "2026-12-23T13:20:00+08:00",
+  "output_type": "full",
+  "stakes": "medium",
+  "orchestration_mode": "single-agent",
+  "used_subagents": false,
+  "used_tension_discovery": false,
+  "used_landscape_scan": false,
+  "used_reverse_search": false,
+  "manual_spotcheck_run": false,
+  "search_count": 8,
+  "fetch_count": 12,
+  "word_count": 5200,
+  "citation_count": 37,
+  "source_count": 37,
+  "evaluation_run": true,
+  "evaluation_verdict": "PASS",
+  "dimension_scores": {
+    "Evidence & grounding": 7.5,
+    "Synthesis quality": 8.5,
+    "Coverage & limitations": 8.5,
+    "Coherence & usability": 8.5,
+    "Calibration & insight": 8.0
+  },
+  "issues": [
+    "券商 QMT 模拟账号 + miniQMT 路径依赖社区/营销来源，未实测",
+    "gmtrade 3.0.6 (2023-10) 仅支持到 cp310，需独立 Python 3.10 sidecar",
+    "聚宽/米筐部分结论为二手来源"
+  ]
+}

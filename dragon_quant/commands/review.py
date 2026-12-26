@@ -46,6 +46,13 @@ def handle(args, services):
     except ValueError as exc:
         print(f"review: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
+    except Exception as exc:
+        from dragon_quant.commands._shared import is_lock_busy
+
+        if is_lock_busy(exc):
+            print(f"review: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        raise
 
     # --ui: 回测后启动 UI
     if args.ui:

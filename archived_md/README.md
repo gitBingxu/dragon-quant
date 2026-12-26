@@ -94,6 +94,7 @@
 
 | 日期 | 主题 | 文件 | 原路径 |
 |------|------|------|--------|
+| 2026-12-24 | sim-trade 自动模拟交易执行链路审查与首日验收 | [2026-12-24-sim-trade-execution-review.md](review_account/2026-12-24-sim-trade-execution-review.md) | — |
 | 2026-10-22 | 清仓后窗口指标 + 买点统计 | [2026-10-22-post-exit-and-entry-reason-stats.md](review_account/2026-10-22-post-exit-and-entry-reason-stats.md) | `docs/solutions/2026-10-22-post-exit-and-entry-reason-stats.md` |
 | 2026-10-22 | 停牌标的处理（缺日K/双零量冻结估值） | [2026-10-22-suspended-stock-handling.md](review_account/2026-10-22-suspended-stock-handling.md) | `docs/solutions/2026-10-22-suspended-stock-handling.md` |
 | 2026-10-22 | 首日止损改造技术方案（D3 首日浮亏减半 `first_day_stop`，默认关） | [2026-10-22-first-day-stoploss-redesign.md](review_account/2026-10-22-first-day-stoploss-redesign.md) | `docs/solutions/2026-10-22-first-day-stoploss-redesign.md` |

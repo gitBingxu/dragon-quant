@@ -72,14 +72,18 @@ JSON 序列化（snake_case 全字段），非有限浮点清洗为 ``null``；�
 算法/口径血缘（默认 ``v2``）。
 """
 
+import hashlib
 import json
 import sqlite3
 import threading
+import uuid
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional, overload
 
 from dragon_quant.infra.assets.schema import (
     BASE_SCHEMA,
+    COORDINATION_SCHEMA,
     _COLUMN_MIGRATIONS,
     _REQUIRED_COLUMNS,
     _WRITE_REQUIRED_COLUMNS,
@@ -203,6 +207,8 @@ def _ensure_schema(conn: sqlite3.Connection, migrate: bool = True):
     # 绝不先对错误库执行 ALTER。合法旧库通过后再补列并做 full 断言。
     _assert_schema_shape(conn, full=False)
     if migrate:
+        # 运行协调表（auction_runs）只在写路径惰性建表，旧库只读命中零 DDL。
+        conn.executescript(COORDINATION_SCHEMA)
         _apply_column_migrations(conn)
         _assert_schema_shape(conn, full=True)
     conn.commit()
@@ -211,6 +217,539 @@ def _ensure_schema(conn: sqlite3.Connection, migrate: bool = True):
 def _dumps(payload) -> str:
     """统一序列化：NaN 早暴露、键序稳定（--recompute 字节级确定性）。"""
     return json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True)
+
+
+def _assets_resource_root(db_path=None):
+    """实际存储根（路径别名/--target-dir/测试目录归一）：assets.db 所在目录。"""
+    if db_path is not None:
+        return Path(db_path).expanduser().parent
+    from dragon_quant.infra.storage import paths as storage_paths
+
+    return Path(storage_paths.DATA_DIR)
+
+
+def _run_timestamp() -> str:
+    from dragon_quant.infra import clock
+
+    return clock.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+
+
+def _prep_lock(trade_date: str, db_path=None):
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    return resource_lock("prep", trade_date, root=_assets_resource_root(db_path))
+
+
+def _prep_input_lock(trade_date: str, db_path=None, *, shared: bool = False):
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    return resource_lock("prep_input", trade_date, shared=shared,
+                         root=_assets_resource_root(db_path))
+
+
+def _request_prep_dependency_dates(request) -> set[str]:
+    """从批次请求 json 提取依赖的 prep 日期（含旧嵌套 prep_lineage 格式）。"""
+    if not isinstance(request, dict):
+        return set()
+    dates: set[str] = set()
+    for key in ("prep_snapshot_date", "prep_dependency_date"):
+        value = request.get(key)
+        if isinstance(value, str) and value:
+            dates.add(value)
+    lineage = request.get("prep_lineage")
+    if isinstance(lineage, dict):
+        for key in ("prep_snapshot_date", "prep_dependency_date"):
+            value = lineage.get(key)
+            if isinstance(value, str) and value:
+                dates.add(value)
+    return dates
+
+
+def invalidate_auction_evidence_for_prep_dates_conn(
+        conn: sqlite3.Connection, prep_dates, *, source: str = "v2",
+        reason: str = "prep_snapshots_deleted", now: Optional[str] = None) -> int:
+    """在调用方既有事务内使依赖被删 prep 日期的竞价批次失效（旧库无表兼容）。
+
+    仅按 request_json 中的 prep_snapshot_date/prep_dependency_date 精确命中，不动
+    非依赖批次；不提交/回滚事务（由调用方保证与 prep_snapshots 删除同事务）。
+    """
+    dates = {str(day) for day in (prep_dates or ()) if day}
+    if not dates:
+        return 0
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auction_runs'"
+    ).fetchone()
+    if not exists:
+        return 0
+    stamp = now or _run_timestamp()
+    rows = conn.execute(
+        "SELECT id, request_json FROM auction_runs "
+        "WHERE source = ? AND invalidated_at IS NULL", (source,),
+    ).fetchall()
+    matched = []
+    for run_id, request_json in rows:
+        request = _json_or_default(request_json, {}) or {}
+        if _request_prep_dependency_dates(request) & dates:
+            matched.append(run_id)
+    for run_id in matched:
+        conn.execute(
+            "UPDATE auction_runs SET invalidated_at = ?, "
+            "invalidated_reason = ?, "
+            "updated_at = datetime('now','localtime') WHERE id = ?",
+            (stamp, reason, run_id),
+        )
+    return len(matched)
+
+
+def _auction_lock(trade_date: str, db_path=None):
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    return resource_lock("auction_v2", trade_date,
+                         root=_assets_resource_root(db_path))
+
+
+def _derived_guard_shared(db_path=None):
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    return resource_lock("derived_guard", "global", shared=True,
+                         root=_assets_resource_root(db_path))
+
+
+def _json_or_default(text, default):
+    if text is None:
+        return default
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return default
+
+
+# ─── auction 批次证据（本地运行协调；不进入同步）────────────────────────────
+
+_AUCTION_RUN_COLUMNS = (
+    "id", "batch_id", "trade_date", "source", "mode", "request_key",
+    "request_json", "input_digest", "status", "candidate_codes_json",
+    "candidate_count", "saved_json", "saved_count", "empty_json",
+    "empty_count", "failed_json", "failed_count", "quote_missing_json",
+    "quote_missing_count", "failure_json", "snapshot_saved_count",
+    "snapshot_ok", "snapshot_digest", "publish_error", "empty_pool",
+    "exit_code", "result_mode", "result_payload_json", "render_names_json",
+    "warnings_json", "started_at", "finished_at", "invalidated_at",
+    "invalidated_reason", "created_at", "updated_at",
+)
+
+
+def _auction_run_row(row) -> dict:
+    data = dict(zip(_AUCTION_RUN_COLUMNS, row))
+    for key in ("request_json", "candidate_codes_json", "saved_json",
+                "empty_json", "failed_json", "quote_missing_json",
+                "failure_json", "result_payload_json", "render_names_json",
+                "warnings_json"):
+        if key in data:
+            raw = data[key]
+            parsed = _json_or_default(raw, None)
+            data[key[:-5] if key.endswith("_json") else key] = parsed
+    data["snapshot_ok"] = bool(data.get("snapshot_ok"))
+    data["empty_pool"] = bool(data.get("empty_pool"))
+    data["invalidated"] = bool(data.get("invalidated_at"))
+    return data
+
+
+def auction_snapshot_digest_for_payloads(payloads: dict) -> str:
+    """规范化竞价快照摘要（用于批次证据与当前快照一致性核验）。"""
+    digest = hashlib.sha256()
+    for code in sorted((payloads or {})):
+        digest.update(str(code).encode("utf-8"))
+        digest.update(b"\t")
+        digest.update(_dumps(payloads[code]).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _current_snapshot_digest_conn(conn: sqlite3.Connection, trade_date: str,
+                                  source: str = "v2") -> Optional[str]:
+    try:
+        rows = conn.execute(
+            "SELECT code, analysis_json FROM auction_snapshots "
+            "WHERE trade_date = ? AND source = ? ORDER BY code",
+            (trade_date, source),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    payloads = {}
+    for code, analysis_json in rows:
+        parsed, error = _load_json(analysis_json, None)
+        if error is not None or not isinstance(parsed, dict):
+            return None
+        payloads[str(code)] = parsed
+    return auction_snapshot_digest_for_payloads(payloads)
+
+
+def current_auction_snapshot_digest(trade_date: str, source: str = "v2", *,
+                                    db_path=None) -> Optional[str]:
+    """只读计算当前库内竞价快照摘要；库/表不存在或 JSON 损坏返回 None。"""
+    conn = _connect_readonly(path=db_path)
+    if conn is None:
+        return None
+    try:
+        return _current_snapshot_digest_conn(conn, trade_date, source)
+    finally:
+        conn.close()
+
+
+def _update_auction_run_conn(conn: sqlite3.Connection, batch_id: str,
+                             fields: dict) -> None:
+    assignments = []
+    params: list = []
+    json_fields = {
+        "candidate_codes": "candidate_codes_json",
+        "saved": "saved_json",
+        "empty": "empty_json",
+        "failed": "failed_json",
+        "quote_missing": "quote_missing_json",
+        "failure_info": "failure_json",
+        "result_payload": "result_payload_json",
+        "render_names": "render_names_json",
+        "warnings": "warnings_json",
+        "request": "request_json",
+    }
+    for key, value in fields.items():
+        column = json_fields.get(key, key)
+        if column not in _AUCTION_RUN_COLUMNS:
+            continue
+        if key in json_fields:
+            value = _dumps(value)
+        assignments.append(f"{column} = ?")
+        params.append(value)
+    if not assignments:
+        return
+    assignments.append("updated_at = datetime('now','localtime')")
+    conn.execute(
+        f"UPDATE auction_runs SET {', '.join(assignments)} WHERE batch_id = ?",
+        (*params, batch_id),
+    )
+
+
+def begin_auction_run(*, trade_date: str, source: str = "v2",
+                      mode: str = "collect", request_key: str,
+                      request: Optional[dict] = None,
+                      input_digest: str = "",
+                      candidate_codes: Optional[list] = None,
+                      started_at: Optional[str] = None,
+                      db_path=None) -> dict:
+    """开启新批次：旧 running 标 interrupted、旧完成证据失效，再插入 running。"""
+    now = started_at or _run_timestamp()
+    batch_id = f"{trade_date}:{source}:{uuid.uuid4().hex}"
+    codes = [str(code) for code in (candidate_codes or [])]
+    with _lock:
+        conn = _connect(path=db_path)
+        try:
+            _ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE auction_runs SET status = 'interrupted', finished_at = ?, "
+                "failure_json = ?, updated_at = datetime('now','localtime') "
+                "WHERE trade_date = ? AND source = ? AND status = 'running'",
+                (now, _dumps({"reason": "process_interrupted"}),
+                 trade_date, source),
+            )
+            conn.execute(
+                "UPDATE auction_runs SET invalidated_at = ?, "
+                "invalidated_reason = 'superseded_by_new_run', "
+                "updated_at = datetime('now','localtime') "
+                "WHERE trade_date = ? AND source = ? AND invalidated_at IS NULL",
+                (now, trade_date, source),
+            )
+            conn.execute(
+                "INSERT INTO auction_runs(batch_id, trade_date, source, mode, "
+                "request_key, request_json, input_digest, status, "
+                "candidate_codes_json, candidate_count, started_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)",
+                (batch_id, trade_date, source, mode, request_key,
+                 _dumps(request or {}), input_digest, _dumps(codes),
+                 len(codes), now),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    return {
+        "batch_id": batch_id, "trade_date": trade_date, "source": source,
+        "mode": mode, "request_key": request_key, "status": "running",
+        "candidate_codes": codes, "candidate_count": len(codes),
+        "started_at": now,
+    }
+
+
+def finish_auction_run(batch_id: str, *, status: str,
+                       candidate_codes=None, saved=None, empty=None,
+                       failed=None, quote_missing=None, failure_info=None,
+                       snapshot_saved_count: Optional[int] = None,
+                       snapshot_ok: Optional[bool] = None,
+                       snapshot_digest: Optional[str] = None,
+                       publish_error: Optional[str] = None,
+                       empty_pool: Optional[bool] = None,
+                       exit_code: Optional[int] = None,
+                       result_mode: Optional[str] = None,
+                       result_payload=None, render_names=None, warnings=None,
+                       input_digest: Optional[str] = None,
+                       finished_at: Optional[str] = None,
+                       db_path=None) -> bool:
+    """更新批次终态（非快照发布路径使用；发布路径与快照同事务）。"""
+    fields: dict = {
+        "status": status,
+        "finished_at": finished_at or _run_timestamp(),
+    }
+    if candidate_codes is not None:
+        fields["candidate_codes"] = list(candidate_codes)
+        fields["candidate_count"] = len(list(candidate_codes))
+    if saved is not None:
+        fields["saved"] = list(saved)
+        fields["saved_count"] = len(list(saved))
+    if empty is not None:
+        fields["empty"] = list(empty)
+        fields["empty_count"] = len(list(empty))
+    if failed is not None:
+        fields["failed"] = list(failed)
+        fields["failed_count"] = len(list(failed))
+    if quote_missing is not None:
+        fields["quote_missing"] = list(quote_missing)
+        fields["quote_missing_count"] = len(list(quote_missing))
+    if failure_info is not None:
+        fields["failure_info"] = failure_info
+    if snapshot_saved_count is not None:
+        fields["snapshot_saved_count"] = int(snapshot_saved_count)
+    if snapshot_ok is not None:
+        fields["snapshot_ok"] = 1 if snapshot_ok else 0
+    if snapshot_digest is not None:
+        fields["snapshot_digest"] = snapshot_digest
+    if publish_error is not None:
+        fields["publish_error"] = publish_error
+    if empty_pool is not None:
+        fields["empty_pool"] = 1 if empty_pool else 0
+    if exit_code is not None:
+        fields["exit_code"] = int(exit_code)
+    if result_mode is not None:
+        fields["result_mode"] = result_mode
+    if result_payload is not None:
+        fields["result_payload"] = result_payload
+    if render_names is not None:
+        fields["render_names"] = render_names
+    if warnings is not None:
+        fields["warnings"] = list(warnings)
+    if input_digest is not None:
+        fields["input_digest"] = input_digest
+    with _lock:
+        conn = _connect(path=db_path)
+        try:
+            _ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            _update_auction_run_conn(conn, batch_id, fields)
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def get_auction_run(batch_id: str, *, readonly: bool = True,
+                    db_path=None) -> Optional[dict]:
+    if readonly:
+        conn = _connect_readonly(path=db_path)
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                f"SELECT {', '.join(_AUCTION_RUN_COLUMNS)} FROM auction_runs "
+                "WHERE batch_id = ?", (batch_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+    else:
+        conn = _connect(create=False, path=db_path)
+        if conn is None:
+            return None
+        try:
+            _ensure_schema(conn, migrate=False)
+            row = conn.execute(
+                f"SELECT {', '.join(_AUCTION_RUN_COLUMNS)} FROM auction_runs "
+                "WHERE batch_id = ?", (batch_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    return _auction_run_row(row) if row else None
+
+
+def latest_auction_run(trade_date: str, source: str = "v2", *,
+                       readonly: bool = True, db_path=None) -> Optional[dict]:
+    """读取某日最新批次（只读默认，零 DDL/零建库；旧库缺表返回 None）。"""
+    if readonly:
+        conn = _connect_readonly(path=db_path)
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                f"SELECT {', '.join(_AUCTION_RUN_COLUMNS)} FROM auction_runs "
+                "WHERE trade_date = ? AND source = ? ORDER BY id DESC LIMIT 1",
+                (trade_date, source),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+    else:
+        conn = _connect(create=False, path=db_path)
+        if conn is None:
+            return None
+        try:
+            _ensure_schema(conn, migrate=False)
+            row = conn.execute(
+                f"SELECT {', '.join(_AUCTION_RUN_COLUMNS)} FROM auction_runs "
+                "WHERE trade_date = ? AND source = ? ORDER BY id DESC LIMIT 1",
+                (trade_date, source),
+            ).fetchone()
+        finally:
+            conn.close()
+    return _auction_run_row(row) if row else None
+
+
+def list_auction_runs(trade_date: Optional[str] = None, *,
+                      source: Optional[str] = None, status: Optional[str] = None,
+                      limit: int = 50, readonly: bool = True,
+                      db_path=None) -> list[dict]:
+    clauses = []
+    params: list = []
+    if trade_date is not None:
+        clauses.append("trade_date = ?")
+        params.append(trade_date)
+    if source is not None:
+        clauses.append("source = ?")
+        params.append(source)
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = (f"SELECT {', '.join(_AUCTION_RUN_COLUMNS)} FROM auction_runs{where} "
+           "ORDER BY id DESC LIMIT ?")
+    params.append(max(1, int(limit)))
+    if readonly:
+        conn = _connect_readonly(path=db_path)
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+    else:
+        conn = _connect(create=False, path=db_path)
+        if conn is None:
+            return []
+        try:
+            _ensure_schema(conn, migrate=False)
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        finally:
+            conn.close()
+    return [_auction_run_row(row) for row in rows]
+
+
+def mark_auction_evidence_invalidated(trade_date: Optional[str] = None, *,
+                                       source: str = "v2",
+                                       reason: str = "invalidated",
+                                       db_path=None,
+                                       include_prep_dependents: bool = False) -> int:
+    """使旧竞价证据失效（重算/强刷/失败/云端恢复）；运行协调表不参与同步。"""
+    now = _run_timestamp()
+    with _lock:
+        conn = _connect(path=db_path)
+        try:
+            _ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            if include_prep_dependents and trade_date:
+                rows = conn.execute(
+                    "SELECT id, trade_date, request_json FROM auction_runs "
+                    "WHERE source = ? AND invalidated_at IS NULL", (source,),
+                ).fetchall()
+                matched = []
+                for run_id, run_date, request_json in rows:
+                    request = _json_or_default(request_json, {}) or {}
+                    if (run_date == trade_date
+                            or (trade_date in _request_prep_dependency_dates(
+                                _json_or_default(request_json, {}) or {}))):
+                        matched.append(run_id)
+                for run_id in matched:
+                    conn.execute(
+                        "UPDATE auction_runs SET invalidated_at = ?, "
+                        "invalidated_reason = ?, "
+                        "updated_at = datetime('now','localtime') WHERE id = ?",
+                        (now, reason, run_id),
+                    )
+                count = len(matched)
+            else:
+                clauses = ["source = ?", "invalidated_at IS NULL"]
+                params: list = [source]
+                if trade_date is not None:
+                    clauses.append("trade_date = ?")
+                    params.append(trade_date)
+                cur = conn.execute(
+                    "UPDATE auction_runs SET invalidated_at = ?, "
+                    "invalidated_reason = ?, "
+                    "updated_at = datetime('now','localtime') WHERE "
+                    + " AND ".join(clauses),
+                    (now, reason, *params),
+                )
+                count = int(cur.rowcount or 0)
+            conn.commit()
+            return count
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def get_current_auction_batch(trade_date: str, *, source: str = "v2",
+                              request_key: Optional[str] = None,
+                              mode: Optional[str] = None,
+                              batch_id: Optional[str] = None,
+                              db_path=None) -> Optional[dict]:
+    """核验某日当前可证明成功的批次；无效/失败/旧库无记录返回 None 或
+    含 ``complete=False`` 的说明。只读、零建库、零锁文件。"""
+    run = latest_auction_run(trade_date, source, readonly=True, db_path=db_path)
+    if run is None:
+        return None
+    run = dict(run)
+    reasons = []
+    if run.get("invalidated_at"):
+        reasons.append("evidence_invalidated")
+    if run.get("status") != "success":
+        reasons.append(f"batch_status_{run.get('status')}")
+    if request_key is not None and run.get("request_key") != request_key:
+        reasons.append("request_mismatch")
+    if mode is not None and run.get("mode") != mode:
+        reasons.append("mode_mismatch")
+    if batch_id is not None and run.get("batch_id") != batch_id:
+        reasons.append("batch_mismatch")
+    digest = current_auction_snapshot_digest(trade_date, source, db_path=db_path)
+    if digest is None:
+        reasons.append("snapshot_unreadable_or_missing")
+    elif run.get("snapshot_digest") and digest != run.get("snapshot_digest"):
+        reasons.append("snapshot_digest_mismatch")
+    if run.get("status") == "success" and run.get("failed_count", 0):
+        reasons.append("batch_has_failures")
+    if run.get("empty_count", 0) or run.get("quote_missing_count", 0):
+        reasons.append("batch_incomplete_symbols")
+    run["complete"] = not reasons
+    run["complete_reasons"] = reasons
+    run["current_snapshot_digest"] = digest
+    return run
 
 
 # ─── prep 资产 / 快照 ──────────────────────────────────────────────────────
@@ -242,40 +781,41 @@ def save_prep_assets(trade_date: str, payloads: dict[str, dict],
     """
     if not payloads and not report:
         return
-    with _lock:
-        conn = _connect()
-        try:
-            _ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            for asset_type, payload in payloads.items():
-                _upsert_prep_asset(conn, trade_date, asset_type, payload)
-            if report:
-                row = conn.execute(
-                    "SELECT payload_json FROM prep_assets "
-                    "WHERE trade_date = ? AND asset_type = 'collection_report'",
-                    (trade_date,),
-                ).fetchone()
-                merged: dict = {}
-                reset = False
-                if row:
-                    try:
-                        old = json.loads(row[0])
-                    except (json.JSONDecodeError, TypeError, ValueError):
-                        old = None
-                    if isinstance(old, dict):
-                        merged = old
-                    else:
-                        reset = True
-                merged.update(report)
-                if reset:
-                    merged["report_reset"] = "malformed"
-                _upsert_prep_asset(conn, trade_date, "collection_report", merged)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    with _prep_lock(trade_date):
+        with _lock:
+            conn = _connect()
+            try:
+                _ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                for asset_type, payload in payloads.items():
+                    _upsert_prep_asset(conn, trade_date, asset_type, payload)
+                if report:
+                    row = conn.execute(
+                        "SELECT payload_json FROM prep_assets "
+                        "WHERE trade_date = ? AND asset_type = 'collection_report'",
+                        (trade_date,),
+                    ).fetchone()
+                    merged: dict = {}
+                    reset = False
+                    if row:
+                        try:
+                            old = json.loads(row[0])
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            old = None
+                        if isinstance(old, dict):
+                            merged = old
+                        else:
+                            reset = True
+                    merged.update(report)
+                    if reset:
+                        merged["report_reset"] = "malformed"
+                    _upsert_prep_asset(conn, trade_date, "collection_report", merged)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
 
 def list_auction_asset_codes_readonly(trade_date: str) -> list[str]:
@@ -488,57 +1028,58 @@ def merge_auction_opening_prints(
 
     day = op._norm_date(trade_date) or str(trade_date)
     incoming = records_by_code if isinstance(records_by_code, dict) else {}
-    with _lock:
-        conn = _connect()
-        try:
-            _ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT payload_json FROM prep_assets "
-                "WHERE trade_date = ? AND asset_type = ?",
-                (day, OPENING_PRINTS_ASSET_TYPE),
-            ).fetchone()
-            existing_payload: dict = {}
-            if row:
-                loaded, error = _load_json(row[0], {})
-                if error is None and isinstance(loaded, dict):
-                    existing_payload = loaded
-            existing_rows = existing_payload.get("rows_by_code")
-            existing_rows = existing_rows if isinstance(existing_rows, dict) else {}
-            merged_rows = dict(existing_rows)
-            conflicts = list(existing_payload.get("conflicts") or [])
-            for code, incoming_record in incoming.items():
-                code_text = str(code)
-                conflict = op.records_conflict(
-                    existing_rows.get(code_text), incoming_record)
-                if conflict is not None:
-                    conflicts.append(conflict)
-                merged = op.merge_records(
-                    existing_rows.get(code_text), incoming_record,
-                    trade_date=day, code=code_text)
-                if merged is not None:
-                    merged_rows[code_text] = merged
-            resolved_as_of = as_of or existing_payload.get("as_of")
-            if not resolved_as_of:
-                stamps = [
-                    str(rec.get("retrieved_at"))
-                    for rec in merged_rows.values()
-                    if isinstance(rec, dict) and rec.get("retrieved_at")
-                ]
-                resolved_as_of = max(stamps) if stamps else day
-            payload = op.build_payload(
-                day, merged_rows, as_of=str(resolved_as_of),
-                diagnostics=diagnostics)
-            if conflicts:
-                payload["conflicts"] = conflicts[-50:]
-            _upsert_prep_asset(conn, day, OPENING_PRINTS_ASSET_TYPE, payload)
-            conn.commit()
-            return payload
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    with _prep_lock(day):
+        with _lock:
+            conn = _connect()
+            try:
+                _ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT payload_json FROM prep_assets "
+                    "WHERE trade_date = ? AND asset_type = ?",
+                    (day, OPENING_PRINTS_ASSET_TYPE),
+                ).fetchone()
+                existing_payload: dict = {}
+                if row:
+                    loaded, error = _load_json(row[0], {})
+                    if error is None and isinstance(loaded, dict):
+                        existing_payload = loaded
+                existing_rows = existing_payload.get("rows_by_code")
+                existing_rows = existing_rows if isinstance(existing_rows, dict) else {}
+                merged_rows = dict(existing_rows)
+                conflicts = list(existing_payload.get("conflicts") or [])
+                for code, incoming_record in incoming.items():
+                    code_text = str(code)
+                    conflict = op.records_conflict(
+                        existing_rows.get(code_text), incoming_record)
+                    if conflict is not None:
+                        conflicts.append(conflict)
+                    merged = op.merge_records(
+                        existing_rows.get(code_text), incoming_record,
+                        trade_date=day, code=code_text)
+                    if merged is not None:
+                        merged_rows[code_text] = merged
+                resolved_as_of = as_of or existing_payload.get("as_of")
+                if not resolved_as_of:
+                    stamps = [
+                        str(rec.get("retrieved_at"))
+                        for rec in merged_rows.values()
+                        if isinstance(rec, dict) and rec.get("retrieved_at")
+                    ]
+                    resolved_as_of = max(stamps) if stamps else day
+                payload = op.build_payload(
+                    day, merged_rows, as_of=str(resolved_as_of),
+                    diagnostics=diagnostics)
+                if conflicts:
+                    payload["conflicts"] = conflicts[-50:]
+                _upsert_prep_asset(conn, day, OPENING_PRINTS_ASSET_TYPE, payload)
+                conn.commit()
+                return payload
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
 
 def get_auction_opening_prints(trade_date: str) -> Optional[dict]:
@@ -607,21 +1148,48 @@ def list_auction_opening_prints(
 
 
 def save_prep_snapshot(trade_date: str, result: dict, source: str = "v2") -> None:
-    """UPSERT 复盘快照（trade_date+source 唯一）。result 为完整复盘结果 dict。"""
-    with _lock:
-        conn = _connect()
-        try:
-            _ensure_schema(conn)
-            conn.execute(
-                "INSERT INTO prep_snapshots(trade_date, source, result_json) VALUES (?, ?, ?) "
-                "ON CONFLICT(trade_date, source) DO UPDATE SET "
-                "result_json=excluded.result_json, "
-                "created_at=datetime('now','localtime')",
-                (trade_date, source, _dumps(result)),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+    """UPSERT 复盘快照（trade_date+source 唯一）。result 为完整复盘结果 dict。
+
+    写入与 purge-derived 共享派生守护互斥；同时持有 prep_input(date) 独占，
+    与消费该日作为 T-1 的 T 日竞价采集/发布互斥。内容变化时在同一事务内使依赖
+    该日 prep 的竞价批次证据失效（首次冻结血缘资产不被改写）。
+    """
+    from dragon_quant.infra.storage.resource_locks import multiple_resource_locks
+
+    with multiple_resource_locks([
+            ("derived_guard", "global", True),
+            ("prep_input", trade_date, False),
+            ("prep", trade_date, False),
+    ], root=_assets_resource_root()):
+        with _lock:
+            conn = _connect()
+            try:
+                _ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT result_json FROM prep_snapshots "
+                    "WHERE trade_date = ? AND source = ?",
+                    (trade_date, source),
+                ).fetchone()
+                changed = (existing is None
+                           or not _same_json(existing[0], result))
+                conn.execute(
+                    "INSERT INTO prep_snapshots(trade_date, source, result_json) VALUES (?, ?, ?) "
+                    "ON CONFLICT(trade_date, source) DO UPDATE SET "
+                    "result_json=excluded.result_json, "
+                    "created_at=datetime('now','localtime')",
+                    (trade_date, source, _dumps(result)),
+                )
+                if changed:
+                    invalidate_auction_evidence_for_prep_dates_conn(
+                        conn, [trade_date], source=source,
+                        reason="prep_snapshot_changed")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
 
 @overload
@@ -755,26 +1323,36 @@ def save_auction_asset(trade_date: str, code: str, name: str,
     行情不可再生：本次 quote=None 时保留该行已有 quote_json（COALESCE），
     避免同日重采的瞬时行情故障抹掉上次成功快照。
     """
-    with _lock:
-        conn = _connect()
-        try:
-            _ensure_schema(conn)   # 写路径：旧库在此补 quote_json 列
-            conn.execute(
-                "INSERT INTO auction_assets(trade_date, code, name, items_json, quote_json) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(trade_date, code) DO UPDATE SET "
-                "name=excluded.name, items_json=excluded.items_json, "
-                "quote_json=COALESCE(excluded.quote_json, auction_assets.quote_json), "
-                "created_at=datetime('now','localtime')",
-                (trade_date, code, name, _dumps(items),
-                 _dumps(quote) if quote is not None else None),
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    with _auction_lock(trade_date):
+        with _lock:
+            conn = _connect()
+            try:
+                _ensure_schema(conn)   # 写路径：旧库在此补 quote_json 列
+                conn.execute(
+                    "INSERT INTO auction_assets(trade_date, code, name, items_json, quote_json) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(trade_date, code) DO UPDATE SET "
+                    "name=excluded.name, items_json=excluded.items_json, "
+                    "quote_json=COALESCE(excluded.quote_json, auction_assets.quote_json), "
+                    "created_at=datetime('now','localtime')",
+                    (trade_date, code, name, _dumps(items),
+                     _dumps(quote) if quote is not None else None),
+                )
+                # 直接改原始资产使已完成的旧批次证据过期（当前 running 保留）。
+                conn.execute(
+                    "UPDATE auction_runs SET invalidated_at = ?, "
+                    "invalidated_reason = 'auction_assets_modified', "
+                    "updated_at = datetime('now','localtime') "
+                    "WHERE trade_date = ? AND source = 'v2' "
+                    "AND status != 'running' AND invalidated_at IS NULL",
+                    (_run_timestamp(), trade_date),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
 
 def get_auction_asset(trade_date: str, code: str) -> Optional[dict]:
@@ -991,37 +1569,58 @@ def get_auction_snapshot(trade_date: str, code: str,
 
 
 def replace_auction_snapshots(trade_date: str, payloads: dict[str, dict],
-                              source: str = "v2") -> int:
+                              source: str = "v2", *,
+                              run_update: Optional[dict] = None,
+                              clear: bool = False) -> int:
     """整日原子替换竞价强度快照，返回写入行数。
 
-    payloads 为空 → no-op（不 DELETE）：避免行情/评分全面失败时清空既有快照。
-    payloads 非空 → 单事务删除该日该 source 旧行 + 批量插入，保证
-    「快照 code 集合 = 本次可评分资产集合」，同日重跑幂等。
+    payloads 为空 → no-op（不 DELETE 既有快照；若带 run_update 仍可只更新批次
+    终态）。payloads 非空 → 单事务删除该日该 source 旧行 + 批量插入 + 可选
+    批次终态更新（发布与证据同一短事务），保证「快照 code 集合 = 本次可评分资产
+    集合」，同日重跑幂等。
     """
-    if not payloads:
+    if not payloads and not run_update and not clear:
         return 0
-    with _lock:
-        conn = _connect()
-        try:
-            _ensure_schema(conn)
-            conn.execute("BEGIN")
-            conn.execute(
-                "DELETE FROM auction_snapshots WHERE trade_date = ? AND source = ?",
-                (trade_date, source),
-            )
-            for code in sorted(payloads):
-                conn.execute(
-                    "INSERT INTO auction_snapshots(trade_date, code, source, analysis_json) "
-                    "VALUES (?, ?, ?, ?)",
-                    (trade_date, code, source, _dumps(payloads[code])),
-                )
-            conn.commit()
-            return len(payloads)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    with _auction_lock(trade_date):
+        with _lock:
+            conn = _connect()
+            try:
+                _ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                if payloads or clear:
+                    conn.execute(
+                        "DELETE FROM auction_snapshots WHERE trade_date = ? AND source = ?",
+                        (trade_date, source),
+                    )
+                if payloads:
+                    for code in sorted(payloads):
+                        conn.execute(
+                            "INSERT INTO auction_snapshots(trade_date, code, source, analysis_json) "
+                            "VALUES (?, ?, ?, ?)",
+                            (trade_date, code, source, _dumps(payloads[code])),
+                        )
+                if run_update:
+                    fields = dict(run_update)
+                    batch_id = fields.pop("batch_id", None)
+                    if batch_id:
+                        _update_auction_run_conn(conn, batch_id, fields)
+                else:
+                    # 无权属批次直接改快照：旧证据一律失效，避免冒充新结果。
+                    conn.execute(
+                        "UPDATE auction_runs SET invalidated_at = ?, "
+                        "invalidated_reason = 'snapshot_replaced_without_batch', "
+                        "updated_at = datetime('now','localtime') "
+                        "WHERE trade_date = ? AND source = ? "
+                        "AND invalidated_at IS NULL",
+                        (_run_timestamp(), trade_date, source),
+                    )
+                conn.commit()
+                return len(payloads)
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
 
 # ─── 云端同步：导出 / 水位 / 恢复（M2） ────────────────────────────────────
@@ -1686,51 +2285,65 @@ def restore_prep_assets(trade_date: str, rows: list[dict], *,
     - 新插入行写入源端 created_at（AC3）；
     - 已存在行：内容相同 skipped、不同未 force conflicts、force 只更新 payload_json，
       **保留本地 created_at**（本地权威）。
+    - 与 purge-derived 共享派生守护互斥；与 prep 当日业务锁协调；提交后使
+      依赖该日 prep 血缘的竞价批次证据失效。
     """
     result = {"restored": 0, "skipped": 0, "conflicts": [], "failed": []}
-    with _lock:
-        conn = _connect(path=db_path)
-        try:
-            _ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            for row in rows:
-                asset_type = row.get("asset_type")
-                payload = row.get("payload")
-                if not asset_type or payload is None:
-                    result["failed"].append({
-                        "key": f"prep:{asset_type}", "reason": "payload 缺失或损坏"})
-                    continue
-                new_text = _dumps(payload)
-                existing = conn.execute(
-                    "SELECT payload_json FROM prep_assets "
-                    "WHERE trade_date = ? AND asset_type = ?",
-                    (trade_date, asset_type),
-                ).fetchone()
-                if existing is None:
-                    conn.execute(
-                        "INSERT INTO prep_assets(trade_date, asset_type, payload_json, created_at) "
-                        "VALUES (?, ?, ?, COALESCE(NULLIF(?, ''), datetime('now','localtime')))",
-                        (trade_date, asset_type, new_text, row.get("created_at") or ""),
-                    )
-                    result["restored"] += 1
-                elif _same_json(existing[0], payload):
-                    result["skipped"] += 1
-                elif not force:
-                    result["conflicts"].append({
-                        "key": f"prep:{asset_type}", "reason": "content differs"})
-                else:
-                    conn.execute(
-                        "UPDATE prep_assets SET payload_json = ? "
+    root = _assets_resource_root(db_path)
+    from dragon_quant.infra.storage.resource_locks import multiple_resource_locks
+
+    with multiple_resource_locks([
+            ("derived_guard", "global", True),
+            ("prep_input", trade_date, False),
+            ("prep", trade_date, False),
+    ], root=root):
+        with _lock:
+            conn = _connect(path=db_path)
+            try:
+                _ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                for row in rows:
+                    asset_type = row.get("asset_type")
+                    payload = row.get("payload")
+                    if not asset_type or payload is None:
+                        result["failed"].append({
+                            "key": f"prep:{asset_type}", "reason": "payload 缺失或损坏"})
+                        continue
+                    new_text = _dumps(payload)
+                    existing = conn.execute(
+                        "SELECT payload_json FROM prep_assets "
                         "WHERE trade_date = ? AND asset_type = ?",
-                        (new_text, trade_date, asset_type),
-                    )
-                    result["restored"] += 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+                        (trade_date, asset_type),
+                    ).fetchone()
+                    if existing is None:
+                        conn.execute(
+                            "INSERT INTO prep_assets(trade_date, asset_type, payload_json, created_at) "
+                            "VALUES (?, ?, ?, COALESCE(NULLIF(?, ''), datetime('now','localtime')))",
+                            (trade_date, asset_type, new_text,
+                             row.get("created_at") or ""),
+                        )
+                        result["restored"] += 1
+                    elif _same_json(existing[0], payload):
+                        result["skipped"] += 1
+                    elif not force:
+                        result["conflicts"].append({
+                            "key": f"prep:{asset_type}", "reason": "content differs"})
+                    else:
+                        conn.execute(
+                            "UPDATE prep_assets SET payload_json = ? "
+                            "WHERE trade_date = ? AND asset_type = ?",
+                            (new_text, trade_date, asset_type),
+                        )
+                        result["restored"] += 1
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        mark_auction_evidence_invalidated(
+            trade_date, reason="prep_assets_restored", db_path=db_path,
+            include_prep_dependents=True)
     return result
 
 
@@ -1740,59 +2353,63 @@ def restore_auction_assets(trade_date: str, rows: list[dict], *,
 
     quote 合并语义与写入侧一致：``quote_json = COALESCE(远端, 本地)``，
     远端 quote 为 None 时即使 force 也不得抹掉本地不可再生行情。
+    恢复后使该日既有竞价批次证据失效。
     """
     result = {"restored": 0, "skipped": 0, "conflicts": [], "failed": []}
-    with _lock:
-        conn = _connect(path=db_path)
-        try:
-            _ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            for row in rows:
-                code = row.get("code")
-                items = row.get("items")
-                if not code or items is None:
-                    result["failed"].append({
-                        "key": f"auction:{code}", "reason": "items 缺失或损坏"})
-                    continue
-                name = row.get("name") or ""
-                quote = row.get("quote")
-                quote_text = _dumps(quote) if quote is not None else None
-                existing = conn.execute(
-                    "SELECT name, items_json, quote_json FROM auction_assets "
-                    "WHERE trade_date = ? AND code = ?",
-                    (trade_date, code),
-                ).fetchone()
-                if existing is None:
-                    conn.execute(
-                        "INSERT INTO auction_assets(trade_date, code, name, items_json, quote_json, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), datetime('now','localtime')))",
-                        (trade_date, code, name, _dumps(items), quote_text,
-                         row.get("created_at") or ""),
-                    )
-                    result["restored"] += 1
-                    continue
-                same = (
-                    (existing[0] or "") == name
-                    and _same_json(existing[1], items)
-                    and _same_json(existing[2], quote)
-                )
-                if same:
-                    result["skipped"] += 1
-                elif not force:
-                    result["conflicts"].append({
-                        "key": f"auction:{code}", "reason": "content differs"})
-                else:
-                    conn.execute(
-                        "UPDATE auction_assets SET name = ?, items_json = ?, "
-                        "quote_json = COALESCE(?, quote_json) "
+    with _auction_lock(trade_date, db_path=db_path):
+        with _lock:
+            conn = _connect(path=db_path)
+            try:
+                _ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                for row in rows:
+                    code = row.get("code")
+                    items = row.get("items")
+                    if not code or items is None:
+                        result["failed"].append({
+                            "key": f"auction:{code}", "reason": "items 缺失或损坏"})
+                        continue
+                    name = row.get("name") or ""
+                    quote = row.get("quote")
+                    quote_text = _dumps(quote) if quote is not None else None
+                    existing = conn.execute(
+                        "SELECT name, items_json, quote_json FROM auction_assets "
                         "WHERE trade_date = ? AND code = ?",
-                        (name, _dumps(items), quote_text, trade_date, code),
+                        (trade_date, code),
+                    ).fetchone()
+                    if existing is None:
+                        conn.execute(
+                            "INSERT INTO auction_assets(trade_date, code, name, items_json, quote_json, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), datetime('now','localtime')))",
+                            (trade_date, code, name, _dumps(items), quote_text,
+                             row.get("created_at") or ""),
+                        )
+                        result["restored"] += 1
+                        continue
+                    same = (
+                        (existing[0] or "") == name
+                        and _same_json(existing[1], items)
+                        and _same_json(existing[2], quote)
                     )
-                    result["restored"] += 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+                    if same:
+                        result["skipped"] += 1
+                    elif not force:
+                        result["conflicts"].append({
+                            "key": f"auction:{code}", "reason": "content differs"})
+                    else:
+                        conn.execute(
+                            "UPDATE auction_assets SET name = ?, items_json = ?, "
+                            "quote_json = COALESCE(?, quote_json) "
+                            "WHERE trade_date = ? AND code = ?",
+                            (name, _dumps(items), quote_text, trade_date, code),
+                        )
+                        result["restored"] += 1
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        mark_auction_evidence_invalidated(
+            trade_date, reason="auction_assets_restored", db_path=db_path)
     return result

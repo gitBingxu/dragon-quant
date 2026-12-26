@@ -12,10 +12,10 @@ export function PageHeader({
   actions?: ReactNode;
 }) {
   return (
-    <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
+    <div className="page-header mb-3 flex flex-wrap items-end justify-between gap-2 sm:mb-5 sm:gap-4">
       <div className="min-w-0">
         {eyebrow ? (
-          <div className="mb-1.5 font-mono text-caption font-semibold uppercase tracking-[0.18em] text-brand">
+          <div className="mb-1.5 hidden font-mono text-caption font-semibold uppercase tracking-[0.18em] text-brand sm:block">
             {eyebrow}
           </div>
         ) : null}

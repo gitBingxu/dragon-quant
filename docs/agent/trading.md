@@ -112,6 +112,15 @@ python -m dragon_quant sell --force
 - `review-account --json` 是兼容回执：只新增 JSON 输出（`run_id` + 区间/汇总），人读默认格式不变。Agent 必须先取真实 `run_id`，再用 `research account --run-id` 读回；禁止猜“最新批次就是本次”。
 - 对照实验的共享用例在 `dragon_quant/research/experiments.py`：Web 与 CLI 共用冻结期初/上游、未知 sell-rule 参数错误、进程内锁 + `locks/account_experiment.lock` 进程级互斥与异常释放；`list/show` 只读且不建锁文件。`no_change` / `insufficient_evidence` 不是改进。
 
+## 双中心 Web UI 与操盘四视图（2026-12-26）
+
+- `/account` 操盘策略中心重新组织为四页签：表现概览（四指标 + 同起点基准/回撤图 + 回撤修复区间 + 月度收益/贡献/覆盖）、盈亏诊断（买卖点/持有天数/个股分组 + 原始持仓/交割下钻）、交易明细（日期/股票/原因筛选与来源清除）、对比与实验（手选历史批次并列对比 + 分期实验报告）。
+- 深链保存 `run_id`/`view`/`compare`/筛选参数；失效批次明确提示而不静默切换，同 ID 增量成功后强制重取详情。
+- 回撤区间按历史前高到谷底的最大回撤定位（非全期最低权益），与原始 `snapshot.drawdown`/`run.max_drawdown` 同源，继承 `start_peak_equity` 时缺区间外前高日期不猜测；0 回撤明确标「本段无回撤」不虚构事件；月度收益首月用期初权益、后续用上月末，标实际日期范围。
+- 相对上证收益差按双方首末同日收盘收益率相减（百分点），缺首/尾指数不展示；权益基准按首日收盘归一为同起点灰色虚线，与全期初始累计收益分开。账户主线稳定蓝色，回撤为独立面积图，涨跌数字仍红涨绿跌。夏普按相邻日权益收益/样本标准差/252 日/零无风险利率，零波动或样本不足不可算；`summary.sharpe=null` 不回退本地重算。
+- 贡献口径统一识别 `precise`/`period_pnl`；对账失败、`period_complete=false`、缺金额或 `not_provided` 不输出精确排名。分组金额只用已平仓 `realized_pnl`，不混入 `period_pnl`；交割按持仓期间配对，无法可靠归属时仅展示原始持仓。
+- 实验报告分开验证期/测试期/压力期；缺测试不与验证期回填；缺阶段变体保留原始原因（不足/门禁失败/与基线相同）；旧报告单列历史口径。用户策略不展示无效内建卖出规则优化。
+
 ## workspace 策略接入（2026-11-11）
 
 - `buy` / `sell` / `review-account` 新增 `--workspace`、`--strategy`；`review-account` 另在 Web 表单与 `/api/account/runs` 接受 `strategy_id`。

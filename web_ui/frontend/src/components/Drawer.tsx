@@ -39,7 +39,7 @@ export function Drawer({
         onClick={onClose}
       />
       <aside
-        className="absolute inset-y-0 right-0 flex w-full max-w-[620px] flex-col border-l border-hairline bg-panel"
+        className="absolute inset-y-0 right-0 flex w-full max-w-[min(620px,100vw)] flex-col border-l border-hairline bg-panel"
         style={{ boxShadow: "var(--shadow-overlay)" }}
       >
         <header className="flex items-start justify-between gap-4 border-b border-hairline px-5 py-4">

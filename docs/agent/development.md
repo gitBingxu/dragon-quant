@@ -89,8 +89,8 @@
 
 ## 研究入口与 dashboard 只读启动（2026-11-05）
 
-- 次级导航入口统一叫「扫描研究」（`/research`）；导航里的「研究 / 诊断」灰字伪入口已删除。
-  研究页用中文说明通过 / 否决、评分 / rank、首次 / 重复入榜对 scan 质量的反馈。
+- 次级入口收入顶栏「研究工具」菜单：`/scans`、`/research`（页面标题保留扫描研究，导航名筛选诊断）、`/prep`、`/auction`、`/factors`；操盘相关 `/strategies` `/bs` 放入「操盘工具」。
+  研究页用中文说明通过 / 否决、评分 / rank、首次 / 重复入榜对 scan 质量的反馈；选股策略中心首屏也复用该诊断的分组汇总与 1/3/5 窗口视图（不借用最终榜单冒充分组逐股名单）。
 - Web 新增 `routers/research.py`：`GET /api/research/scan-quality`（只读原始扫描候选 +
   本地 `stock_daily`）与 `POST /api/account/experiments`（用户显式 `confirm=true` 才运行，
   冻结 run 的期间/资金/策略/上游母集，复用 `AccountSimulator`；本地行情缺失返回
@@ -110,7 +110,12 @@
 - `doctor` 增加实际发现路径/版本来源（manifest vs frontmatter）、同名候选路径提示
   （不推断宿主实际加载）与 CLI 叶子能力探测。
 
-## 实验输入冻结与单飞（2026-11-05 返工，R1/R2）
+## 双中心 Web UI 与前端校验（2026-12-26）
+
+- 顶栏固定两个同级入口：「选股策略」`/` 与「操盘策略」`/account`，手机同样并排一键互切；`/scans` `/research` `/prep` `/auction` `/factors` 收入「研究工具」菜单，`/strategies` `/bs` 收入「操盘工具」（手机并入「研究工具」菜单），旧深链全部保留。
+- 选股策略中心：默认近 60 天并以入选日为轴；扫描质量独立请求与错误态，按 1/3/5 日各自 `by_horizon` 的有效样本/净收益均值/正收益率/相对全候选均值差展示，主窗口额外指标只在 3 日窗口展示，非主窗口不混入主窗口机会指标；整体 3 日不足时 1 日有效数据仍可见；缺否决候选的覆盖缺口与有否决样本分场景展示。最终入榜默认严格口径，成熟样本独立分母，命中条件对齐后端（收益 > 0 且峰值前不利波动 > −5），趋势展示命中率/分母/平均最大潜在涨幅/峰值前不利波动，部分样本与待重算分开，保留严格/宽松切换、周/月趋势到榜单筛选、增量回测入口与 `/scans` 详情跳转；标题随严格/宽松口径切换。
+- 操盘策略中心：策略名标题 + 批次/版本/区间/质量元数据（冻结参数可展开，手机折叠收起）；`view` / `run_id` / `compare` / 交易明细筛选写入 URL，刷新与前进后退保持目标批次，显式失效 `run_id`/`compare` 明确提示不静默替换；跨中心同期跳转携带安全视图/筛选/对比参数并原样返回。四指标（累计收益、最大回撤、年化夏普、相对上证收益差）、同起点/仅权益图切换（蓝线账户、灰虚线按首日收盘归一基准、独立回撤面积图）、回撤/修复区间、月度收益、贡献集中度、分组诊断与原始持仓/交割下钻、历史批次对比、分验证/测试/压力实验报告。相对上证收益差按双方首末同日收盘收益率相减（百分点），与全期初始累计收益区分；缺首/尾指数不输出差额。局部/辅助请求失败保留成功内容并提供重试；历史批次列表按需取全（支持 >20 批次旧深链）。
+- 纯计算零 React 依赖：`web_ui/frontend/src/lib/{accountCompute,scanCompute,experimentView}.ts`；Node 纯计算回归 `web_ui/frontend/tests/dual_center_logic.test.mjs`（`node --experimental-strip-types --test ...`）覆盖统计口径阈值/分母、回撤与基准归一、贡献/对账门槛、交割配对与对比条件。隔离 Playwright 交互/截图脚本为 `dragon_quant/tests/e2e/fixtures/dual_center_ui_check.py`（临时 HOME/DQ_DATA_DIR + 动态日期 mock，复用后端 `summarize_review_rows` 与真实 run_meta `strategy_ref`，不触网/真实库），覆盖 390/768/1280/1440（含 390 首屏四指标与实际绘图区坐标）、明暗主题、空态、深链恢复、同 ID 增量重取、分组/回撤下钻、局部失败重试、跨中心状态恢复、超 20 批次与提示框/弹窗不裁切。专用源码/dist 契约测试 `dragon_quant/tests/test_web_frontend_dual_center.py`；改前端后仍必须 `npm --prefix web_ui/frontend run build` 同步 `web_ui/dist`。
 
 - `POST /api/account/experiments` 运行前先冻结：prep 快照、龙头池、竞价行、情绪、因子模型
   版本与本地行情内容，计算 `content_sha256`；variant 只消费冻结输入，不再读活动仓储。

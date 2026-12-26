@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 export function Section({
   title,
   description,
+  descriptionClassName = "",
   right,
   children,
   className = "",
@@ -10,6 +11,7 @@ export function Section({
 }: {
   title?: ReactNode;
   description?: ReactNode;
+  descriptionClassName?: string;
   right?: ReactNode;
   children: ReactNode;
   className?: string;
@@ -22,7 +24,9 @@ export function Section({
         <header className="panel-head">
           <div className="min-w-0">
             {title ? <h2 className="panel-title">{title}</h2> : null}
-            {description ? <p className="panel-desc">{description}</p> : null}
+            {description ? (
+              <p className={`panel-desc ${descriptionClassName}`}>{description}</p>
+            ) : null}
           </div>
           {right ? <div className="flex shrink-0 items-center gap-2">{right}</div> : null}
         </header>

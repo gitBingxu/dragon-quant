@@ -1,6 +1,13 @@
 import type { AccountRun, AccountSnapshot, AccountSummary } from "../../api/account";
 import { StatCard } from "../../components/StatCard";
-import { fmtMoney, fmtPct, pnlClass, pnlStatTone } from "../../lib/format";
+import {
+  fmtDataQuality,
+  fmtMoney,
+  fmtPct,
+  fmtStrategyName,
+  pnlClass,
+  pnlStatTone,
+} from "../../lib/format";
 
 function metaText(run: AccountRun | null, key: string): string | null {
   const meta = run?.run_meta || {};
@@ -11,12 +18,19 @@ function metaText(run: AccountRun | null, key: string): string | null {
   return String(value);
 }
 
-/** 本段归因口径的中文说明：unknown 必须明确展示，绝不填 0 冒充精确。 */
+/** 本段归因口径的中文说明：unknown/not_provided 必须明确展示，绝不填 0 冒充精确。 */
 function contributionBasisLabel(
-  basis: "period_pnl" | "legacy_approximation" | "unknown" | undefined
+  basis:
+    | "precise"
+    | "period_pnl"
+    | "legacy_approximation"
+    | "unknown"
+    | "not_provided"
+    | undefined
 ): string {
-  if (basis === "period_pnl") return "期初盯市价值（精确）";
+  if (basis === "precise" || basis === "period_pnl") return "期初盯市价值（精确）";
   if (basis === "legacy_approximation") return "旧数据近似（不可精确归因）";
+  if (basis === "not_provided") return "未提供本段归因口径";
   return "未知（旧数据缺期初估值 / 盯市价）";
 }
 
@@ -36,11 +50,14 @@ export function AccountStats({
     metrics?.closed_count != null && metrics?.win_rate != null
       ? `${metrics.wins}÷${metrics.closed_count} 已平仓`
       : `${run?.trade_count ?? 0} 笔交割`;
-  const dataQuality = metrics?.data_quality
-    ?? metaText(run, "data_quality") ?? "unknown";
+  const dataQualityRaw =
+    metrics?.data_quality ?? metaText(run, "data_quality") ?? "";
+  const dataQuality = fmtDataQuality(dataQualityRaw);
   const startEquity = metrics?.start_equity ?? run?.start_equity ?? run?.initial_cash;
   const fallbackDays = metaText(run, "fallback_days");
   const degraded = metaText(run, "priority_degraded");
+  const expectancyBasis = contributionBasisLabel(metrics?.contribution_basis);
+  const largestLoss = metrics?.largest_loss_amount ?? null;
 
   return (
     <div className="grid gap-3">
@@ -96,37 +113,56 @@ export function AccountStats({
         />
         <StatCard
           label="净盈亏比（金额）"
-          value={metrics?.net_profit_ratio != null ? metrics.net_profit_ratio.toFixed(2) : "—"}
-          sub="样本全赢/全亏时为不可计算"
+          value={
+            metrics
+              ? metrics.net_profit_ratio != null
+                ? metrics.net_profit_ratio.toFixed(2)
+                : "不可算"
+              : "—"
+          }
+          sub="全赢/全亏或未知时为不可计算"
         />
         <StatCard
-          label="期望整笔收益"
+          label="本段已知批次平均盈亏"
           value={fmtMoney(metrics?.expectancy_amount ?? null)}
-          sub={
-            metrics?.contribution_basis === "period_pnl"
-              ? "精确金额"
-              : metrics?.contribution_basis === "unknown"
-                ? "未知（旧数据，不填 0）"
-                : "旧数据近似"
-          }
+          sub={`含未平仓/部分卖出；${expectancyBasis}`}
         />
         <StatCard label="费用合计" value={fmtMoney(metrics?.fees ?? null)} />
         <StatCard
-          label="最大单笔亏损"
-          value={fmtMoney(metrics?.largest_loss_amount ?? null)}
-          tone={pnlStatTone(metrics?.largest_loss_amount ?? null)}
+          label={
+            largestLoss != null && largestLoss >= 0
+              ? "最小批次盈亏（非亏损）"
+              : "最大单笔亏损"
+          }
+          value={fmtMoney(largestLoss)}
+          tone={pnlStatTone(largestLoss)}
+          sub={
+            largestLoss == null
+              ? "本段金额缺失，不判亏损"
+              : largestLoss < 0
+                ? "本段已知批次中最负金额"
+                : "最小金额非负，不称最大亏损"
+          }
         />
         <StatCard
           label="Sharpe"
-          value={metrics?.sharpe != null ? metrics.sharpe.toFixed(2) : "—"}
-          sub="日频年化，样本 < 2 不可计算"
+          value={
+            metrics
+              ? metrics.sharpe != null
+                ? metrics.sharpe.toFixed(2)
+                : "不可算"
+              : "—"
+          }
+          sub="日频年化；样本 < 2 或零波动不可算"
         />
       </div>
 
       <div className="rounded-lg border border-hairline px-3.5 py-2.5 text-caption text-ink-2">
         <div className="flex flex-wrap gap-x-4 gap-y-1">
-          <span>数据质量：<span className="font-mono">{dataQuality}</span></span>
-          <span>策略：{run?.strategy_name ?? "—"}</span>
+          <span title={dataQualityRaw || undefined}>数据质量：{dataQuality}</span>
+          <span title={run?.strategy_name ?? undefined}>
+            策略：{fmtStrategyName(run?.strategy_name)}
+          </span>
           {fallbackDays ? <span>候选池回退：{fallbackDays} 天</span> : null}
           {metaText(run, "ranking_mode") ? (
             <span>排序：{metaText(run, "ranking_mode")}</span>

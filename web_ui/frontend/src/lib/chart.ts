@@ -3,7 +3,7 @@ import type { AccountBenchmarkPoint, AccountSnapshot } from "../api/account";
 // 图表几何纯函数（零 React 依赖）。上下两块共享 x 轴：
 // 上：总权益 vs 上证；下：回撤（绿）。绝不做双 y 轴。
 
-export const CHART_HEIGHT = 356;
+export const CHART_HEIGHT = 300;
 export const MIN_CHART_WIDTH = 420;
 
 export interface PaneRect {
@@ -32,9 +32,12 @@ export interface ChartPoint {
   x: number;
   equityY: number;
   benchmarkY: number | null;
-  drawdownY: number;
+  drawdownY: number | null;
   data: AccountSnapshot;
   benchmark: AccountBenchmarkPoint | null;
+  /** 同一首个快照权益起算的账户累计收益；仅用于与归一基准同起点对比。 */
+  sameStartReturnPct: number | null;
+  relativeToBenchmarkPct: number | null;
 }
 
 export interface BuiltChart {
@@ -57,8 +60,8 @@ export function chartGeometry(containerWidth: number): ChartGeometry {
   return {
     width,
     height: CHART_HEIGHT,
-    equity: { left: 10, right, top: 14, bottom: 230 },
-    drawdown: { left: 10, right, top: 272, bottom: 328 },
+    equity: { left: 10, right, top: 12, bottom: 188 },
+    drawdown: { left: 10, right, top: 226, bottom: 270 },
   };
 }
 
@@ -90,26 +93,49 @@ export function buildEquityChart(
   const eqMin = eqMinRaw - eqSpan * 0.12;
   const eqMax = eqMaxRaw + eqSpan * 0.12;
 
-  const drawdownValues = points.map((p) => Math.min(p.data.drawdown ?? 0, 0));
+  const drawdownValues = points
+    .map((p) => finiteNumber(p.data.drawdown))
+    .filter((value): value is number => value != null)
+    .map((value) => Math.min(value, 0));
   const ddMin = Math.min(...drawdownValues, -0.5);
   const ddMax = 0;
 
-  const chartPoints: ChartPoint[] = points.map((p) => ({
-    index: p.index,
-    x: xFor(p.index),
-    equityY: scale(p.data.total_equity, eqMin, eqMax, geom.equity),
-    benchmarkY: p.benchmark
-      ? scale(p.benchmark.total_equity, eqMin, eqMax, geom.equity)
-      : null,
-    drawdownY: scale(p.data.drawdown ?? 0, ddMin, ddMax, geom.drawdown),
-    data: p.data,
-    benchmark: p.benchmark,
-  }));
+  const firstEquity = finiteNumber(points[0]?.data.total_equity);
+  const chartPoints: ChartPoint[] = points.map((p) => {
+    const ddRaw = finiteNumber(p.data.drawdown);
+    const equityRaw = finiteNumber(p.data.total_equity);
+    const sameStartReturnPct =
+      firstEquity != null && firstEquity > 0 && equityRaw != null
+        ? (equityRaw / firstEquity - 1) * 100
+        : null;
+    const benchCum = finiteNumber(p.benchmark?.cumulative_return);
+    return {
+      index: p.index,
+      x: xFor(p.index),
+      equityY: scale(p.data.total_equity, eqMin, eqMax, geom.equity),
+      benchmarkY: p.benchmark
+        ? scale(p.benchmark.total_equity, eqMin, eqMax, geom.equity)
+        : null,
+      drawdownY:
+        ddRaw == null ? null : scale(Math.min(ddRaw, 0), ddMin, ddMax, geom.drawdown),
+      data: p.data,
+      benchmark: p.benchmark,
+      sameStartReturnPct,
+      relativeToBenchmarkPct:
+        sameStartReturnPct != null && benchCum != null
+          ? sameStartReturnPct - benchCum
+          : null,
+    };
+  });
+  const drawdownPoints = chartPoints.filter(
+    (point): point is ChartPoint & { drawdownY: number } =>
+      point.drawdownY != null
+  );
 
   return {
     points: chartPoints,
     equityPath: linePath(chartPoints, "equityY"),
-    // 逐日方向分段：涨红、跌绿、持平中性（通达信/同花顺分时惯例）。
+    // 保留分段数据供兼容；图表默认主线按稳定蓝色绘制（涨跌数字仍红涨绿跌）。
     equitySegments: chartPoints.slice(1).map((point, index) => {
       const previous = chartPoints[index];
       const delta = point.data.total_equity - previous.data.total_equity;
@@ -123,8 +149,12 @@ export function buildEquityChart(
     }),
     benchmarkPath: optionalLinePath(chartPoints, "benchmarkY"),
     equityArea: areaPath(chartPoints, "equityY", geom.equity.bottom),
-    drawdownPath: linePath(chartPoints, "drawdownY"),
-    drawdownArea: areaPath(chartPoints, "drawdownY", geom.drawdown.top),
+    drawdownPath: drawdownPoints.length
+      ? linePath(drawdownPoints, "drawdownY")
+      : "",
+    drawdownArea: drawdownPoints.length
+      ? areaPath(drawdownPoints, "drawdownY", geom.drawdown.top)
+      : "",
     equityTicks: ticks(eqMin, eqMax, 4).map((value) => ({
       value,
       y: scale(value, eqMin, eqMax, geom.equity),
@@ -138,6 +168,12 @@ export function buildEquityChart(
   };
 }
 
+function finiteNumber(value: unknown): number | null {
+  if (value == null || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
 export function scale(
   value: number,
   min: number,
@@ -148,16 +184,23 @@ export function scale(
   return rect.bottom - ((value - min) / span) * (rect.bottom - rect.top);
 }
 
-export function linePath(points: ChartPoint[], key: "equityY" | "drawdownY"): string {
+export function linePath(
+  points: Array<ChartPoint | (ChartPoint & { drawdownY: number })>,
+  key: "equityY" | "drawdownY"
+): string {
   if (!points.length) return "";
   return points
-    .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p[key].toFixed(1)}`)
+    .map((p, i) => {
+      const raw = p[key];
+      const y = raw == null ? 0 : raw;
+      return `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${y.toFixed(1)}`;
+    })
     .join(" ");
 }
 
 export function optionalLinePath(
   points: ChartPoint[],
-  key: "benchmarkY"
+  key: "benchmarkY" | "drawdownY"
 ): string {
   let path = "";
   let open = false;

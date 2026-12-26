@@ -263,11 +263,20 @@
 
   .panel-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px 16px;
     padding: 14px 18px;
     border-bottom: 1px solid var(--color-hairline);
+  }
+  .panel-head > * {
+    min-width: 0;
+  }
+
+  .panel-head .panel-title,
+  .section-title {
+    margin: 0;
   }
 
   .panel-title {
@@ -432,6 +441,11 @@
     border-collapse: separate;
     border-spacing: 0;
     font-size: var(--text-body);
+  }
+  .dt.compact td,
+  .dt.compact th {
+    padding-left: 8px;
+    padding-right: 8px;
   }
   .dt th {
     position: sticky;
@@ -605,5 +619,384 @@
     border: 1px solid var(--color-danger-line);
     background: var(--color-danger-soft);
     color: var(--color-danger-text);
+  }
+
+  /* 双中心顶栏与导航菜单 */
+  .app-header {
+    min-height: 52px;
+    flex-wrap: nowrap;
+  }
+  .nav-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    padding: 6px 10px;
+    color: var(--color-ink-2);
+    font-family: inherit;
+    font-size: var(--text-body);
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background 140ms ease,
+      color 140ms ease;
+  }
+  .nav-btn:hover {
+    background: var(--color-hover);
+    color: var(--color-ink);
+  }
+  .nav-primary {
+    font-weight: 600;
+  }
+  .nav-btn-active {
+    background: var(--color-brand-soft);
+    color: var(--color-brand-bright);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--color-brand) 35%, transparent);
+  }
+  .nav-menu {
+    position: absolute;
+    left: 0;
+    top: calc(100% + 6px);
+    z-index: 50;
+    display: grid;
+    gap: 2px;
+    min-width: 190px;
+    max-width: min(280px, calc(100vw - 1.5rem));
+    padding: 6px;
+    border: 1px solid var(--color-hairline);
+    border-radius: 10px;
+    background: var(--color-panel-2);
+    box-shadow: var(--shadow-overlay);
+  }
+  .nav-menu-item {
+    align-items: center;
+    gap: 8px;
+    border-radius: 7px;
+    padding: 8px 10px;
+    color: var(--color-ink-2);
+    font-size: var(--text-body);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .nav-menu-item:hover {
+    background: var(--color-hover);
+    color: var(--color-ink);
+  }
+  .nav-menu-item-active {
+    background: var(--color-brand-soft);
+    color: var(--color-brand-bright);
+  }
+
+  /* 指标条：安静、细分隔线、紧凑数字 */
+  .metric-strip {
+    display: grid;
+    overflow: hidden;
+    border: 1px solid var(--color-hairline);
+    border-radius: 12px;
+    background: var(--color-panel);
+  }
+  .metric-cell {
+    display: block;
+    min-width: 0;
+    padding: 12px 14px;
+    border-right: 1px solid var(--color-hairline);
+    border-bottom: 1px solid var(--color-hairline);
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    font-family: inherit;
+  }
+  .metric-cell:focus-visible {
+    outline: 2px solid var(--color-brand);
+    outline-offset: -2px;
+  }
+  .metric-cell-button {
+    cursor: pointer;
+    transition: background 140ms ease;
+  }
+  .metric-cell-button:hover {
+    background: var(--color-hover);
+  }
+  .metric-label {
+    color: var(--color-ink-2);
+    font-size: var(--text-caption);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+  .metric-value {
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--text-metric);
+    font-weight: 600;
+    line-height: 1.25;
+  }
+  .metric-sub {
+    margin-top: 4px;
+    color: var(--color-ink-3);
+    font-size: var(--text-caption);
+    line-height: 1.35;
+  }
+
+  /* 页签 */
+  .tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    max-width: 100%;
+    overflow-x: auto;
+    gap: 2px;
+  }
+  .tab {
+    flex-shrink: 0;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 6px 6px 0 0;
+    background: transparent;
+    padding: 8px 12px;
+    color: var(--color-ink-2);
+    font-family: inherit;
+    font-size: var(--text-body);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .tab:hover {
+    background: var(--color-hover);
+    color: var(--color-ink);
+  }
+  .tab[data-active="true"] {
+    border-bottom-color: var(--color-brand);
+    color: var(--color-brand-bright);
+    font-weight: 600;
+  }
+
+  /* 分组条形对照 */
+  .group-chart {
+    min-width: 0;
+    border: 1px solid var(--color-hairline);
+    border-radius: 10px;
+    background: var(--color-raise);
+    padding: 12px 14px;
+  }
+  .group-chart-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 10px;
+    margin-bottom: 8px;
+  }
+  .bar-row {
+    display: grid;
+    grid-template-columns: minmax(84px, 1.1fr) minmax(80px, 1.6fr) minmax(76px, auto) minmax(64px, auto);
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    padding: 5px 4px;
+    color: inherit;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background 120ms ease;
+  }
+  .bar-row:hover,
+  .bar-row[data-active="true"] {
+    background: var(--color-hover);
+  }
+  .bar-row[data-active="true"] {
+    border-color: color-mix(in oklab, var(--color-brand) 35%, transparent);
+  }
+  .bar-row-static {
+    cursor: default;
+  }
+
+  /* 入榜趋势行：每行同时给出命中率/分母、均最大涨幅、峰值前不利波动与样本状态。 */
+  .trend-row {
+    display: grid;
+    gap: 3px;
+    width: 100%;
+    min-width: 0;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    padding: 6px 6px;
+    color: inherit;
+    text-align: left;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .trend-row:hover,
+  .trend-row[data-active="true"] {
+    background: var(--color-hover);
+  }
+  .trend-row[data-active="true"] {
+    border-color: var(--color-brand-focus);
+    background: var(--color-brand-soft);
+  }
+  .trend-row .bar-track {
+    min-width: 0;
+  }
+  .bar-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--color-ink);
+    font-size: var(--text-body);
+  }
+  .bar-label-stack {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.25;
+  }
+  .bar-track {
+    position: relative;
+    display: block;
+    height: 8px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--color-hover-strong);
+  }
+  .bar-zero {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 1px;
+    background: var(--color-hairline-2);
+  }
+  .bar-fill {
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    border-radius: 999px;
+  }
+  .bar-up {
+    background: var(--color-up);
+  }
+  .bar-down {
+    background: var(--color-down);
+  }
+  .bar-value {
+    text-align: right;
+    font-size: var(--text-body);
+    font-weight: 600;
+  }
+  .bar-meta {
+    text-align: right;
+    color: var(--color-ink-3);
+    font-size: var(--text-caption);
+  }
+  .panel-chip {
+    border: 1px solid var(--color-hairline);
+    background: var(--color-raise-strong);
+    cursor: pointer;
+  }
+
+  /* 窄屏紧凑：指标两列、图表全宽、条形可换行 */
+  @media (max-width: 639px) {
+    .app-header {
+      padding-left: 6px;
+      padding-right: 6px;
+      gap: 3px;
+    }
+    .app-header > a:first-child svg {
+      width: 22px;
+      height: 22px;
+    }
+    .app-header .nav-btn {
+      padding: 6px 4px;
+      gap: 3px;
+    }
+    .app-header .seg {
+      padding: 0;
+      border: 0;
+      background: transparent;
+      gap: 0;
+    }
+    .app-header .seg-item {
+      padding: 0 4px;
+    }
+    .panel-head {
+      padding: 10px 12px;
+      gap: 8px;
+    }
+    .panel-body {
+      padding: 10px 12px;
+    }
+    .metric-cell {
+      padding: 7px 7px;
+    }
+    .metric-label {
+      letter-spacing: 0;
+      line-height: 1.25;
+    }
+    .metric-value {
+      margin-top: 2px;
+      font-size: 1.375rem;
+      line-height: 1.5rem;
+    }
+    .metric-sub {
+      margin-top: 2px;
+    }
+    .selection-controls .panel-body {
+      gap: 8px;
+      padding: 10px;
+    }
+    .selection-controls .field-label {
+      display: none;
+    }
+    .selection-controls .field {
+      gap: 0;
+    }
+    .page-header {
+      margin-bottom: 8px;
+    }
+    .page-header h1 {
+      font-size: 1.25rem;
+      line-height: 1.625rem;
+      overflow-wrap: anywhere;
+    }
+    .page-header .btn {
+      height: 30px;
+      padding: 0 9px;
+    }
+    .tabs .tab {
+      padding: 6px 6px;
+    }
+    .equity-panel-head {
+      padding-top: 8px;
+      padding-bottom: 8px;
+    }
+    .bar-row {
+      grid-template-columns: minmax(0, 1fr) minmax(70px, 1fr) auto;
+    }
+    .bar-row .bar-meta {
+      grid-column: 1 / -1;
+      text-align: left;
+    }
+    .bar-row .bar-label {
+      white-space: normal;
+    }
+    .bar-row {
+      padding: 3px 2px;
+      gap: 6px;
+    }
+    .group-chart {
+      padding: 8px 10px;
+    }
+    .group-chart-head {
+      margin-bottom: 4px;
+    }
   }
 }

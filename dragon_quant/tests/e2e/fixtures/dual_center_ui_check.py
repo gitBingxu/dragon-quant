@@ -1,0 +1,1953 @@
+#!/usr/bin/env python3
+"""双中心（选股策略 / 操盘策略）隔离 Playwright 回归与截图脚本。
+
+全部 API 由本脚本在内存中 mock（动态日期夹具），静态资源来自本地 web_ui/dist；
+不访问网络、不打开真实数据库/数据目录（HOME/DQ_DATA_DIR/DQ_WORKSPACE 都指向
+--out 指定的临时目录）。可复验命令：
+
+    .venv/bin/python dragon_quant/tests/e2e/fixtures/dual_center_ui_check.py --out /tmp/dq-dual-ui
+
+脚本会在 --out 输出截图，并在失败时以非零退出码退出。
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import sync_playwright
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", default="/tmp/dq-dual-ui-check")
+    parser.add_argument("--chrome", default="")
+    parser.add_argument("--keep-open", action="store_true")
+    return parser.parse_args()
+
+
+ARGS = parse_args()
+OUT = Path(ARGS.out).resolve()
+OUT.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(Path.cwd()))
+os.environ.update(
+    HOME=str(OUT / "home"),
+    DQ_WORKSPACE=str(OUT / "workspace"),
+    DQ_DATA_DIR=str(OUT / "data"),
+    DQ_BS_AUTOGEN="0",
+    DQ_DASHBOARD_WORKSPACE_WRITES="0",
+)
+(OUT / "home").mkdir(exist_ok=True)
+(OUT / "workspace").mkdir(exist_ok=True)
+(OUT / "data").mkdir(exist_ok=True)
+
+from fastapi.testclient import TestClient  # noqa: E402
+from web_ui.backend.app import DashboardSettings, create_app  # noqa: E402
+from dragon_quant.review_account.evaluation import (  # noqa: E402
+    BUY_SIGNAL_CODES,
+    entry_reason_stats,
+    metrics_from_rows,
+    period_ledger,
+)
+from dragon_quant.scan.storage.dragons import summarize_review_rows  # noqa: E402
+
+ORIGIN = "http://127.0.0.1:8792"
+CLIENT = TestClient(
+    create_app(DashboardSettings(workspace_path=str(OUT / "workspace"))),
+    base_url=ORIGIN,
+)
+
+TODAY = dt.date.today()
+TRADE_DAYS = [
+    (TODAY - dt.timedelta(days=offset)).isoformat()
+    for offset in range(150, -1, -1)
+    if (TODAY - dt.timedelta(days=offset)).weekday() < 5
+]
+RECENT_DAYS = TRADE_DAYS[-80:]
+
+FAILURES: list[str] = []
+CHECKS = 0
+ALLOW_CONSOLE_ERRORS = 0
+
+
+def on_console_message(msg):
+    global ALLOW_CONSOLE_ERRORS
+    if msg.type != "error":
+        return
+    if "Failed to load resource" in msg.text and ALLOW_CONSOLE_ERRORS > 0:
+        ALLOW_CONSOLE_ERRORS -= 1
+        return
+    page_errors.append(msg.text)
+    print("CONSOLE_ERROR", msg.text, flush=True)
+
+
+def check(condition: bool, message: str):
+    global CHECKS
+    CHECKS += 1
+    status = "PASS" if condition else "FAIL"
+    print(f"[{status}] {message}", flush=True)
+    if not condition:
+        FAILURES.append(message)
+
+
+# ─── Mock 数据 ──────────────────────────────────────────────────────────────
+
+
+def make_group(horizon_values, **extra):
+    by_horizon = {
+        str(days): {
+            "valid": valid,
+            "mean_net_return_pct": mean_value,
+            "win_rate": win_rate,
+        }
+        for days, valid, mean_value, win_rate in horizon_values
+    }
+    samples = extra.pop("samples", 40)
+    valid_primary = by_horizon["3"]["valid"]
+    return {
+        "samples": samples,
+        "valid": valid_primary,
+        "stocks": extra.pop("stocks", 16),
+        "days": extra.pop("days", 10),
+        "mean_net_return_pct": by_horizon["3"]["mean_net_return_pct"],
+        "median_net_return_pct": extra.pop("median", 0.8),
+        "date_equal_mean_return_pct": extra.pop("date_equal", 1.1),
+        "win_rate": by_horizon["3"]["win_rate"],
+        "mean_max_opportunity_pct": 3.2,
+        "missed_opportunity_rate": 0.25,
+        "by_horizon": by_horizon,
+        **extra,
+    }
+
+
+QUALITY = {
+    "status": "ok",
+    "reason": None,
+    "evaluation_version": "scan_quality_v1",
+    "universe": "raw_scan_candidates",
+    "sample_unit": "stock_day",
+    "date_from": "",
+    "date_to": "",
+    "as_of": RECENT_DAYS[-1],
+    "window": {
+        "entry_rule": "T+1 open (one-word board excluded)",
+        "exit_rule": "nth trading day close",
+        "hold_days": [1, 3, 5],
+        "cost_bps": 13.0,
+    },
+    "dedupe_rule": "per_day_code: min rank -> max score -> latest created_at",
+    "coverage": {
+        "days_with_scan": 10,
+        "raw_contributions": 54,
+        "canonical_candidates": 44,
+        "duplicate_contributions": 10,
+        "mature_samples": 36,
+        "by_horizon": {
+            "1": {"valid": 32, "immature": 2, "missing_exit_bar": 1},
+            "3": {"valid": 27, "immature": 5, "missing_exit_bar": 2},
+            "5": {"valid": 22, "immature": 9, "missing_exit_bar": 3},
+        },
+        "excluded": {
+            "immature": 9,
+            "entry_bar_invalid": 2,
+            "one_word_board_unfillable": 4,
+        },
+    },
+    "baseline": make_group(
+        [(1, 32, 1.0, 0.50), (3, 27, 1.8, 0.56), (5, 22, 2.5, 0.61)],
+        samples=44,
+        stocks=18,
+        days=10,
+        median=0.9,
+        date_equal=1.2,
+    ),
+    "groups": {
+        "by_gate": {
+            "passed": make_group(
+                [(1, 14, 2.4, 0.64), (3, 12, 3.6, 0.67), (5, 10, 4.8, 0.70)],
+                samples=22,
+                stocks=10,
+                days=9,
+            ),
+            "rejected": make_group(
+                [(1, 10, -1.2, 0.40), (3, 8, -0.8, 0.45), (5, 6, -0.3, 0.50)],
+                samples=18,
+                stocks=8,
+                days=8,
+            ),
+        },
+        "by_score_band": {
+            ">=80": make_group(
+                [(1, 10, 3.1, 0.70), (3, 9, 4.4, 0.72), (5, 8, 5.5, 0.75)],
+                samples=14,
+                stocks=7,
+                days=7,
+            ),
+            "70-80": make_group(
+                [(1, 9, 1.5, 0.56), (3, 8, 2.2, 0.60), (5, 7, 3.0, 0.64)],
+                samples=13,
+                stocks=7,
+                days=6,
+            ),
+            "60-70": make_group(
+                [(1, 7, 0.2, 0.43), (3, 6, 0.8, 0.50), (5, 4, 1.1, 0.50)],
+                samples=10,
+                stocks=5,
+                days=5,
+            ),
+            "<60": make_group(
+                [(1, 4, -2.0, 0.25), (3, 3, -1.5, 0.33), (5, 2, -1.0, 0.50)],
+                samples=7,
+                stocks=4,
+                days=4,
+            ),
+        },
+        "by_rank_band": {
+            "1-5": make_group(
+                [(1, 9, 2.8, 0.67), (3, 8, 4.0, 0.70), (5, 7, 5.0, 0.72)],
+                samples=12,
+                stocks=6,
+                days=6,
+            ),
+            "6-10": make_group(
+                [(1, 8, 1.2, 0.50), (3, 7, 1.8, 0.55), (5, 6, 2.2, 0.60)],
+                samples=11,
+                stocks=6,
+                days=6,
+            ),
+            "11-20": make_group(
+                [(1, 6, 0.4, 0.40), (3, 5, 0.9, 0.48), (5, 4, 1.2, 0.50)],
+                samples=10,
+                stocks=5,
+                days=5,
+            ),
+            "21+": make_group(
+                [(1, 4, -1.0, 0.25), (3, 3, -0.5, 0.33), (5, 2, 0.0, 0.50)],
+                samples=8,
+                stocks=4,
+                days=4,
+            ),
+        },
+        "by_first_repeat": {
+            "first": make_group(
+                [(1, 12, 2.0, 0.60), (3, 10, 3.0, 0.64), (5, 8, 4.0, 0.68)],
+                samples=18,
+                stocks=10,
+                days=8,
+            ),
+            "repeat": make_group(
+                [(1, 11, 0.4, 0.45), (3, 9, 1.0, 0.50), (5, 7, 1.6, 0.55)],
+                samples=16,
+                stocks=8,
+                days=7,
+            ),
+        },
+        "by_scan_top_n": {
+            "top": make_group(
+                [(1, 18, 2.1, 0.61), (3, 15, 3.2, 0.66), (5, 12, 4.3, 0.70)],
+                samples=24,
+                stocks=11,
+                days=9,
+            ),
+            "non_top": make_group(
+                [(1, 14, 0.2, 0.42), (3, 12, 0.8, 0.47), (5, 10, 1.4, 0.52)],
+                samples=20,
+                stocks=9,
+                days=8,
+            ),
+        },
+    },
+    "diffs_vs_baseline": {"passed": 1.8, "rejected": -2.6},
+    "spread": {
+        "pair": ["passed", "rejected"],
+        "basis": "mean_net_return_pct",
+        "value": 4.4,
+        "bootstrap": {"status": "ok", "low": 1.2, "high": 7.1},
+    },
+    # 默认样例有否决组，不能同时带「缺否决样本」覆盖缺口说明（避免主图矛盾）。
+    "coverage_gap": None,
+    "warnings": ["duplicate_scan_contributions: 已按 canonical 规则去重"],
+    "read_errors": [],
+    "caveats": ["事后机会描述 ≠ 策略有效性；不改 dragons 去重与生产候选池"],
+}
+
+
+def sparse_quality():
+    """整体 3 日/5 日不足但 1 日窗口有有效样本的契约样例。"""
+    quality = empty_quality()
+    quality.update(
+        {
+            "status": "insufficient_data",
+            "reason": "no_mature_samples",
+            "coverage": {
+                "days_with_scan": 4,
+                "raw_contributions": 12,
+                "canonical_candidates": 10,
+                "duplicate_contributions": 2,
+                "mature_samples": 6,
+                "by_horizon": {
+                    "1": {"valid": 8, "immature": 1, "missing_exit_bar": 1},
+                    "3": {"valid": 0, "immature": 8, "missing_exit_bar": 2},
+                    "5": {"valid": 0, "immature": 10, "missing_exit_bar": 0},
+                },
+                "excluded": {
+                    "immature": 6,
+                    "entry_bar_invalid": 1,
+                    "one_word_board_unfillable": 1,
+                },
+            },
+            "baseline": make_group(
+                [(1, 8, 1.2, 0.5), (3, 0, None, None), (5, 0, None, None)],
+                samples=10,
+                stocks=5,
+                days=4,
+                median=None,
+                date_equal=None,
+            ),
+            "groups": {
+                "by_gate": {
+                    "passed": make_group(
+                        [(1, 5, 2.1, 0.6), (3, 0, None, None), (5, 0, None, None)],
+                        samples=6,
+                        stocks=3,
+                        days=4,
+                        median=None,
+                        date_equal=None,
+                    ),
+                    "rejected": make_group(
+                        [(1, 3, -0.4, 0.33), (3, 0, None, None), (5, 0, None, None)],
+                        samples=4,
+                        stocks=2,
+                        days=3,
+                        median=None,
+                        date_equal=None,
+                    ),
+                },
+                "by_score_band": {},
+                "by_rank_band": {},
+                "by_first_repeat": {},
+                "by_scan_top_n": {},
+            },
+            "diffs_vs_baseline": {"passed": 0.9, "rejected": -1.6},
+            "spread": None,
+            "coverage_gap": None,
+        }
+    )
+    return quality
+
+
+def no_rejected_quality():
+    quality = {**QUALITY, "groups": {**QUALITY["groups"], "by_gate": {"passed": QUALITY["groups"]["by_gate"]["passed"]}}}
+    quality["coverage_gap"] = "no_rejected_candidates: 所选区间没有否决候选，不推断漏选率。"
+    return quality
+
+
+def empty_quality():
+    return {
+        **QUALITY,
+        "status": "insufficient_data",
+        "reason": "no_scan_in_range",
+        "coverage": {
+            "days_with_scan": 0,
+            "raw_contributions": 0,
+            "canonical_candidates": 0,
+            "duplicate_contributions": 0,
+            "mature_samples": 0,
+            "by_horizon": {},
+            "excluded": {},
+        },
+        "baseline": make_group([(1, 0, None, None), (3, 0, None, None), (5, 0, None, None)], samples=0, stocks=0, days=0, median=None, date_equal=None),
+        "groups": {key: {} for key in QUALITY["groups"]},
+        "diffs_vs_baseline": {"passed": None, "rejected": None},
+        "spread": None,
+        "coverage_gap": None,
+        "warnings": [],
+        "read_errors": [],
+        "caveats": [],
+    }
+
+
+# 选股最终入榜样例（动态落在默认近 60 天与相邻月份内）。
+SELECTION_ROWS = []
+selection_dates = [
+    day
+    for day in RECENT_DAYS[-60:]
+    if dt.date.fromisoformat(day).weekday() in (0, 2, 4)
+][-18:]
+for index, trade_date in enumerate(selection_dates):
+    code = f"600{100 + index % 5:03d}"
+    strict_completed = index % 4 != 3
+    pending_recompute = index % 8 == 3
+    partial = index % 4 == 3 and not pending_recompute
+    strict_status = (
+        "completed"
+        if strict_completed
+        else "partial"
+        if partial
+        else None
+    )
+    strict_reason = (
+        "partial_missing_bars" if pending_recompute is False and partial and index % 7 == 0
+        else "partial_window"
+        if partial
+        else None
+    )
+    loose_return = round(2.5 + math.sin(index) * 4, 2)
+    strict_return = round(3.2 + math.cos(index / 2) * 4, 2) if strict_completed else None
+    strict_drawdown = round(-1.2 - (index % 3), 2) if strict_completed else None
+    if strict_completed and index % 6 == 0:
+        strict_drawdown = -5.0
+    elif strict_completed and index % 6 == 1:
+        strict_drawdown = -6.0
+    score = round(88 - (index % 6) * 4 + math.sin(index) * 1.5, 1)
+    SELECTION_ROWS.append(
+        {
+            "source": "v2",
+            "trade_date": trade_date,
+            "code": code,
+            "name": f"样例龙{chr(65 + index % 5)}",
+            "scan_id": f"v2_{trade_date.replace('-', '')}_top5",
+            "rank": (index % 5) + 1,
+            "composite_score": score,
+            "board_count": (index % 4) + 1,
+            "open_px": 10.2,
+            "close_px": 11.0,
+            "high_px": 11.5,
+            "low_px": 9.9,
+            "pct": 10.0,
+            "turnover_rate": 12.5,
+            "amount": 5.2e8,
+            "market_cap": 8.9e9,
+            "concepts": ["示例概念", "算力"],
+            "report_text": "仅用于隔离界面测试的报告样例",
+            "is_true_dragon": index % 4 != 2,
+            "buy_date": trade_date,
+            "buy_price": 10.1,
+            "max_return_5d": loose_return,
+            "max_drawdown_5d": round(-1.5 - (index % 3), 2),
+            "max_return_hold_days": 3 if index % 2 == 0 else 4,
+            "review_status": "completed" if (index % 5 != 4) else "pending",
+            "version": "0.8.4",
+            "strict_buy_date": trade_date,
+            "strict_buy_price": 10.0,
+            "strict_max_return_5d": strict_return,
+            "strict_max_drawdown_5d": strict_drawdown,
+            "strict_max_return_hold_days": 3 if strict_completed else None,
+            "strict_review_status": strict_status,
+            "strict_review_reason": strict_reason,
+            "strict_reviewed": strict_status is not None,
+            "strict_tradable_open": {
+                "status": "completed" if strict_completed else "cannot_evaluate",
+                "reason": None if strict_completed else "immature",
+                "entry_date": trade_date,
+                "entry_price": 10.0,
+                "horizons": {
+                    "1": {"status": "completed" if strict_completed else "immature", "net_return_pct": strict_return},
+                    "3": {"status": "completed" if strict_completed else "immature", "net_return_pct": strict_return},
+                    "5": {"status": "completed" if strict_completed else "immature", "net_return_pct": strict_return},
+                },
+            },
+            "derived_status": (
+                "pending_recompute" if pending_recompute else strict_status or "pending"
+            ),
+        }
+    )
+
+
+def selection_summary(rows):
+    """直接复用后端 summarize_review_rows，保持真实字段与 0-100 口径。"""
+    return summarize_review_rows(rows, source="v2", include_derived_counts=True)
+
+
+def make_account_sample(rid: int):
+    snapshots, benchmark, trades, positions, events = [], [], [], [], []
+    cash = peak = prev = 100000.0
+    start = RECENT_DAYS[-80]
+    end = RECENT_DAYS[-1]
+    gains = [3, 5, -2, 6, 4, -1, 3, -5, -6, -4, 2, 5, 4, -2, 3, 4] if rid == 2 else [1, -2, 1, -3, 4, -1, 3, -3, -6, 5, -2, -5, -4, 2, 3, 1]
+    for index, day in enumerate(RECENT_DAYS):
+        j, t = divmod(index, 5)
+        code = str(600100 + j)
+        name = f"示例{chr(65 + j)}"
+        reason = BUY_SIGNAL_CODES[j % len(BUY_SIGNAL_CODES)]
+        gain = gains[j % len(gains)]
+        price = 40 + gain * t / 4 + math.sin(t * math.pi / 2)
+        qty = 2000 if t < 4 else 0
+        if t in (0, 4):
+            cash += (-1 if not t else 1) * price * 2000 - 30
+            trades.append(
+                {
+                    "code": code,
+                    "name": name,
+                    "trade_date": day,
+                    "side": "SELL" if t else "BUY",
+                    "price": round(price, 2),
+                    "qty": 2000,
+                    "amount": round(price * 2000, 2),
+                    "fee": 30,
+                    "realized_pnl": round(gain * 2000 - 30, 2) if t else -30,
+                    "cash_after": round(cash, 2),
+                    "position_after": qty,
+                    "reason_code": reason if not t else "hard_stop_loss",
+                    "reason_text": f"示例买点 {reason}" if not t else "示例离场",
+                    "signal": {},
+                }
+            )
+        if t == 4:
+            entry_day = RECENT_DAYS[index - 4]
+            realized_pnl = round(gain * 2000 - 60, 2)
+            positions.append(
+                {
+                    "code": code,
+                    "name": name,
+                    "entry_date": entry_day,
+                    "exit_date": day,
+                    "entry_price": 40,
+                    "exit_price": round(price, 2),
+                    "qty": 2000,
+                    "entry_reason_code": reason,
+                    "exit_reason_code": "hard_stop_loss" if gain < 0 else "trailing_take_profit",
+                    "entry_signal": {},
+                    "exit_signal": {},
+                    "hold_days": 4,
+                    "realized_return": round((gain * 2000 - 60) / 80030 * 100, 2),
+                    "realized_pnl": realized_pnl,
+                    "period_pnl": realized_pnl,
+                    "status": "closed",
+                    "post_exit_max_return": None,
+                    "post_exit_max_drawdown": None,
+                    "post_exit_window_days": None,
+                }
+            )
+        equity = cash + price * qty
+        peak = max(peak, equity)
+        snapshots.append(
+            {
+                "trade_date": day,
+                "cash": round(cash, 2),
+                "market_value": round(price * qty, 2),
+                "total_equity": round(equity, 2),
+                "daily_return": round((equity / prev - 1) * 100, 4),
+                "cumulative_return": round((equity / 100000 - 1) * 100, 4),
+                "drawdown": round((equity / peak - 1) * 100, 4),
+                "position_code": code if qty else "",
+                "position_name": name if qty else "",
+                "position_qty": qty,
+                "position_cost": 40 if qty else None,
+                "position_market_price": round(price, 2) if qty else None,
+                "position_unrealized_return": round((price / 40 - 1) * 100, 2) if qty else None,
+            }
+        )
+        prev = equity
+        pct = 0.09 * index + math.sin(index / 4) * 2
+        if rid == 1:
+            pct = 0.06 * index + math.cos(index / 5) * 1.2
+        benchmark.append(
+            {
+                "trade_date": day,
+                "close": round(3000 * (1 + pct / 100), 2),
+                "total_equity": round(100000 * (1 + pct / 100), 2),
+                "cumulative_return": round(pct, 4),
+            }
+        )
+        events.append(
+            {
+                "code": code,
+                "name": name,
+                "event_date": day,
+                "event_type": "BUY" if not t else "SELL" if t == 4 else "HOLD",
+                "title": "示例决策",
+                "detail": "仅用于界面隔离检查的决策说明",
+                "reason_code": reason if not t else "hard_stop_loss",
+                "cash": round(cash, 2),
+                "total_equity": round(equity, 2),
+                "signal": {},
+            }
+        )
+    strategy_name = "user:sample_alpha" if rid == 2 else "builtin:bs_optimized"
+    # 样例首日从期初权益附近开始，让最大回撤前高在本段内可定位（纯计算边界另有单测）。
+    snapshots[0]["total_equity"] = 100000.0
+    snapshots[0]["drawdown"] = 0.0
+    run = {
+        "id": rid,
+        "source": "v2",
+        "display_name": "示例回测 · " + ("方案甲" if rid == 2 else "方案乙"),
+        "strategy_name": strategy_name,
+        "strategy_params": {"param_a": 1 if rid == 2 else 2, "max_position_pct": 25},
+        "date_from": start,
+        "date_to": end,
+        "initial_cash": 100000,
+        "base_equity": None,
+        "final_equity": snapshots[-1]["total_equity"],
+        "total_return": snapshots[-1]["cumulative_return"],
+        "max_drawdown": min(row["drawdown"] for row in snapshots),
+        "trade_count": len(trades),
+        "win_rate": None,
+        "created_at": f"{TODAY.isoformat()}T10:00:00",
+        "base_run_id": None,
+        "start_equity": 100000,
+        "start_positions": [],
+        "start_state_recorded": True,
+        "start_peak_equity": 100000,
+        "start_cash": 100000,
+        "start_realized_pnl": 0,
+        "run_meta": {
+            "data_quality": "strict_5min",
+            "ranking_mode": "mixed",
+            "fallback_days": 0,
+            # 真实 run_meta 形状：冻结身份在 strategy_ref，不存在顶层 strategy_version。
+            "strategy_ref": {
+                "schema_version": 1,
+                "strategy_id": strategy_name,
+                "snapshot_id": f"snap-{rid}-20261226a",
+                "params_hash": f"params-{rid}-abcdef12",
+                "toolkit_version": "1.2.3",
+                "sdk_version": 1,
+                "reproducibility": "frozen",
+                "params": {
+                    "param_a": 1 if rid == 2 else 2,
+                    "max_position_pct": 25,
+                },
+            },
+        },
+    }
+    summary = metrics_from_rows(run, snapshots, trades, positions)
+    run["win_rate"] = summary["win_rate"]
+    stats = entry_reason_stats(
+        positions, 100000, start_equity=100000, ledger=period_ledger(run, snapshots, trades)
+    )
+    return {
+        "run": run,
+        "snapshots": {"data": snapshots},
+        "trades": {"data": trades},
+        "positions": {"data": positions, "stats": stats},
+        "benchmark": {"data": benchmark, "code": "SH000001", "name": "上证指数"},
+        "summary": {"data": summary, "run": run},
+        "events": {"data": events},
+    }
+
+
+ACCOUNT = {rid: make_account_sample(rid) for rid in (2, 1)}
+
+# 额外契约样例：run 4 首日权益与期初现金不同（验证同起点基准归一）；
+# run 5 全期持平（验证 0 回撤无虚构事件与 summary sharpe=null 不可算）。
+ACCOUNT[4] = copy.deepcopy(ACCOUNT[2])
+ACCOUNT[4]["run"].update(
+    {
+        "id": 4,
+        "display_name": "超长策略名称 · 移动端不裁切验证示例批次",
+    }
+)
+ACCOUNT[4]["run"]["run_meta"]["strategy_ref"].update(
+    {"snapshot_id": "snap-4-20261226a", "params_hash": "params-4-abcdef12"}
+)
+ACCOUNT[4]["snapshots"]["data"][0]["cash"] = round(
+    ACCOUNT[4]["snapshots"]["data"][0]["cash"] + 500, 2
+)
+ACCOUNT[4]["snapshots"]["data"][0]["total_equity"] = 100500.0
+ACCOUNT[4]["snapshots"]["data"][0]["daily_return"] = 0.5
+ACCOUNT[4]["snapshots"]["data"][0]["cumulative_return"] = 0.5
+ACCOUNT[4]["snapshots"]["data"][0]["drawdown"] = 0.0
+ACCOUNT[4]["run"]["final_equity"] = ACCOUNT[4]["snapshots"]["data"][-1]["total_equity"]
+_s4 = metrics_from_rows(
+    ACCOUNT[4]["run"],
+    ACCOUNT[4]["snapshots"]["data"],
+    ACCOUNT[4]["trades"]["data"],
+    ACCOUNT[4]["positions"]["data"],
+)
+ACCOUNT[4]["run"].update(
+    {
+        "total_return": _s4["total_return"],
+        "max_drawdown": _s4["max_drawdown"],
+        "win_rate": _s4["win_rate"],
+    }
+)
+# 明确 summary sharpe=null：即使快照波动可本地重算，也必须显示不可算。
+_s4["sharpe"] = None
+ACCOUNT[4]["summary"] = {"data": _s4, "run": ACCOUNT[4]["run"]}
+_snaps4 = ACCOUNT[4]["snapshots"]["data"]
+_trades4 = ACCOUNT[4]["trades"]["data"]
+ACCOUNT[4]["positions"]["stats"] = entry_reason_stats(
+    ACCOUNT[4]["positions"]["data"],
+    100000,
+    start_equity=100000,
+    ledger=period_ledger(ACCOUNT[4]["run"], _snaps4, _trades4),
+)
+
+ACCOUNT[5] = copy.deepcopy(ACCOUNT[2])
+ACCOUNT[5]["run"].update(
+    {
+        "id": 5,
+        "display_name": "示例回测 · 持平无回撤",
+        "trade_count": 0,
+        "total_return": 0.0,
+        "max_drawdown": 0.0,
+        "final_equity": 100000.0,
+        "win_rate": None,
+    }
+)
+ACCOUNT[5]["run"]["run_meta"]["strategy_ref"].update(
+    {"snapshot_id": "snap-5-20261226a", "params_hash": "params-5-abcdef12"}
+)
+for _row in ACCOUNT[5]["snapshots"]["data"]:
+    _row.update(
+        {
+            "cash": 100000.0,
+            "market_value": 0.0,
+            "total_equity": 100000.0,
+            "daily_return": 0.0,
+            "cumulative_return": 0.0,
+            "drawdown": 0.0,
+            "position_code": "",
+            "position_name": "",
+            "position_qty": 0,
+            "position_cost": None,
+            "position_market_price": None,
+            "position_unrealized_return": None,
+        }
+    )
+ACCOUNT[5]["trades"] = {"data": []}
+ACCOUNT[5]["positions"] = {"data": [], "stats": entry_reason_stats([], 100000, start_equity=100000, ledger=period_ledger(ACCOUNT[5]["run"], ACCOUNT[5]["snapshots"]["data"], []))}
+ACCOUNT[5]["events"] = {"data": []}
+_s5 = metrics_from_rows(ACCOUNT[5]["run"], ACCOUNT[5]["snapshots"]["data"], [], [])
+_s5["sharpe"] = None
+ACCOUNT[5]["summary"] = {"data": _s5, "run": ACCOUNT[5]["run"]}
+ACCOUNT[5]["run"]["total_return"] = _s5["total_return"]
+ACCOUNT[5]["run"]["max_drawdown"] = _s5["max_drawdown"]
+ACCOUNT[5]["run"]["win_rate"] = _s5["win_rate"]
+
+
+def many_runs_list():
+    rows = []
+    for rid in range(25, 0, -1):
+        if rid in ACCOUNT:
+            rows.append(ACCOUNT[rid]["run"])
+        else:
+            run = copy.deepcopy(ACCOUNT[2]["run"])
+            run.update(
+                {
+                    "id": rid,
+                    "display_name": f"示例回测 · 批次 #{rid}",
+                    "strategy_name": "user:sample_alpha" if rid % 2 == 0 else "builtin:bs_optimized",
+                }
+            )
+            rows.append(run)
+    return rows
+
+EXPERIMENT_REPORT = {
+    "status": "evaluated",
+    "experiment_version": "account_experiment_v3",
+    "period": {"date_from": RECENT_DAYS[-80], "date_to": RECENT_DAYS[-1]},
+    "frozen": {"market_basis": "local_daily_bars_no_intraday", "strategy_ref": {"strategy_id": "user:sample_alpha"}},
+    "upstream": {"candidate_universe_sha256": "f" * 64},
+    "user_strategy_note": "该基准 run 使用用户 workspace 策略；内建卖出规则消融不改变用户策略逻辑，仅做时间切分与成本压力评估。",
+    "split_seed_policy": "independent_restart_from_period_start",
+    "selected": "drop_divergence_buy",
+    "caveats": [
+        "对照实验只做描述性比较，不自动推广参数、不写回生产策略",
+        "行情的本地快照为日 K 兜底（无分时），与实时盘中撮合口径不同",
+    ],
+    "variants": {
+        "baseline": {
+            "label": "基线（冻结参数）",
+            "status": "evaluated",
+            "validation": {"total_return": 3.0, "max_drawdown": -5.0, "closed_count": 12, "sharpe": 0.4},
+            "test": {"total_return": 1.2, "max_drawdown": -4.5, "closed_count": 10, "sharpe": 0.2},
+            "stress_test": {"total_return": -1.2, "max_drawdown": -7.0, "closed_count": 10},
+        },
+        "drop_divergence_buy": {
+            "label": "关闭分歧买点",
+            "status": "evaluated",
+            "validation": {"total_return": 9.0, "max_drawdown": -6.0, "closed_count": 15, "sharpe": 0.8},
+            "diff_vs_baseline_validation": 6.0,
+            "test": {"total_return": 2.5, "max_drawdown": -5.5, "closed_count": 11, "sharpe": 0.5},
+            "diff_vs_baseline_test": 1.3,
+            "stress_test": {"total_return": -2.2, "max_drawdown": -8.0, "closed_count": 11},
+        },
+        "missing_test": {
+            "label": "缺测变体",
+            "status": "evaluated",
+            "validation": {"total_return": 7.0, "max_drawdown": -4.0, "closed_count": 13},
+            "diff_vs_baseline_validation": 4.0,
+            "test": {"status": "no_holdout", "reason": "无独立测试期"},
+            "stress_test": {"status": "insufficient_data", "reason": "成本数据不足"},
+            "diff_vs_baseline_test": None,
+        },
+        "same": {
+            "label": "相同参数",
+            "status": "no_change",
+            "reason": "与冻结 baseline 参数相同，无可消融差异",
+        },
+        "weak": {
+            "label": "证据不足变体",
+            "status": "insufficient_evidence",
+            "reason": "validation closed < 10",
+        },
+        "factor_gate": {
+            "label": "因子门禁失败变体",
+            "status": "insufficient_data",
+            "reason": "factor_model_missing: 无冻结模型快照",
+        },
+    },
+}
+
+STATE = {
+    "empty_selection": False,
+    "empty_runs": False,
+    "requests": [],
+    "increment_posts": [],
+    "experiment_posts": [],
+    "snapshot_gets": {1: 0, 2: 0, 4: 0, 5: 0},
+    "many_runs": False,
+    "extra_runs": False,
+    "sparse_quality": False,
+    "no_rejected": False,
+    "fail_benchmark_once": 0,
+    "fail_positions_once": 0,
+    "ledger_demo": False,
+    "run_list_queries": [],
+}
+
+
+def selection_rows_for_query(query):
+    if STATE["empty_selection"]:
+        return []
+    date_from = (query.get("date_from") or [""])[0]
+    date_to = (query.get("date_to") or [""])[0]
+    rows = SELECTION_ROWS
+    if date_from:
+        rows = [row for row in rows if row["trade_date"] >= date_from]
+    if date_to:
+        rows = [row for row in rows if row["trade_date"] <= date_to]
+    return rows
+
+
+def handle_route(route):
+    request = route.request
+    url = urlsplit(request.url)
+    path = url.path
+    if request.method != "GET" and not request.url.startswith(ORIGIN):
+        # POST/DELETE 只允许同源 mock 端点，绝不外联。
+        print("BLOCKED EXTERNAL", request.method, request.url)
+        route.abort()
+        return
+    if path.startswith("/api/"):
+        return handle_api(route, request, url, path)
+    if request.method == "GET" and path.startswith("/assets/"):
+        resp = CLIENT.get(path)
+        route.fulfill(status=resp.status_code, body=resp.content, content_type=resp.headers.get("content-type", "application/octet-stream"))
+        return
+    if request.method == "GET":
+        resp = CLIENT.get(path + (("?" + url.query) if url.query else ""), headers={"accept": request.headers.get("accept", "*/*")})
+        route.fulfill(status=resp.status_code, body=resp.content, content_type=resp.headers.get("content-type", "text/html"))
+        return
+    print("BLOCKED", request.method, request.url)
+    route.abort()
+
+
+def handle_api(route, request, url, path):
+    query = parse_qs(url.query)
+    method = request.method
+    if method == "POST" and path == "/api/account/runs/incremental":
+        STATE["increment_posts"].append(json.loads(request.post_data or "{}"))
+        route.fulfill(status=201, json={"data": ACCOUNT[2]["run"], "run_id": 2})
+        return
+    if method == "POST" and path == "/api/account/experiments":
+        payload = json.loads(request.post_data or "{}")
+        STATE["experiment_posts"].append(payload)
+        route.fulfill(status=201, json={"data": EXPERIMENT_REPORT})
+        return
+    if method != "GET":
+        print("BLOCKED API", method, path)
+        route.abort()
+        return
+    if path == "/api/meta":
+        route.fulfill(json={"version": "0.8.4-test"})
+        return
+    if path == "/api/research/scan-quality":
+        STATE["requests"].append({"path": path, "query": query})
+        if STATE["empty_selection"]:
+            route.fulfill(json=empty_quality())
+            return
+        if STATE["sparse_quality"]:
+            payload = sparse_quality()
+        elif STATE["no_rejected"]:
+            payload = no_rejected_quality()
+        else:
+            payload = {**QUALITY}
+        payload["date_from"] = (query.get("date_from") or [""])[0]
+        payload["date_to"] = (query.get("date_to") or [""])[0]
+        route.fulfill(json=payload)
+        return
+    if path == "/api/dragons/trade-dates":
+        if STATE["empty_selection"]:
+            route.fulfill(json={"data": [], "count": 0})
+            return
+        by_date = {}
+        for row in SELECTION_ROWS:
+            by_date.setdefault(row["trade_date"], []).append(row)
+        entries = []
+        for day in sorted(by_date, reverse=True)[:5]:
+            items = [
+                {
+                    "code": row["code"],
+                    "name": row["name"],
+                    "rank": row["rank"],
+                    "composite_score": row["composite_score"],
+                    "is_true_dragon": row["is_true_dragon"],
+                }
+                for row in by_date[day]
+            ]
+            entries.append({"trade_date": day, "count": len(items), "preview": items[:3], "items": items})
+        route.fulfill(json={"data": entries, "count": len(entries)})
+        return
+    if path == "/api/dragons":
+        STATE["requests"].append({"path": path, "query": query})
+        rows = selection_rows_for_query(query)
+        summary = selection_summary(rows)
+        if not rows:
+            summary.update(
+                {
+                    "total": 0,
+                    "completed": 0,
+                    "pending": 0,
+                    "avg_return": None,
+                    "win_rate": None,
+                    "avg_return_strict": None,
+                    "win_rate_loose": None,
+                    "win_rate_strict": None,
+                    "win_rate_loose_n": 0,
+                    "win_rate_strict_n": 0,
+                    "derived_completed": 0,
+                    "derived_pending": 0,
+                    "best_stock_code": None,
+                    "best_stock_name": None,
+                    "best_return": None,
+                    "best_stock_code_strict": None,
+                    "best_stock_name_strict": None,
+                    "best_return_strict": None,
+                }
+            )
+        route.fulfill(json={"data": rows, "count": len(rows), "summary": summary, "coverage": selection_summary(SELECTION_ROWS)})
+        return
+    if path.startswith("/api/dragons/"):
+        parts = path.split("/")
+        if parts[-1] == "performance":
+            date, code = parts[-3], parts[-2]
+            route.fulfill(
+                json={
+                    "trade_date": date,
+                    "code": code,
+                    "caliber": "loose",
+                    "status": "ok",
+                    "as_of": RECENT_DAYS[-1],
+                    "buy_date": date,
+                    "buy_price": 10.0,
+                    "max_return_since_entry": 8.5,
+                    "max_drawdown_since_entry": -2.1,
+                    "peak_date": date,
+                    "latest_bar_date": RECENT_DAYS[-1],
+                    "bars_in_window": 6,
+                    "bars_after_entry": 5,
+                    "error": None,
+                }
+            )
+            return
+        if len(parts) >= 5:
+            date, code = parts[-2], parts[-1]
+            row = next((item for item in SELECTION_ROWS if item["trade_date"] == date and item["code"] == code), SELECTION_ROWS[0])
+            route.fulfill(
+                json={
+                    **row,
+                    "caliber": (query.get("caliber") or ["strict"])[0],
+                    "quote": {
+                        "open": row["open_px"],
+                        "close": row["close_px"],
+                        "high": row["high_px"],
+                        "low": row["low_px"],
+                        "pct": row["pct"],
+                        "turnover_rate": row["turnover_rate"],
+                        "amount": row["amount"],
+                        "market_cap": row["market_cap"],
+                    },
+                    "review_loose": {
+                        "buy_date": row["buy_date"],
+                        "buy_price": row["buy_price"],
+                        "max_return_5d": row["max_return_5d"],
+                        "max_drawdown_5d": row["max_drawdown_5d"],
+                        "max_return_hold_days": row["max_return_hold_days"],
+                        "review_status": row["review_status"],
+                    },
+                    "review_strict": {
+                        "buy_date": row["strict_buy_date"],
+                        "buy_price": row["strict_buy_price"],
+                        "max_return_5d": row["strict_max_return_5d"],
+                        "max_drawdown_5d": row["strict_max_drawdown_5d"],
+                        "max_return_hold_days": row["strict_max_return_hold_days"],
+                        "review_status": row["strict_review_status"],
+                    },
+                    "dims": {"drive": 80, "leadership": 75, "anti_drop": 70, "liquidity": 65, "absorption": 60},
+                    "dims_source": "scan_stocks",
+                    "reject_reason": None,
+                }
+            )
+            return
+    if path == "/api/review/jobs/status":
+        route.fulfill(json={"state": "idle", "last_run": None})
+        return
+    if path == "/api/account/runs":
+        if STATE["empty_runs"]:
+            route.fulfill(json={"data": [], "count": 0})
+            return
+        try:
+            limit = int((query.get("limit") or ["20"])[0])
+        except ValueError:
+            limit = 20
+        STATE["run_list_queries"].append({"limit": limit, "raw": url.query})
+        if STATE["many_runs"]:
+            runs = many_runs_list()
+        elif STATE["extra_runs"]:
+            runs = [ACCOUNT[5]["run"], ACCOUNT[4]["run"], ACCOUNT[2]["run"], ACCOUNT[1]["run"]]
+        else:
+            runs = [ACCOUNT[2]["run"], ACCOUNT[1]["run"]]
+        runs = runs[:limit]
+        route.fulfill(json={"data": runs, "count": len(runs)})
+        return
+    if path == "/api/account/snapshots":
+        rid = int((query.get("run_id") or ["2"])[0])
+        if rid not in ACCOUNT:
+            route.fulfill(status=404, json={"error": "run not found"})
+            return
+        STATE["snapshot_gets"][rid] = STATE["snapshot_gets"].get(rid, 0) + 1
+        route.fulfill(json=ACCOUNT[rid]["snapshots"])
+        return
+    if path == "/api/account/trades":
+        rid = int((query.get("run_id") or ["2"])[0])
+        if rid not in ACCOUNT:
+            route.fulfill(status=404, json={"error": "run not found"})
+            return
+        route.fulfill(json=ACCOUNT[rid]["trades"])
+        return
+    if path == "/api/account/positions":
+        rid = int((query.get("run_id") or ["2"])[0])
+        if rid not in ACCOUNT:
+            route.fulfill(status=404, json={"error": "run not found"})
+            return
+        if STATE["fail_positions_once"] > 0:
+            STATE["fail_positions_once"] -= 1
+            route.fulfill(status=500, json={"error": "mock positions failure"})
+            return
+        route.fulfill(json=ACCOUNT[rid]["positions"])
+        return
+    if path == "/api/account/summary":
+        rid = int((query.get("run_id") or ["2"])[0])
+        if rid not in ACCOUNT:
+            route.fulfill(status=404, json={"error": "run not found"})
+            return
+        if STATE["ledger_demo"] and rid == 2:
+            payload = copy.deepcopy(ACCOUNT[2]["summary"])
+            ledger = payload["data"].get("ledger_rows") or []
+            ledger.extend(
+                [
+                    {
+                        "code": "600199",
+                        "entry_reason_code": "buy_open_ma5_pullback",
+                        "entry_date": "2026-01-02",
+                        "start_qty": 1000,
+                        "start_value": 10000.0,
+                        "buy_qty": 0,
+                        "buy_cost": 0.0,
+                        "sell_qty": 400,
+                        "sell_net": 4400.0,
+                        "end_qty": 600,
+                        "end_value": 7200.0,
+                        "period_pnl": 1600.0,
+                        "realized_part": 400.0,
+                        "unrealized_part": 1200.0,
+                        "inherited": True,
+                        "status": "open",
+                    },
+                    {
+                        "code": "600188",
+                        "entry_reason_code": "buy_open_ma5_pullback",
+                        "entry_date": "2026-01-05",
+                        "start_qty": 0,
+                        "start_value": 0.0,
+                        "buy_qty": 500,
+                        "buy_cost": 5050.0,
+                        "sell_qty": 0,
+                        "sell_net": 0.0,
+                        "end_qty": 500,
+                        "end_value": 5400.0,
+                        "period_pnl": 350.0,
+                        "realized_part": 0.0,
+                        "unrealized_part": 350.0,
+                        "inherited": False,
+                        "status": "open",
+                    },
+                ]
+            )
+            payload["data"]["ledger_rows"] = ledger
+            route.fulfill(json=payload)
+            return
+        route.fulfill(json=ACCOUNT[rid]["summary"])
+        return
+    if path == "/api/account/benchmark":
+        rid = int((query.get("run_id") or ["2"])[0])
+        if rid not in ACCOUNT:
+            route.fulfill(status=404, json={"error": "run not found"})
+            return
+        if STATE["fail_benchmark_once"] > 0:
+            STATE["fail_benchmark_once"] -= 1
+            route.fulfill(status=500, json={"error": "mock benchmark failure"})
+            return
+        route.fulfill(json=ACCOUNT[rid]["benchmark"])
+        return
+    if path == "/api/account/events":
+        rid = int((query.get("run_id") or ["2"])[0])
+        if rid not in ACCOUNT:
+            route.fulfill(status=404, json={"error": "run not found"})
+            return
+        route.fulfill(json=ACCOUNT[rid]["events"])
+        return
+    if path == "/api/account/experiments":
+        if STATE["empty_runs"]:
+            route.fulfill(json={"data": []})
+            return
+        rid = int((query.get("run_id") or ["2"])[0])
+        data = (
+            [
+                {
+                    "id": 3,
+                    "base_run_id": 2,
+                    "created_at": f"{TODAY.isoformat()}T12:00:00",
+                    "experiment_version": "account_experiment_v3",
+                    "status": "evaluated",
+                    "request": {},
+                    "report": EXPERIMENT_REPORT,
+                }
+            ]
+            if rid == 2
+            else []
+        )
+        route.fulfill(json={"data": data})
+        return
+    if path == "/api/strategies":
+        items = [
+            {
+                "id": "user:sample_alpha",
+                "source": "user",
+                "label": "示例用户策略",
+                "sdk_version": 1,
+                "description": "仅用于隔离界面测试",
+                "entrypoint": "strategy.py",
+                "parameters": {},
+                "effective_parameters": {},
+                "required_factors": [],
+                "data_requirements": [],
+                "valid": True,
+                "current": True,
+                "errors": [],
+                "path": None,
+                "source_fingerprint": "sample",
+            },
+            {
+                "id": "builtin:bs_optimized",
+                "source": "builtin",
+                "label": "BS 优化",
+                "sdk_version": 1,
+                "description": "仅用于隔离界面测试",
+                "entrypoint": None,
+                "parameters": {},
+                "effective_parameters": {},
+                "required_factors": [],
+                "data_requirements": [],
+                "valid": True,
+                "current": False,
+                "errors": [],
+                "path": None,
+                "source_fingerprint": "sample",
+            },
+        ]
+        route.fulfill(json={"workspace": None, "revision": 1, "current": "user:sample_alpha", "strategies": items})
+        return
+    if path == "/api/bs/overview":
+        route.fulfill(json={"strategy": {"sell_rules": []}, "quality": "strict_5min", "summary": {}})
+        return
+    if path == "/api/bs/jobs/status":
+        route.fulfill(json={"state": "idle", "last_run": None, "autogen_enabled": False})
+        return
+    if path == "/api/bs/buys":
+        route.fulfill(json={"data": [], "summary": {}})
+        return
+    if path == "/api/bs/sells":
+        route.fulfill(json={"data": [], "summary": {}})
+        return
+    print("UNHANDLED API", path)
+    route.fulfill(status=404, json={"error": "unhandled mock"})
+
+
+# ─── 浏览器断言 ─────────────────────────────────────────────────────────────
+
+
+def page_metrics(page):
+    return page.evaluate(
+        """() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          bodyScrollWidth: document.body.scrollWidth,
+        })"""
+    )
+
+
+def assert_no_hscroll(page, label):
+    metrics = page_metrics(page)
+    check(
+        metrics["scrollWidth"] <= metrics["innerWidth"] + 1 and metrics["bodyScrollWidth"] <= metrics["innerWidth"] + 1,
+        f"{label} 无页面级横滚（doc={metrics['scrollWidth']} body={metrics['bodyScrollWidth']} vw={metrics['innerWidth']}）",
+    )
+
+
+def shot(page, name):
+    page.evaluate("document.fonts.ready")
+    page.screenshot(path=str(OUT / f"{name}.png"), animations="disabled")
+
+
+def wait_idle(page, selector=None):
+    page.wait_for_load_state("networkidle")
+    if selector:
+        page.locator(selector).first.wait_for(state="visible", timeout=8000)
+
+
+def locate_chrome():
+    if ARGS.chrome:
+        return ARGS.chrome
+    mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if mac.exists():
+        return str(mac)
+    return None
+
+
+CHROME = locate_chrome()
+print("Chrome:", CHROME or "playwright-default", flush=True)
+print("Evidence dir:", OUT, flush=True)
+
+with sync_playwright() as pw:
+    launch_kwargs = {
+        "headless": True,
+        "args": [
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--no-first-run",
+            "--disable-sync",
+        ],
+    }
+    if CHROME:
+        launch_kwargs["executable_path"] = CHROME
+    browser = pw.chromium.launch(**launch_kwargs)
+    context = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light", locale="zh-CN", service_workers="block")
+    context.route("**/*", handle_route)
+    page = context.new_page()
+    page.set_default_timeout(6000)
+    page_errors = []
+    page.on("pageerror", lambda exc: (page_errors.append(str(exc)), print("PAGEERROR", exc, flush=True)))
+    page.on("console", on_console_message)
+
+    # 1) 选股策略：有数、首屏、1/3/5、分组、趋势、同期、跨中心
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check("选股策略" in page.locator("header.sticky").inner_text(), "顶栏含选股策略")
+    check("操盘策略" in page.locator("header.sticky").inner_text(), "顶栏含操盘策略")
+    check("研究工具" in page.locator("header.sticky").inner_text(), "顶栏含研究工具入口")
+    check("通过组" in page.get_by_test_id("scan-quality-panel").inner_text(), "选股首屏扫描质量指标已渲染")
+    check(page.locator('[data-testid="scan-quality-panel"] .group-chart').count() >= 1, "选股首屏分组条形图已渲染")
+    check("覆盖缺口" not in page.get_by_test_id("scan-quality-panel").inner_text(), "有否决样本时主图不出现矛盾覆盖缺口")
+    check("近 60 天" in page.locator("body").inner_text(), "默认近 60 天区间说明可见")
+    check("最终入榜龙头 · 严格口径" in page.locator("body").inner_text(), "最终入榜默认严格口径")
+    trend_initial = page.locator('section[aria-label="入榜表现趋势"]').inner_text()
+    for token in ("命中率", "均最大潜在涨幅", "峰值前不利波动", "部分", "待重算"):
+        check(token in trend_initial, f"入榜趋势显示 {token}")
+    check("未成熟" not in trend_initial, "部分/待重算不再笼统混为未成熟")
+    # 1/3/5 切换指标与有效样本分母变化
+    # 首次进入若出现既有「增量回测说明」引导层，先按其设计关闭，避免遮挡后续交互。
+    if page.get_by_role("button", name="我知道了").count():
+        page.get_by_role("button", name="我知道了").click()
+        page.wait_for_timeout(100)
+    text_3 = page.get_by_test_id("scan-quality-panel").inner_text()
+    page.get_by_role("button", name="1 日", exact=True).click()
+    page.wait_for_timeout(150)
+    text_1 = page.get_by_test_id("scan-quality-panel").inner_text()
+    check(text_1 != text_3, "切换 1 日窗口指标与分母更新")
+    page.get_by_role("button", name="5 日", exact=True).click()
+    page.wait_for_timeout(150)
+    text_5 = page.get_by_test_id("scan-quality-panel").inner_text()
+    check(text_5 != text_1, "切换 5 日窗口指标与分母更新")
+    check("主窗口中位数" not in text_5 and "当前 5 日窗口" in text_5, "非主窗口不混用主窗口额外指标")
+    # 非主窗口点击分组后明细里也不得出现主窗口机会指标（F9）
+    page.locator('[data-testid="scan-quality-panel"] .group-chart button.bar-row').first.click()
+    page.wait_for_timeout(120)
+    text_5_detail = page.get_by_test_id("scan-quality-panel").inner_text()
+    check("主窗口机会指标" not in text_5_detail, "5 日窗口分组明细不混入主窗口机会指标")
+    check("5 日窗口" in text_5_detail, "5 日窗口分组明细标明当前窗口")
+    page.get_by_role("button", name="3 日", exact=True).click()
+    page.wait_for_timeout(150)
+    page.locator('[data-testid="scan-quality-panel"] .group-chart button.bar-row').first.click()
+    wait_idle(page)
+    panel_text = page.get_by_test_id("scan-quality-panel").inner_text()
+    check("分组仅提供汇总" in panel_text, "分组点击显示汇总口径说明")
+    check("主窗口中位数" in panel_text, "主窗口 3 日仍展示主窗口中位数与额外指标")
+    check("覆盖缺口" not in panel_text, "默认有效否决样本不显示覆盖缺口")
+    # 严格/宽松切换真实请求
+    before_requests = len(STATE["requests"])
+    # 标题随宽松/严格口径切换
+    check("最终入榜龙头 · 严格口径" in page.locator("body").inner_text(), "严格口径标题正确")
+    page.locator("section.panel").filter(has_text="最终入榜龙头").get_by_role("button", name="宽松口径").click()
+    page.wait_for_load_state("networkidle")
+    new_requests = STATE["requests"][before_requests:]
+    check(
+        any(req["path"] == "/api/dragons" and req["query"].get("review_caliber") == ["loose"] for req in new_requests),
+        "切换宽松口径触发 review_caliber=loose 请求",
+    )
+    check("caliber=loose" in page.url, "口径写入 URL")
+    page.get_by_text("最终入榜龙头 · 宽松口径").wait_for(timeout=4000)
+    check("最终入榜龙头 · 宽松口径" in page.locator("body").inner_text(), "宽松口径标题同步切换")
+    page.locator("section.panel").filter(has_text="最终入榜龙头").get_by_role("button", name="严格口径").click()
+    page.wait_for_load_state("networkidle")
+    check("caliber=strict" in page.url, "切回严格口径写入 URL")
+    # 趋势到明细
+    trend = page.locator('section[aria-label="入榜表现趋势"]')
+    trend.locator("button.trend-row").first.click()
+    page.wait_for_timeout(200)
+    body_text = page.locator("body").inner_text()
+    check("当前明细筛选" in body_text, "点击周/月趋势产生期间筛选")
+    check("清除期间筛选" in body_text, "期间筛选提供清除入口")
+    page.get_by_role("button", name="清除期间筛选").first.click()
+    page.wait_for_timeout(100)
+    # 同期回测
+    page.get_by_role("button", name="查看同期回测").click()
+    page.get_by_text("查看该同期回测").first.wait_for(timeout=6000)
+    sync_panel = page.locator("#selection-sync-panel")
+    check("实际覆盖" in sync_panel.inner_text(), "同期回测列出实际覆盖期")
+    check("不能证明" in sync_panel.inner_text(), "同期回测说明日期重叠不能证明来源")
+    sync_panel.get_by_text("查看该同期回测").first.click()
+    page.wait_for_url("**/account?**run_id=2**")
+    wait_idle(page, 'section[aria-label="历史批次对比"], section[aria-label="最大回撤区间"]')
+    check("run_id=2" in page.url and "from=selection" in page.url, "同期跳转保留 run_id 与来源")
+    # 返回选股恢复
+    page.get_by_role("link", name="返回选股策略").click()
+    page.wait_for_url(ORIGIN + "/**")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check("date_from=" in page.url and "from=account" in page.url, "返回选股保留同期日期与来源")
+    check("来自操盘回测" in page.locator("body").inner_text(), "返回选股显示同期来源说明")
+
+    # 首屏位置（数据态）
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    shot(page, "selection-1440")
+    assert_no_hscroll(page, "selection-1440")
+    rects = page.evaluate(
+        """() => {
+          const panel = document.querySelector('[data-testid="scan-quality-panel"]');
+          const chart = panel?.querySelector('.group-chart');
+          return {
+            panel: panel?.getBoundingClientRect().toJSON(),
+            chart: chart?.getBoundingClientRect().toJSON(),
+          };
+        }"""
+    )
+    check(rects["chart"] and rects["chart"]["bottom"] <= 900, f"1440 选股指标与分组图同屏（bottom={rects['chart']['bottom'] if rects['chart'] else None}）")
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    shot(page, "selection-1280")
+    assert_no_hscroll(page, "selection-1280")
+    rects1280 = page.evaluate(
+        """() => {
+          const panel = document.querySelector('[data-testid="scan-quality-panel"]');
+          const chart = panel?.querySelector('.group-chart');
+          return { chart: chart?.getBoundingClientRect().toJSON() };
+        }"""
+    )
+    check(rects1280["chart"] and rects1280["chart"]["bottom"] <= 800, f"1280 选股指标与分组图同屏（bottom={rects1280['chart']['bottom'] if rects1280['chart'] else None}）")
+    page.set_viewport_size({"width": 768, "height": 1024})
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    shot(page, "selection-768")
+    assert_no_hscroll(page, "selection-768")
+
+    # 2) 操盘策略：有数、四视图、深链、恢复/前进后退、下钻、对比、实验
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(ORIGIN + "/account", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("run_id=2" in page.url, "默认最新批次并写入 URL")
+    account_body = page.locator("body").inner_text()
+    for label in ("累计收益", "最大回撤", "年化夏普", "相对上证收益差"):
+        check(label in account_body, f"核心指标含 {label}")
+    check("权益与回撤" in account_body, "主曲线与回撤图同屏存在")
+    check("首次修复前高" in account_body or "最大回撤区间" in account_body, "回撤区间信息可见")
+    check("首末同日收盘" in account_body, "基准收益差口径说明可见")
+    shot(page, "account-1440")
+    assert_no_hscroll(page, "account-1440")
+    first_screen = page.evaluate(
+        """() => {
+          const h1 = document.querySelector('h1')?.getBoundingClientRect().toJSON();
+          const metrics = document.querySelector('.metric-strip')?.getBoundingClientRect().toJSON();
+          const svg = document.querySelector('[aria-label^="账户权益"] svg, [aria-label^="账户权益"]')?.getBoundingClientRect().toJSON();
+          const dd = document.querySelector('section[aria-label="最大回撤区间"]')?.getBoundingClientRect().toJSON();
+          return { h1, metrics, svg, dd, vh: window.innerHeight };
+        }"""
+    )
+    check(
+        first_screen["metrics"] and first_screen["metrics"]["bottom"] <= 900
+        and first_screen["svg"] and first_screen["svg"]["top"] < 900
+        and first_screen["svg"]["bottom"] <= 900
+        and first_screen["dd"] and first_screen["dd"]["top"] < 900,
+        f"1440 操盘身份/四指标/主图/回撤同屏（metrics.bottom={first_screen['metrics']['bottom'] if first_screen['metrics'] else None}, svg={first_screen['svg']['top'] if first_screen['svg'] else None}..{first_screen['svg']['bottom'] if first_screen['svg'] else None}, dd.top={first_screen['dd']['top'] if first_screen['dd'] else None}）",
+    )
+    # 主线稳定蓝色、基准灰虚线、回撤独立面积图
+    chart_style = page.evaluate(
+        """() => {
+          const svg = document.querySelector('[aria-label^="账户权益与回撤曲线"] svg');
+          const equity = svg?.querySelector('[data-series="equity"]');
+          const bench = svg?.querySelector('[data-series="benchmark"]');
+          const ddArea = svg?.querySelector('[data-series="drawdown-area"]');
+          return {
+            equityStroke: equity?.getAttribute('stroke') || '',
+            benchStroke: bench?.getAttribute('stroke') || '',
+            benchDash: bench?.getAttribute('stroke-dasharray') || '',
+            hasDdArea: Boolean(ddArea),
+            legend: document.body.innerText,
+          };
+        }"""
+    )
+    check(chart_style["equityStroke"] == "var(--color-normal)", "账户主线为稳定蓝色")
+    check(chart_style["benchDash"] not in ("", "none") and "灰" in chart_style["legend"], "基准为灰色虚线")
+    check(chart_style["hasDdArea"], "回撤为独立面积图")
+    check("蓝线" in chart_style["legend"] and "灰虚线" in chart_style["legend"], "图例与主线/基准样式一致")
+    # AccountStats 折叠区文案不再出现旧标签/空值乱码
+    page.get_by_text("展开更多指标与口径").click()
+    page.wait_for_timeout(120)
+    more_text = page.locator('section[aria-label="更多指标"]').inner_text()
+    check("本段已知批次平均盈亏" in more_text, "expectancy 文案改为本段已知批次平均盈亏")
+    check("期望整笔收益" not in more_text, "不再使用旧期望整笔收益文案")
+    check("含未平仓/部分卖出" in more_text, "说明 expectancy 包含未平仓/部分卖出")
+    check("null" not in more_text.lower(), "更多指标不显示 null")
+
+    # 切换视图 -> 刷新 / 前进后退仍保持
+    page.get_by_role("tab", name="盈亏诊断").click()
+    page.wait_for_url("**view=diagnosis**")
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    shot(page, "account-diagnosis-1440")
+    check("分组盈亏诊断" in page.locator("body").inner_text(), "盈亏诊断视图可见")
+    check("月度收益" in page.locator("body").inner_text(), "月度收益面板可见")
+    diag_body = page.locator("body").inner_text()
+    check("精确金额（期初盯市）" in diag_body or "精确口径" in diag_body, "本段归因口径 precise 正确识别为精确")
+    check("口径=未提供" not in diag_body, "precise 不被误标未提供")
+    # 盈亏组下钻：点击分组行展开原始持仓（1 次操作）
+    group_rows = page.locator('section[aria-label="分组盈亏诊断"] tbody tr')
+    check(group_rows.count() >= 1, "分组诊断表有分组")
+    group_rows.first.locator("button").first.click()
+    page.wait_for_timeout(150)
+    diag_text = page.locator('section[aria-label="分组盈亏诊断"]').inner_text()
+    check("原始持仓批次" in diag_text or "原始记录" in diag_text, "点击亏损/分组行展开原始记录")
+    check("样本" in diag_text and "金额覆盖" in diag_text, "分组显示样本与金额覆盖")
+    # 查看原始记录最多两次操作（上方亏损组快捷入口 -> 展开）
+    if page.get_by_role("button", name="查看该组原始记录").count():
+        page.get_by_role("button", name="查看该组原始记录").first.click()
+        page.wait_for_timeout(150)
+        check("原始持仓批次" in page.locator('section[aria-label="分组盈亏诊断"]').inner_text(), "亏损组快捷入口展开原始记录")
+    # 刷新保持诊断
+    page.reload(wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    check("view=diagnosis" in page.url and "run_id=2" in page.url, "刷新后仍为诊断视图与目标批次")
+    # 后退回概览
+    page.get_by_role("tab", name="表现概览").click()
+    page.wait_for_url("**view=overview**")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    page.get_by_role("tab", name="盈亏诊断").click()
+    page.wait_for_url("**view=diagnosis**")
+    page.go_back()
+    page.wait_for_url("**view=overview**")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("view=overview" in page.url and "run_id=2" in page.url, "后退回到概览且批次不变")
+    page.go_forward()
+    page.wait_for_url("**view=diagnosis**")
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    check("view=diagnosis" in page.url and "run_id=2" in page.url, "前进回到诊断且批次不变")
+
+    # 最大回撤一键定位原始明细
+    page.get_by_role("tab", name="表现概览").click()
+    page.wait_for_url("**view=overview**")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    page.get_by_role("button", name="最大回撤，点击直接定位最深区间原始明细").click()
+    page.wait_for_url("**view=details**")
+    page.wait_for_timeout(150)
+    details_text = page.locator("body").inner_text()
+    check("筛选来源：最大回撤区间" in details_text or "最大回撤" in details_text, "最大回撤定位到明细筛选来源")
+    check("date_from=" in page.url and "date_to=" in page.url, "最大回撤深链带日期筛选参数")
+    check("局部筛选" in details_text and "全期指标" in details_text, "局部明细保留全期指标标签说明")
+    page.get_by_role("button", name="清除筛选").click()
+    page.wait_for_timeout(100)
+    check("date_from=" not in page.url, "清除筛选移除 URL 日期条件")
+    page.get_by_role("button", name="返回表现概览图表").click()
+    page.wait_for_url("**view=overview**")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+
+    # 图表键盘与点击锁定
+    chart = page.locator('[aria-label^="账户权益与回撤曲线"]').first
+    chart.focus()
+    chart.press("Home")
+    home_text = chart.locator("span.sr-only").inner_text()
+    chart.press("End")
+    end_text = chart.locator("span.sr-only").inner_text()
+    check(home_text != end_text and "总权益" in end_text, "图表键盘 Home/End 读数可用")
+    box = chart.bounding_box()
+    check(box is not None and box["width"] > 400, "桌面图表宽度正常")
+    page.mouse.click(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.25)
+    page.wait_for_timeout(100)
+    locked = chart.locator("svg[data-locked='true'], [data-locked='true']").count()
+    check(locked >= 1, "点击图表锁定读数")
+    chart.press("Escape")
+    page.wait_for_timeout(50)
+    check(chart.locator("[data-locked='true']").count() == 0, "Escape 解除锁定")
+
+    # 批次切换 -> 刷新 / 后退仍保持目标批次
+    run_picker = page.locator('button[aria-haspopup="listbox"]').first
+    run_picker.click()
+    page.get_by_role("option").last.click()
+    page.wait_for_url("**run_id=1**")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("run_id=1" in page.url, "切换批次写入 URL run_id=1")
+    page.reload(wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("run_id=1" in page.url and "run_id=2" not in page.url, "刷新后仍是 run_id=1")
+    page.go_back()
+    page.wait_for_url("**run_id=2**")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("run_id=2" in page.url, "后退回到原批次 run_id=2")
+
+    # 失效 ID 不静默切换
+    ALLOW_CONSOLE_ERRORS += 1
+    page.goto(ORIGIN + "/account?run_id=999", wait_until="networkidle")
+    page.get_by_text("不存在或已删除").first.wait_for(timeout=5000)
+    stale_text = page.locator("body").inner_text()
+    check("链接中的回测批次 #999" in stale_text, "失效批次明确提示")
+    check("示例回测 · 方案甲" not in stale_text, "失效批次不静默展示其他批次详情")
+    shot(page, "account-stale-link")
+
+    # 同 ID 增量：确认前后、强制重取
+    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    before_snapshots = STATE["snapshot_gets"][2]
+    before_increments = len(STATE["increment_posts"])
+    page.get_by_role("button", name="批次操作").click()
+    menu = page.get_by_role("menu", name="批次操作")
+    check(menu.is_visible(), "批次操作菜单展开")
+    # 提示框在视口内且换行
+    inc_btn = menu.get_by_role("menuitem", name="增量回测")
+    inc_btn.hover()
+    page.wait_for_timeout(100)
+    tip_rects = page.locator('[role="tooltip"]').evaluate_all(
+        "els => els.filter(e => e.getBoundingClientRect().width > 0).map(e => ({left:e.getBoundingClientRect().left,right:e.getBoundingClientRect().right,width:e.getBoundingClientRect().width,sw:e.scrollWidth,cw:e.clientWidth}))"
+    )
+    check(len(tip_rects) >= 1, "增量回测提示框可见")
+    if tip_rects:
+        tip = tip_rects[0]
+        check(tip["left"] >= 0 and tip["right"] <= 1440 and tip["sw"] <= tip["cw"] + 1, f"提示框未裁切且在视口内 {tip}")
+    inc_btn.click()
+    page.get_by_text("确认增量回测").first.wait_for(timeout=4000)
+    check(len(STATE["increment_posts"]) == before_increments, "增量回测需明确确认后才 POST")
+    page.get_by_role("button", name="确认增量回测", exact=True).click()
+    page.wait_for_timeout(600)
+    check(len(STATE["increment_posts"]) == before_increments + 1, "确认后发起增量 POST")
+    check(STATE["snapshot_gets"][2] > before_snapshots, "同 ID 增量成功后强制重取详情")
+    check("run_id=2" in page.url, "同 ID 增量后仍保持当前批次")
+
+    # 对比与实验
+    page.get_by_role("tab", name="对比与实验").click()
+    page.wait_for_url("**view=experiments**")
+    page.locator('section[aria-label="历史批次对比"]').wait_for(timeout=6000)
+    before_exp_posts = len(STATE["experiment_posts"])
+    page.get_by_label("对比批次").select_option("1")
+    page.wait_for_url("**compare=1**")
+    page.get_by_text("可核实同口径").first.wait_for(timeout=6000)
+    compare_text = page.locator('section[aria-label="历史批次对比"]').inner_text()
+    check("可核实同口径" in compare_text and "个百分点" in compare_text, "同口径历史批次显示差值")
+    check("历史批次对比只描述差异" in compare_text, "历史对比注明不能证明因果")
+    check("参数差异键" in compare_text, "历史对比展示参数差异")
+    # 删除/失效对比批次提示
+    page.goto(ORIGIN + "/account?run_id=2&view=experiments&compare=999", wait_until="networkidle")
+    page.get_by_text("对比批次 #999 不存在").wait_for(timeout=5000)
+    check("对比批次 #999 不存在" in page.locator("body").inner_text(), "失效对比 ID 明确提示")
+    # 返回有效对比与实验
+    page.goto(ORIGIN + "/account?run_id=2&view=experiments&compare=1", wait_until="networkidle")
+    page.locator('section[aria-label="历史批次对比"]').wait_for(timeout=6000)
+    page.get_by_text("验证期（选型）").wait_for(timeout=5000)
+    exp_text = page.locator("body").inner_text()
+    check("验证期（选型）" in exp_text and "测试期（未参与选型）" in exp_text and "压力测试（测试期双倍滑点）" in exp_text, "实验报告分验证/测试/压力三栏")
+    check("用户策略" in exp_text and "不提供无效的内建卖出规则优化" in exp_text, "用户策略不展示误导卖出规则优化")
+    check(page.locator('section.panel').filter(has_text="账户对照实验").locator('input[type="checkbox"]').count() == 0, "用户策略实验无卖出规则复选框")
+    check("f" * 64 in exp_text, "实验报告展示候选母集指纹")
+    check("本地日线实验" in exp_text or "本地日线" in exp_text, "实验报告说明本地日线限制")
+    # 验证期差值只在验证期，测试未测不回填
+    test_phase = page.locator('[data-phase="test"]')
+    missing_row = test_phase.locator("tr", has_text="缺测变体")
+    check(missing_row.count() == 1, "测试栏存在缺测变体行")
+    if missing_row.count():
+        missing_text = missing_row.inner_text()
+        check("未测试" in missing_text or "不可用" in missing_text, "缺测试记录明确标未测试/不可用")
+        check("4.00 个百分点" not in missing_text and "6.00" not in missing_text, "验证期差值绝不回填到测试栏")
+    validation_phase = page.locator('[data-phase="validation"]')
+    val_row = validation_phase.locator("tr", has_text="缺测变体")
+    check("+4.00 个百分点" in val_row.inner_text(), "验证期差值只显示在验证栏")
+    factor_test = test_phase.locator("tr", has_text="因子门禁失败变体")
+    check(factor_test.count() == 1, "测试栏包含缺阶段变体")
+    if factor_test.count():
+        factor_text = factor_test.inner_text()
+        check("factor_model_missing" in factor_text, "缺测变体保留原始失败原因")
+        check("数据不足" in factor_text, "缺测变体显示真实状态标签")
+    validation_factor = validation_phase.locator("tr", has_text="因子门禁失败变体")
+    if validation_factor.count():
+        check("factor_model_missing" in validation_factor.inner_text(), "验证栏同样保留原始原因")
+    check("snap-2-20261226a" in compare_text and "未提供（缺 run_meta.strategy_ref）" not in compare_text, "对比展示真实 strategy_ref 冻结身份")
+    check("冻结策略身份/版本不同" in compare_text, "版本差异写入同口径提示")
+    check("日期覆盖 / 快照" in compare_text and "起始状态（继承仓）" in compare_text, "对比核对实际快照日期与期初状态")
+    check(len(STATE["experiment_posts"]) == before_exp_posts, "仅查看实验报告不触发 POST")
+    page.get_by_role("button", name="运行对照实验").click()
+    page.get_by_role("alertdialog").wait_for(timeout=3000)
+    check(page.get_by_role("alertdialog").is_visible(), "运行实验需确认弹窗")
+    check(len(STATE["experiment_posts"]) == before_exp_posts, "确认前不运行实验")
+    page.get_by_role("button", name="取消").click()
+
+    # 2b) 局部失败重试、跨中心状态保留、超 20 批次与额外批次边界
+    ALLOW_CONSOLE_ERRORS += 3
+    STATE["fail_benchmark_once"] = 1
+    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    page.get_by_test_id("aux-error").wait_for(timeout=6000)
+    aux_text = page.get_by_test_id("aux-error").inner_text()
+    check("辅助数据暂不可用" in aux_text and "重试" in aux_text, "辅助数据失败提供重试")
+    check("累计收益" in page.locator("body").inner_text() and "权益与回撤" in page.locator("body").inner_text(), "辅助失败保留核心内容")
+    page.get_by_test_id("aux-error").get_by_role("button", name="重试").click()
+    page.get_by_test_id("aux-error").wait_for(state="detached", timeout=6000)
+    check(page.locator('[data-series="benchmark"]').count() >= 1, "辅助重试后基准线恢复")
+
+    STATE["fail_positions_once"] = 1
+    page.goto(ORIGIN + "/account?run_id=2&view=diagnosis", wait_until="networkidle")
+    page.get_by_test_id("partial-error").wait_for(timeout=6000)
+    partial_text = page.get_by_test_id("partial-error").inner_text()
+    check("部分数据暂不可用" in partial_text and "重试" in partial_text, "核心部分失败提供重试")
+    check(page.locator('section[aria-label="最大回撤区间"]').count() >= 1, "核心部分失败保留成功内容")
+    page.get_by_test_id("partial-error").get_by_role("button", name="重试").click()
+    page.get_by_test_id("partial-error").wait_for(state="detached", timeout=6000)
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    check(page.locator('section[aria-label="分组盈亏诊断"] tbody tr').count() >= 1, "部分失败重试后持仓统计恢复")
+
+    # 期间贡献下钻：summary.ledger_rows 原始账本包含继承仓与未平仓
+    STATE["ledger_demo"] = True
+    page.goto(ORIGIN + "/account?run_id=2&view=diagnosis", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    page.get_by_test_id("show-all-ledger").click()
+    ledger_text = page.get_by_test_id("ledger-drilldown").inner_text()
+    check("600199" in ledger_text and "继承仓（跨段）" in ledger_text and "未平仓" in ledger_text, "原始本段账本能核对继承仓与未平仓")
+    check("600188" in ledger_text and "本段新仓" in ledger_text, "原始本段账本同时展示本段新仓")
+    check("期初数量 / 价值" in ledger_text or "期初数量" in ledger_text, "账本下钻含期初/期末与跨段字段")
+    STATE["ledger_demo"] = False
+
+    # 双向同期：操盘视图/筛选/对比原样返回
+    page.goto(ORIGIN + "/account?run_id=2&view=diagnosis&compare=1&code=600100", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    page.get_by_role("link", name="查看同期扫描表现").click()
+    page.wait_for_url(ORIGIN + "/?**from=account**")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check(
+        "from=account" in page.url
+        and "back_view=diagnosis" in page.url
+        and "back_compare=1" in page.url
+        and "back_code=600100" in page.url,
+        "同期跳转携带操盘视图/对比/筛选",
+    )
+    page.get_by_role("link", name="返回操盘批次").click()
+    page.wait_for_url("**/account?**view=diagnosis**")
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    check(
+        "run_id=2" in page.url
+        and "view=diagnosis" in page.url
+        and "compare=1" in page.url
+        and "code=600100" in page.url,
+        "返回操盘原样恢复视图/对比/筛选",
+    )
+    check(page.get_by_role("tab", name="盈亏诊断").get_attribute("aria-selected") == "true", "返回后仍选中盈亏诊断视图")
+
+    # 选股口径/窗口/趋势粒度原样返回
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    page.get_by_role("button", name="1 日", exact=True).click()
+    page.wait_for_timeout(120)
+    page.locator('section[aria-label="入榜表现趋势"]').get_by_role("button", name="按月").click()
+    page.wait_for_load_state("networkidle")
+    page.get_by_role("button", name="查看同期回测").click()
+    page.locator("#selection-sync-panel").get_by_text("查看该同期回测").first.click()
+    page.wait_for_url("**/account?**run_id=2**")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("sel_horizon=1" in page.url and "sel_trend=month" in page.url, "同期跳转携带选股窗口与趋势粒度")
+    page.get_by_role("link", name="返回选股策略").click()
+    page.wait_for_url(ORIGIN + "/**")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check("horizon=1" in page.url and "trend=month" in page.url and "from=account" in page.url, "返回选股恢复窗口与趋势粒度")
+    check(page.get_by_role("button", name="1 日", exact=True).get_attribute("aria-pressed") == "true", "返回后 1 日窗口仍激活")
+    check(page.locator('section[aria-label="入榜表现趋势"]').get_by_role("button", name="按月").get_attribute("aria-pressed") == "true", "返回后按月趋势仍激活")
+
+    # 超过 20 个历史批次时旧批次深链仍可用（前端按需取全，不改后端）
+    STATE["many_runs"] = True
+    STATE["run_list_queries"].clear()
+    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    many_body = page.locator("body").inner_text()
+    check("不存在或已删除" not in many_body and "示例回测 · 方案甲" in many_body, "超过 20 批次旧批次深链仍可用")
+    check(any(item["limit"] >= 25 for item in STATE["run_list_queries"]), "按需取全请求足够 limit")
+    STATE["many_runs"] = False
+
+    # 首日非零收益：归一基准起点与账户一致；summary sharpe=null 不回退重算
+    STATE["extra_runs"] = True
+    page.goto(ORIGIN + "/account?run_id=4&view=overview", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    first_xy = page.evaluate(
+        """() => {
+          const svg = document.querySelector('[aria-label^="账户权益与回撤曲线"] svg');
+          const parse = (series) => {
+            const d = svg?.querySelector(`[data-series="${series}"]`)?.getAttribute('d') || '';
+            const m = d.match(/M\s+([-\d.]+)\s+([-\d.]+)/);
+            return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
+          };
+          return { equity: parse('equity'), benchmark: parse('benchmark') };
+        }"""
+    )
+    check(
+        first_xy["equity"] and first_xy["benchmark"] and abs(first_xy["equity"]["y"] - first_xy["benchmark"]["y"]) < 0.8,
+        f"同起点基准按首日收盘归一（y={first_xy}）",
+    )
+    page.get_by_role("button", name="数据表").click()
+    page.locator("table.dt").first.wait_for(timeout=4000)
+    table_headers = page.locator("table.dt").first.locator("thead").inner_text()
+    check("同起点基准" in table_headers and "相对基准（百分点）" in table_headers, "数据表区分同起点基准与相对差")
+    first_row = page.locator("table.dt").first.locator("tbody tr").first.inner_text()
+    check("0.00%" in first_row and "+0.00" in first_row, "数据表首行同起点收益与差值均为 0")
+    sharpe_metric = page.locator('.metric-strip .metric-cell').nth(2).inner_text()
+    check("不可算" in sharpe_metric, "summary sharpe=null 显示不可算，不回退本地重算")
+    # 长策略名在 390 不横向溢出、不裁切
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(ORIGIN + "/account?run_id=4&view=overview", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    assert_no_hscroll(page, "account-long-name-390")
+    long_h1 = page.locator("h1").bounding_box()
+    check(
+        long_h1 is not None and long_h1["x"] >= 0 and long_h1["x"] + long_h1["width"] <= 390,
+        f"390 长策略名标题不裁切（{long_h1}）",
+    )
+    page.set_viewport_size({"width": 1440, "height": 900})
+
+    # 持平批次：0 回撤不虚构事件，夏普不可算
+    page.goto(ORIGIN + "/account?run_id=5&view=overview", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    flat_dd = page.locator('section[aria-label="最大回撤区间"]').inner_text()
+    check("本段无回撤" in flat_dd, "0 回撤明确标注本段无回撤")
+    check("已修复前高" not in flat_dd and "缺区间外前高日期" not in flat_dd, "0 回撤不虚构修复/未知前高事件")
+    flat_metric = page.locator('.metric-strip .metric-cell').nth(1).inner_text()
+    check("本段无回撤" in flat_metric, "最大回撤指标 0 回撤不显示前高→谷底")
+    check("不可算" in page.locator('.metric-strip .metric-cell').nth(2).inner_text(), "持平序列夏普不可算")
+    STATE["extra_runs"] = False
+
+    # 无否决样本样例与有否决样例分开：只有无否决时展示覆盖缺口
+    STATE["no_rejected"] = True
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    no_rej_text = page.get_by_test_id("scan-quality-panel").inner_text()
+    check("覆盖缺口" in no_rej_text and "没有否决候选" in no_rej_text, "缺否决样本样例明确展示覆盖缺口")
+    check(page.locator('[data-testid="scan-quality-panel"] .group-chart').first.locator(".bar-row").count() == 2, "无否决样例主图仅展示通过组与全候选")
+    STATE["no_rejected"] = False
+
+    # 整体 3 日 insufficient_data 时 1 日有效数据仍可切换可见
+    STATE["sparse_quality"] = True
+    page.goto(ORIGIN + "/?horizon=3", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    sparse_3 = page.get_by_test_id("scan-quality-panel").inner_text()
+    check("当前 3 日窗口暂无有效样本" in sparse_3, "整体数据不足时 3 日窗口明示无有效样本")
+    check(page.get_by_role("button", name="1 日", exact=True).count() == 1 and page.get_by_role("button", name="5 日", exact=True).count() == 1, "数据不足时仍保留 1/3/5 窗口切换")
+    page.get_by_role("button", name="1 日", exact=True).click()
+    page.wait_for_timeout(150)
+    sparse_1 = page.get_by_test_id("scan-quality-panel").inner_text()
+    check("2.10%" in sparse_1 and page.locator('[data-testid="scan-quality-panel"] .group-chart').count() >= 1, "3 日整体不足时 1 日有效数据仍可见")
+    STATE["sparse_quality"] = False
+
+    # 3) 空态与响应式、主题、弹窗、移动端
+    STATE["empty_selection"] = True
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    page.get_by_text("当前区间暂无最终入榜龙头").wait_for(timeout=5000)
+    empty_sel_text = page.locator("body").inner_text()
+    check("当前区间暂无最终入榜龙头" in empty_sel_text and "执行扫描" in empty_sel_text, "选股空态给出明确行动")
+    check("证据不足" in empty_sel_text or "没有扫描记录" in empty_sel_text, "扫描质量空/不足态独立展示")
+    check("加载失败" not in empty_sel_text, "空区间不误报加载失败")
+    shot(page, "selection-empty")
+    STATE["empty_selection"] = False
+
+    STATE["empty_runs"] = True
+    page.goto(ORIGIN + "/account", wait_until="networkidle")
+    page.evaluate("sessionStorage.clear()")
+    page.goto(ORIGIN + "/account", wait_until="networkidle")
+    page.get_by_text("还没有操盘回测记录").wait_for(timeout=5000)
+    empty_acc_text = page.locator("body").inner_text()
+    check("新建回测" in empty_acc_text and "操盘策略配置" in empty_acc_text and "查看选股表现" in empty_acc_text, "操盘空态提供三项行动入口")
+    shot(page, "account-empty")
+    STATE["empty_runs"] = False
+
+    # 390 / 768 / 1280 / 1440 响应式与明暗主题
+    viewports = [(390, 844), (768, 1024), (1280, 800), (1440, 900)]
+    for width, height in viewports:
+        page.set_viewport_size({"width": width, "height": height})
+        page.evaluate("window.scrollTo(0,0)")
+        page.goto(ORIGIN + "/", wait_until="networkidle")
+        wait_idle(page, '[data-testid="scan-quality-panel"]')
+        assert_no_hscroll(page, f"selection-{width}")
+        if width == 390:
+            primary_text = page.locator("header.sticky").inner_text()
+            check("选股策略" in primary_text and "操盘策略" in primary_text, "390 顶栏两个中心同时可见")
+            primary_boxes = page.locator("header nav a.nav-primary").evaluate_all(
+                "els => els.map(e => e.getBoundingClientRect().toJSON())"
+            )
+            check(all(box["left"] >= 0 and box["right"] <= 390 for box in primary_boxes), "390 双中心入口在视口内")
+            header_h = page.locator("header.sticky").evaluate("e => e.getBoundingClientRect().height")
+            check(header_h <= 70, f"390 顶栏紧凑单行（h={header_h}）")
+            sel_metrics = page.locator('[data-testid="scan-quality-panel"] .metric-strip').bounding_box()
+            sel_chart = page.locator('[data-testid="scan-quality-panel"] .group-chart').first.bounding_box()
+            sel_visible = (
+                min(sel_chart["y"] + sel_chart["height"], 844) - max(sel_chart["y"], 0)
+                if sel_chart
+                else 0
+            )
+            check(
+                sel_metrics is not None and sel_metrics["y"] + sel_metrics["height"] <= 844
+                and sel_chart is not None and sel_chart["y"] < 844 and sel_chart["height"] >= 100 and sel_visible >= 80,
+                f"390 选股四指标与主图绘图区在首屏可见（metrics.bottom={sel_metrics['y'] + sel_metrics['height'] if sel_metrics else None}, chart={sel_chart['y'] if sel_chart else None}..{sel_chart['y'] + sel_chart['height'] if sel_chart else None}, visible={sel_visible}）",
+            )
+            shot(page, "selection-390")
+            chart_width = page.locator('[data-testid="scan-quality-panel"]').evaluate("e => e.getBoundingClientRect().width")
+            check(chart_width >= 300, "390 选股主图/面板宽度可用")
+            # 移动端工具菜单可达
+            page.locator("header.sticky").get_by_role("button", name="研究工具").click()
+            check(page.get_by_role("menu", name="研究工具").is_visible(), "390 研究工具菜单展开")
+            page.keyboard.press("Escape")
+        elif width == 768:
+            shot(page, "selection-768")
+        elif width == 1280:
+            shot(page, "selection-1280")
+        else:
+            shot(page, "selection-1440")
+        if width in (390, 1440):
+            page.get_by_role("button", name="深色", exact=True).click()
+            shot(page, f"selection-{width}-dark")
+            check(page.evaluate("document.documentElement.dataset.theme") == "dark", f"{width} 深色主题生效")
+            page.get_by_role("button", name="浅色", exact=True).click()
+            check(page.evaluate("document.documentElement.dataset.theme") == "light", f"{width} 浅色主题恢复")
+
+        page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+        wait_idle(page, 'section[aria-label="最大回撤区间"]')
+        assert_no_hscroll(page, f"account-{width}")
+        if width == 390:
+            header_h = page.locator("header.sticky").evaluate("e => e.getBoundingClientRect().height")
+            check(header_h <= 70, f"390 操盘顶栏紧凑（h={header_h}）")
+            metric_boxes = page.locator(".metric-strip .metric-cell").evaluate_all(
+                "els => els.map(e => e.getBoundingClientRect().toJSON())"
+            )
+            check(len(metric_boxes) == 4 and all(box["width"] > 100 for box in metric_boxes), "390 操盘四项核心指标可见")
+            chart_box = page.locator('[aria-label^="账户权益与回撤曲线"]').first.bounding_box()
+            check(chart_box is not None and chart_box["width"] >= 300 and chart_box["width"] <= 390, f"390 操盘主图宽度适配 {chart_box['width'] if chart_box else None}")
+            acc_metrics = page.locator(".metric-strip").bounding_box()
+            acc_svg = page.locator('[aria-label^="账户权益与回撤曲线"] svg').bounding_box()
+            acc_visible = (
+                min(acc_svg["y"] + acc_svg["height"], 844) - max(acc_svg["y"], 0)
+                if acc_svg
+                else 0
+            )
+            check(
+                acc_metrics is not None and acc_metrics["y"] + acc_metrics["height"] <= 844
+                and acc_svg is not None and acc_svg["y"] < 844 and acc_visible >= 160,
+                f"390 操盘四指标与实际绘图区首屏可见（metrics.bottom={acc_metrics['y'] + acc_metrics['height'] if acc_metrics else None}, svg={acc_svg['y'] if acc_svg else None}..{acc_svg['y'] + acc_svg['height'] if acc_svg else None}, visible={acc_visible}）",
+            )
+            shot(page, "account-390")
+            # 窄屏弹窗不裁切
+            page.get_by_role("button", name="新建回测").first.click()
+            modal = page.locator('[role="dialog"]')
+            modal.wait_for(timeout=4000)
+            modal_rect = modal.evaluate("e => ({rect:e.getBoundingClientRect().toJSON(), sw:e.scrollWidth, cw:e.clientWidth, vw:window.innerWidth, vh:window.innerHeight})")
+            rect = modal_rect["rect"]
+            check(rect["left"] >= 0 and rect["right"] <= 390 and rect["top"] >= 0 and rect["bottom"] <= 844 + 1, f"390 弹窗在视口内 {rect}")
+            check(modal_rect["sw"] <= modal_rect["cw"] + 1, "390 弹窗内容不横向裁切")
+            shot(page, "account-modal-390")
+            page.keyboard.press("Escape")
+            # 窄屏提示框不裁切
+            page.get_by_role("button", name="批次操作").click()
+            page.get_by_role("menuitem", name="增量回测").hover()
+            page.wait_for_timeout(100)
+            tip_rects = page.locator('[role="tooltip"]').evaluate_all(
+                "els => els.filter(e => e.getBoundingClientRect().width > 0).map(e => ({left:e.getBoundingClientRect().left,right:e.getBoundingClientRect().right,sw:e.scrollWidth,cw:e.clientWidth}))"
+            )
+            check(all(t["left"] >= 0 and t["right"] <= 390 and t["sw"] <= t["cw"] + 1 for t in tip_rects), f"390 提示框不裁切 {tip_rects}")
+            page.keyboard.press("Escape")
+            page.get_by_role("button", name="深色", exact=True).click()
+            shot(page, "account-390-dark")
+            page.get_by_role("button", name="浅色", exact=True).click()
+        elif width == 768:
+            shot(page, "account-768")
+            # 触摸/窄屏诊断表局部滚动
+            assert_no_hscroll(page, "account-768")
+        elif width == 1280:
+            shot(page, "account-1280")
+            h1 = page.locator("h1").bounding_box()
+            chart_box = page.locator('[aria-label^="账户权益与回撤曲线"]').first.bounding_box()
+            dd_box = page.locator('section[aria-label="最大回撤区间"]').bounding_box()
+            check(h1 is not None and chart_box is not None and dd_box is not None and chart_box["y"] < 800 and chart_box["y"] + chart_box["height"] <= 800 and dd_box["y"] < 800, f"1280 操盘首屏同时可见身份/主图/回撤（chart={chart_box['y'] if chart_box else None}..{(chart_box['y']+chart_box['height']) if chart_box else None}, dd.y={dd_box['y'] if dd_box else None}）")
+            page.get_by_role("button", name="深色", exact=True).click()
+            shot(page, "account-1280-dark")
+            page.get_by_role("button", name="浅色", exact=True).click()
+        else:
+            shot(page, "account-1440")
+
+    # 策略配置页历史结果与浏览不改变选择
+    page.set_viewport_size({"width": 1280, "height": 900})
+    page.goto(ORIGIN + "/strategies?strategy=user:sample_alpha", wait_until="networkidle")
+    page.get_by_text("该策略的历史回测结果").wait_for(timeout=5000)
+    strat_text = page.locator("body").inner_text()
+    check("操盘策略配置" in strat_text, "策略配置页新标题可见")
+    check("示例回测 · 方案甲" in strat_text and "查看该历史结果" in strat_text, "策略配置页按所选策略展示历史结果")
+    check("浏览不改变已保存选择" in strat_text, "策略配置页说明浏览不改变已保存选择")
+    shot(page, "strategies-1280")
+
+    # 买卖点回放页重命名
+    page.goto(ORIGIN + "/bs", wait_until="networkidle")
+    page.wait_for_timeout(300)
+    bs_text = page.locator("body").inner_text()
+    check("买卖点回放" in bs_text and "假想信号研究" in bs_text, "买卖点回放页命名与假想信号研究说明")
+    check("策略回测" not in page.locator("header.sticky").inner_text(), "导航不再使用策略回测旧称")
+    shot(page, "bs-1280")
+
+    browser.close()
+
+check(not page_errors, f"无页面脚本/控制台错误：{page_errors[:3]}")
+
+print("\nSummary:", f"{CHECKS - len(FAILURES)}/{CHECKS} checks passed", flush=True)
+if FAILURES:
+    print("Failures:", flush=True)
+    for item in FAILURES:
+        print(" -", item, flush=True)
+    sys.exit(1)
+print("Screenshots saved to", OUT, flush=True)

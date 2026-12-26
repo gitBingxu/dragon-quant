@@ -23,10 +23,12 @@ export function EquityCurve({
   data,
   benchmark,
   trades = [],
+  benchmarkLoading = false,
 }: {
   data: AccountSnapshot[];
   benchmark: AccountBenchmarkPoint[];
   trades?: AccountTrade[];
+  benchmarkLoading?: boolean;
 }) {
   const [showTable, setShowTable] = useState(false);
   const [showBenchmark, setShowBenchmark] = useState(true);
@@ -66,7 +68,6 @@ export function EquityCurve({
       ? selectedSameStartPct - selectedBench.cumulative_return
       : null;
   const disclosure = `${sameStart.disclosure} 账户主线按稳定蓝色显示，基准为灰色虚线；回撤为下方独立面积图（绿=下行）。涨跌红绿语义仅用于收益数字与分段，不改变主线颜色。`;
-  const description = "蓝线账户权益，灰虚线同首日收盘归一基准；下方面积为回撤。";
 
   return (
     <Section
@@ -78,7 +79,6 @@ export function EquityCurve({
           </HintIcon>
         </span>
       }
-      description={description}
       descriptionClassName="hidden sm:block"
       right={
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -121,11 +121,13 @@ export function EquityCurve({
             {showBenchmark && benchmarkReady ? (
               <Legend
                 color={BENCH_COLOR}
-                label="上证（同首日归一·灰虚线）"
+                label="上证基准（灰虚线·同首日归一）"
                 dashed
               />
             ) : null}
-            {!benchmarkReady ? (
+            {benchmarkLoading ? (
+              <span role="status">正在读取上证基准…</span>
+            ) : !benchmarkReady ? (
               <span className="text-caption text-warning">
                 基准缺日可能沿用前一有效收盘；{sameStart.disclosure}
               </span>

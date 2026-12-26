@@ -11,9 +11,18 @@ import { fetchScanQuality, type ScanQuality } from "../../api/research";
 import { fetchReviewJobStatus } from "../../api/review";
 import { PageHeader } from "../../components/PageHeader";
 import { EmptyState } from "../../components/EmptyState";
+import { HintIcon } from "../../components/HintIcon";
 import { ScanQualityPanel } from "../../components/ScanQualityPanel";
+import { SkeletonDataTable } from "../../components/Skeleton";
 import { IconAlert } from "../../components/icons-extra";
-import { effectiveCaliber, resolveSortField } from "../../lib/caliber";
+import {
+  DEFAULT_DRAGON_STATUS,
+  dragonStatusLabel,
+  effectiveCaliber,
+  filterDragonsByStatus,
+  normalizeDragonStatus,
+  resolveSortField,
+} from "../../lib/caliber";
 import { formatDateInput } from "../../lib/format";
 import {
   computeSelectionTrend,
@@ -36,7 +45,8 @@ import {
 /** 前端固定 v2；页面不再读取 ?source query（旧 v1 深链按 v2 渲染）。 */
 const DEFAULT_FILTERS: DragonFilters = {
   review_caliber: "strict",
-  // 默认展示全部派生状态：待回测不能被默认筛选隐藏成 0（D4/R6）。
+  status: DEFAULT_DRAGON_STATUS,
+  // 默认只展示已完成；仍可切换「全部状态」或其它合法状态查看待回测/待重算。
   // 列表默认按入选日倒序：最新入选的龙头排在最前。
   sort_by: "trade_date",
   sort_dir: "desc",
@@ -88,6 +98,19 @@ function parseTrendGranularity(raw: string | null | undefined): "week" | "month"
   return null;
 }
 
+/** 服务端请求条件指纹（不含仅客户端生效的 status）。 */
+function selectionQueryKey(filters: DragonFilters): string {
+  const source = filters as unknown as Record<string, unknown>;
+  const normalized: Record<string, unknown> = {};
+  for (const key of Object.keys(source).sort()) {
+    if (key === "status") continue;
+    normalized[key] = source[key] ?? "";
+  }
+  return JSON.stringify(normalized);
+}
+
+type QueryLoadingMode = "skeleton" | "updating" | null;
+
 function readStoredSelection(): StoredSelection | null {
   try {
     const raw = window.sessionStorage.getItem(STORAGE_KEY);
@@ -121,14 +144,16 @@ function resolveInitialState(): {
     storedFilters.date_from ||
     shiftDays(DEFAULT_RANGE_DAYS);
   const dateTo = params.get("date_to") || storedFilters.date_to || todayInput();
+  const caliber = parseCaliber(
+    params.get("caliber") || params.get("review_caliber") || storedFilters.review_caliber
+  );
   const filters: DragonFilters = {
     ...DEFAULT_FILTERS,
     ...storedFilters,
     date_from: dateFrom,
     date_to: dateTo,
-    review_caliber: parseCaliber(
-      params.get("caliber") || params.get("review_caliber") || storedFilters.review_caliber
-    ),
+    review_caliber: caliber,
+    status: normalizeDragonStatus(storedFilters.status, caliber),
     sort_by: DEFAULT_FILTERS.sort_by,
     sort_dir: DEFAULT_FILTERS.sort_dir,
   };
@@ -181,8 +206,15 @@ export function DragonsPage() {
   );
   const [rangeOpen, setRangeOpen] = useState(false);
   const [rawData, setRawData] = useState<Dragon[]>([]);
+  const [queryLoadingMode, setQueryLoadingMode] = useState<QueryLoadingMode>("skeleton");
   const [sort, setSort] = useState<SortState>({ by: "trade_date", dir: "desc" });
   const [responseCaliber, setResponseCaliber] = useState<ReviewCaliber>("strict");
+  const [appliedStatus, setAppliedStatus] = useState<string>(() =>
+    normalizeDragonStatus(
+      initial.filters.status,
+      effectiveCaliber(initial.filters.review_caliber)
+    )
+  );
   const [error, setError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [selected, setSelected] = useState<{ date: string; code: string } | null>(null);
@@ -191,8 +223,10 @@ export function DragonsPage() {
 
   // 扫描质量独立请求：失败只影响诊断区，不清空最终入榜榜单。
   const [quality, setQuality] = useState<ScanQuality | null>(null);
-  const [qualityLoading, setQualityLoading] = useState(false);
+  const [qualityLoading, setQualityLoading] = useState(true);
   const [qualityError, setQualityError] = useState<string | null>(null);
+  const [qualityLoadedKey, setQualityLoadedKey] = useState<string | null>(null);
+  const [qualityErrorKey, setQualityErrorKey] = useState<string | null>(null);
   const [qualityRetry, setQualityRetry] = useState(0);
   const qualitySeq = useRef(0);
 
@@ -205,26 +239,45 @@ export function DragonsPage() {
   // 单调递增的请求序号：只接受最后一次查询的响应，防止慢的旧请求覆盖新结果。
   const requestSeq = useRef(0);
   const initialised = useRef(false);
+  const loadedQueryKey = useRef<string | null>(null);
   // 最近一次真正提交的筛选：回测作业完成后按它刷新，保留用户当前筛选。
   const appliedFilters = useRef<DragonFilters>(initial.filters);
   const tableAnchor = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async (next: DragonFilters): Promise<LoadOutcome> => {
     const seq = ++requestSeq.current;
-    appliedFilters.current = next;
+    const nextCaliber = effectiveCaliber(next.review_caliber);
+    const nextStatus = normalizeDragonStatus(next.status, nextCaliber);
+    const normalizedNext: DragonFilters = {
+      ...next,
+      review_caliber: nextCaliber,
+      status: nextStatus,
+    };
+    appliedFilters.current = normalizedNext;
+    // 状态由客户端按服务端 derived_status 精炼过滤，不把 status 传给 /api/dragons。
+    const requestFilters: DragonFilters = { ...normalizedNext };
+    delete requestFilters.status;
+    const requestKey = selectionQueryKey(requestFilters);
+    setQueryLoadingMode(
+      loadedQueryKey.current === requestKey ? "updating" : "skeleton"
+    );
     try {
-      const resp = await fetchDragons(next);
+      const resp = await fetchDragons(requestFilters);
       if (seq !== requestSeq.current) return { kind: "stale" };
       setRawData(resp.data || []);
       setSummary(resp.summary);
       setCoverage(resp.coverage ?? null);
-      setResponseCaliber(effectiveCaliber(next.review_caliber));
-      setSort({ by: next.sort_by, dir: next.sort_dir as "asc" | "desc" });
+      setResponseCaliber(nextCaliber);
+      setAppliedStatus(nextStatus);
+      setSort({ by: normalizedNext.sort_by, dir: normalizedNext.sort_dir as "asc" | "desc" });
+      loadedQueryKey.current = requestKey;
+      setQueryLoadingMode(null);
       setError(null);
       return { kind: "ok", resp };
     } catch (exc) {
       if (seq !== requestSeq.current) return { kind: "stale" };
       // 刷新失败保留最近一次有效数据（不制造伪空态），只显示错误。
+      setQueryLoadingMode(null);
       setError(exc instanceof Error ? exc.message : String(exc));
       return {
         kind: "error",
@@ -248,19 +301,27 @@ export function DragonsPage() {
   // 扫描质量独立请求（与 dragons 请求互不阻塞）。
   useEffect(() => {
     const seq = ++qualitySeq.current;
-    if (!appliedRange.dateFrom || !appliedRange.dateTo) return;
+    const rangeKey = `${appliedRange.dateFrom}|${appliedRange.dateTo}`;
+    if (!appliedRange.dateFrom || !appliedRange.dateTo) {
+      setQualityLoading(false);
+      return;
+    }
     setQualityLoading(true);
     setQualityError(null);
+    setQualityErrorKey(null);
     setQuality(null);
     fetchScanQuality(appliedRange.dateFrom, appliedRange.dateTo)
       .then((payload) => {
         if (seq !== qualitySeq.current) return;
         setQuality(payload);
+        setQualityLoadedKey(rangeKey);
       })
       .catch((exc: unknown) => {
         if (seq !== qualitySeq.current) return;
         setQuality(null);
+        setQualityLoadedKey(null);
         setQualityError(exc instanceof Error ? exc.message : String(exc));
+        setQualityErrorKey(rangeKey);
       })
       .finally(() => {
         if (seq === qualitySeq.current) setQualityLoading(false);
@@ -297,6 +358,7 @@ export function DragonsPage() {
         date_from: nextFrom,
         date_to: nextTo,
         review_caliber: nextCaliber,
+        status: normalizeDragonStatus(appliedFilters.current.status, nextCaliber),
       };
       setFilters(next);
       setPeriodFilter(null);
@@ -354,11 +416,13 @@ export function DragonsPage() {
       }
       setValidationError(null);
       setPeriodFilter(null);
+      const caliber = effectiveCaliber(next.review_caliber);
       const normalized: DragonFilters = {
         ...next,
         date_from: from,
         date_to: to,
-        review_caliber: effectiveCaliber(next.review_caliber),
+        review_caliber: caliber,
+        status: normalizeDragonStatus(next.status, caliber),
         sort_by: DEFAULT_FILTERS.sort_by,
         sort_dir: DEFAULT_FILTERS.sort_dir,
       };
@@ -386,7 +450,6 @@ export function DragonsPage() {
   const onReset = useCallback(() => {
     const next: DragonFilters = {
       ...DEFAULT_FILTERS,
-      status: "",
       date_from: shiftDays(DEFAULT_RANGE_DAYS),
       date_to: todayInput(),
     };
@@ -396,13 +459,14 @@ export function DragonsPage() {
   const onCaliberSegment = useCallback(
     (caliber: ReviewCaliber) => {
       const patch: Partial<DragonFilters> = { review_caliber: caliber };
-      if (caliber === "loose" && (filters.status === "pending_recompute" || filters.status === "cannot_evaluate")) {
-        patch.status = "";
-      }
-      const next = { ...filters, ...patch };
+      const next = {
+        ...filters,
+        ...patch,
+        status: normalizeDragonStatus(appliedStatus, caliber),
+      };
       applyFilters(next);
     },
-    [applyFilters, filters]
+    [applyFilters, appliedStatus, filters]
   );
 
   const onHorizonChange = useCallback(
@@ -504,10 +568,19 @@ export function DragonsPage() {
     [sortedData, responseCaliber, trendGranularity]
   );
 
-  const displayedData = useMemo(
-    () => filterByTrendPeriod(sortedData, periodFilter, trendGranularity),
-    [sortedData, periodFilter, trendGranularity]
+  const statusFilteredData = useMemo(
+    () => filterDragonsByStatus(sortedData, appliedStatus),
+    [sortedData, appliedStatus]
   );
+
+  const displayedData = useMemo(
+    () => filterByTrendPeriod(statusFilteredData, periodFilter, trendGranularity),
+    [statusFilteredData, periodFilter, trendGranularity]
+  );
+
+  const onShowAllStatuses = useCallback(() => {
+    applyFilters({ ...appliedFilters.current, status: "" });
+  }, [applyFilters]);
 
   const overlappingRuns = useMemo(() => {
     if (!syncRuns) return [];
@@ -600,6 +673,20 @@ export function DragonsPage() {
     return `/account?${params.toString()}`;
   };
 
+  const qualityRangeKey = `${appliedRange.dateFrom}|${appliedRange.dateTo}`;
+  const qualityForPanel =
+    qualityLoadedKey === qualityRangeKey ? quality : null;
+  const qualityErrorForPanel =
+    qualityErrorKey === qualityRangeKey ? qualityError : null;
+  const qualityLoadingForPanel =
+    Boolean(appliedRange.dateFrom && appliedRange.dateTo) &&
+    (qualityLoading || (qualityLoadedKey !== qualityRangeKey && !qualityErrorForPanel));
+  const queryInitialLoading = queryLoadingMode === "skeleton";
+  const queryUpdating = queryLoadingMode === "updating";
+  const displayCaliber = queryInitialLoading
+    ? effectiveCaliber(appliedFilters.current.review_caliber)
+    : responseCaliber;
+
   return (
     <>
       <PageHeader
@@ -644,7 +731,7 @@ export function DragonsPage() {
         </div>
       ) : null}
 
-      <section className="selection-controls panel mb-2 sm:mb-3">
+      <section className="selection-controls panel mb-3">
         <button
           type="button"
           className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left sm:hidden"
@@ -665,7 +752,7 @@ export function DragonsPage() {
         </button>
         <div
           id="selection-range-panel"
-          className={`panel-body ${rangeOpen ? "flex" : "hidden sm:flex"} flex-wrap items-end gap-3 py-2 sm:py-3`}
+          className={`panel-body ${rangeOpen ? "flex" : "hidden sm:flex"} flex-wrap items-end gap-2.5 py-2 sm:py-2.5`}
         >
           <div className="hidden min-w-0 sm:block">
             <div className="text-caption font-semibold tracking-[0.08em] text-ink-3">
@@ -828,49 +915,40 @@ export function DragonsPage() {
         </section>
       ) : null}
 
-      <div className="mb-3 grid gap-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-        <ScanQualityPanel
-          data={quality}
-          loading={qualityLoading}
-          error={qualityError}
-          onRetry={() => setQualityRetry((value) => value + 1)}
-          horizon={horizon}
-          onHorizonChange={onHorizonChange}
-          title="筛选诊断 · 原始候选事后表现"
-          compact
-        />
-        <SelectionTrend
-          points={trendPoints}
-          caliber={responseCaliber}
-          summary={summary}
-          granularity={trendGranularity}
-          onGranularityChange={onTrendGranularityChange}
-          activeKey={periodFilter}
-          onSelect={(key) => {
-            onSelectTrendPeriod(key);
-            if (key && tableAnchor.current) {
-              tableAnchor.current.scrollIntoView({ behavior: "smooth", block: "start" });
-            }
-          }}
-        />
-      </div>
-
       {error ? (
-        <div className="alert-danger mb-3 flex items-center gap-2 rounded-lg px-3.5 py-2.5 text-body">
-          <IconAlert size={15} />
-          加载失败：{error}
+        <div className="alert-danger mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3.5 py-2.5 text-body">
+          <span className="flex items-center gap-2">
+            <IconAlert size={15} />
+            加载失败：{error}
+            {summary ? "。入榜统计、趋势与明细保留上一次成功查询的结果。" : null}
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => load(appliedFilters.current)}
+          >
+            重试
+          </button>
         </div>
       ) : null}
 
-      <div className="grid gap-3">
-        <section className="panel">
-          <header className="panel-head flex-wrap">
+      <div
+        className="selection-page-stack flex flex-col gap-3"
+        aria-busy={queryInitialLoading || queryUpdating}
+      >
+        {queryUpdating ? (
+          <span className="sr-only" role="status">
+            正在更新筛选结果…
+          </span>
+        ) : null}
+        <section className="panel" aria-label="最终入榜龙头概览">
+          <header className="panel-head flex-wrap items-center">
             <div className="min-w-0">
               <h2 className="panel-title">
-                最终入榜龙头 · {responseCaliber === "strict" ? "严格口径" : "宽松口径"}
+                最终入榜龙头 · {displayCaliber === "strict" ? "严格口径" : "宽松口径"}
               </h2>
               <p className="panel-desc">
-                最终入榜经过 Top N 与五日去重；{responseCaliber === "strict" ? "严格口径默认展示" : "宽松口径仅作切换对照"}，成熟样本独立分母，与上方扫描全候选研究不可相减推算。
+                最终入榜经过 Top N 与五日去重；{displayCaliber === "strict" ? "严格口径默认展示" : "宽松口径仅作切换对照"}，成熟样本独立分母，与扫描全候选研究不可相减推算。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -878,8 +956,8 @@ export function DragonsPage() {
                 <button
                   type="button"
                   className="seg-item"
-                  data-active={responseCaliber === "strict"}
-                  aria-pressed={responseCaliber === "strict"}
+                  data-active={displayCaliber === "strict"}
+                  aria-pressed={displayCaliber === "strict"}
                   onClick={() => onCaliberSegment("strict")}
                 >
                   严格口径
@@ -887,23 +965,29 @@ export function DragonsPage() {
                 <button
                   type="button"
                   className="seg-item"
-                  data-active={responseCaliber === "loose"}
-                  aria-pressed={responseCaliber === "loose"}
+                  data-active={displayCaliber === "loose"}
+                  aria-pressed={displayCaliber === "loose"}
                   onClick={() => onCaliberSegment("loose")}
                 >
                   宽松口径
                 </button>
               </div>
-              <span className="text-caption text-ink-3">
+              <span className="hidden text-caption text-ink-3 sm:inline">
                 宽松仅作切换对照，不等于入场可成交
+              </span>
+              <span className="sm:hidden">
+                <HintIcon label="宽松口径仅作切换对照，不等于入场可成交" align="end">
+                  宽松仅作切换对照，不等于入场可成交
+                </HintIcon>
               </span>
             </div>
           </header>
-          <div className="panel-body">
+          <div className="panel-body py-3">
             <SummaryCards
               summary={summary}
               coverage={coverage}
-              caliber={responseCaliber}
+              caliber={displayCaliber}
+              loading={queryInitialLoading}
               pendingHeader={review.action}
               pendingFooter={
                 <>
@@ -915,22 +999,51 @@ export function DragonsPage() {
           </div>
         </section>
 
-        <div ref={tableAnchor} className="scroll-mt-20">
+        <div className="selection-overview-grid grid gap-3 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)] lg:items-stretch">
+          <ScanQualityPanel
+            data={queryInitialLoading ? null : qualityForPanel}
+            loading={queryInitialLoading || qualityLoadingForPanel}
+            error={queryInitialLoading ? null : qualityErrorForPanel}
+            onRetry={() => setQualityRetry((value) => value + 1)}
+            horizon={horizon}
+            onHorizonChange={onHorizonChange}
+            title="筛选诊断 · 原始候选事后表现"
+            compact
+          />
+          <SelectionTrend
+            points={trendPoints}
+            caliber={displayCaliber}
+            summary={summary}
+            granularity={trendGranularity}
+            onGranularityChange={onTrendGranularityChange}
+            activeKey={periodFilter}
+            loading={queryInitialLoading}
+            onSelect={(key) => {
+              onSelectTrendPeriod(key);
+              if (key && tableAnchor.current) {
+                tableAnchor.current.scrollIntoView({ behavior: "smooth", block: "start" });
+              }
+            }}
+          />
+        </div>
+
+
+        <div ref={tableAnchor} className="grid scroll-mt-20 gap-3">
           <FilterBar
             filters={filters}
-            count={displayedData.length}
+            count={summary ? displayedData.length : null}
+            loading={queryInitialLoading}
             onChange={onChange}
             onSearch={onSearch}
             onReset={onReset}
           />
-        </div>
 
-        {periodFilter ? (
+        {periodFilter && !queryInitialLoading ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand-focus bg-brand-soft px-3.5 py-2 text-body text-brand-bright">
             <span>
               当前明细筛选：{periodFilterLabel(periodFilter, trendGranularity)}
               <span className="ml-2 text-ink-2">
-                显示 {displayedData.length} / {sortedData.length} 条
+                显示 {displayedData.length} / {statusFilteredData.length} 条
               </span>
             </span>
             <button
@@ -943,33 +1056,76 @@ export function DragonsPage() {
           </div>
         ) : null}
 
-        {displayedData.length === 0 && !error ? (
+        {queryInitialLoading ? (
+          <div className="panel overflow-hidden" aria-busy="true">
+            <span className="sr-only" role="status">
+              正在加载最终入榜明细…
+            </span>
+            <SkeletonDataTable rows={6} columns={14} minWidth={1220} footer />
+          </div>
+        ) : error && !summary ? (
           <div className="panel p-0">
-            <EmptyState
-              title="当前区间暂无最终入榜龙头"
-              description="可调整入选日期区间，或显式执行扫描/增量回测后再查看；不会用其他批次冒充。"
-              action={
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <Link to="/scans" className="btn btn-primary">
-                    执行扫描
-                  </Link>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => {
-                      const next: DragonFilters = {
-                        ...DEFAULT_FILTERS,
-                        date_from: shiftDays(DEFAULT_RANGE_DAYS),
-                        date_to: todayInput(),
-                      };
-                      applyFilters(next);
-                    }}
-                  >
-                    重置近 60 天
-                  </button>
-                </div>
-              }
-            />
+            <EmptyState title="入榜明细暂不可用" description="请使用上方的重试按钮重新读取。" />
+          </div>
+        ) : displayedData.length === 0 && !error ? (
+          <div className="panel p-0">
+            {sortedData.length > 0 ? (
+              <EmptyState
+                title="当前筛选无匹配记录"
+                description={`所选区间有 ${sortedData.length} 条最终入榜记录，但当前状态「${dragonStatusLabel(appliedStatus)}」${periodFilter ? "与期间筛选共同作用" : ""}下没有匹配；可查看全部状态或重置筛选。`}
+                action={
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {appliedStatus ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={onShowAllStatuses}
+                      >
+                        查看全部状态
+                      </button>
+                    ) : null}
+                    {periodFilter ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => onSelectTrendPeriod(null)}
+                      >
+                        清除期间筛选
+                      </button>
+                    ) : null}
+                    <button type="button" className="btn btn-ghost" onClick={onReset}>
+                      重置筛选
+                    </button>
+                  </div>
+                }
+              />
+            ) : (
+              <EmptyState
+                title="当前区间暂无最终入榜龙头"
+                description="可调整入选日期区间，或显式执行扫描/增量回测后再查看；不会用其他批次冒充。"
+                action={
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Link to="/scans" className="btn btn-primary">
+                      执行扫描
+                    </Link>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        const next: DragonFilters = {
+                          ...DEFAULT_FILTERS,
+                          date_from: shiftDays(DEFAULT_RANGE_DAYS),
+                          date_to: todayInput(),
+                        };
+                        applyFilters(next);
+                      }}
+                    >
+                      重置近 60 天
+                    </button>
+                  </div>
+                }
+              />
+            )}
           </div>
         ) : (
           <DragonTable
@@ -982,8 +1138,10 @@ export function DragonsPage() {
         )}
 
         <RecentDragons
+          loading={queryInitialLoading}
           onSelect={(date, code) => setSelected({ date, code })}
         />
+        </div>
       </div>
 
       <DragonDetailDrawer

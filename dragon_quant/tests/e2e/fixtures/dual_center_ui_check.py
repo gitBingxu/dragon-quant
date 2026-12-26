@@ -378,9 +378,9 @@ def empty_quality():
 SELECTION_ROWS = []
 selection_dates = [
     day
-    for day in RECENT_DAYS[-60:]
+    for day in RECENT_DAYS[-70:]
     if dt.date.fromisoformat(day).weekday() in (0, 2, 4)
-][-18:]
+][-39:]
 for index, trade_date in enumerate(selection_dates):
     code = f"600{100 + index % 5:03d}"
     strict_completed = index % 4 != 3
@@ -464,6 +464,12 @@ for index, trade_date in enumerate(selection_dates):
 def selection_summary(rows):
     """直接复用后端 summarize_review_rows，保持真实字段与 0-100 口径。"""
     return summarize_review_rows(rows, source="v2", include_derived_counts=True)
+
+def with_caliber_status(rows, caliber):
+    """与后端一致：宽松 derived_status 取 review_status，严格取严格侧派生状态。"""
+    if caliber != "loose":
+        return rows
+    return [{**row, "derived_status": row["review_status"]} for row in rows]
 
 
 def make_account_sample(rid: int):
@@ -811,6 +817,8 @@ STATE = {
     "no_rejected": False,
     "fail_benchmark_once": 0,
     "fail_positions_once": 0,
+    "fail_dragons_count": 0,
+    "fail_runs_count": 0,
     "ledger_demo": False,
     "run_list_queries": [],
 }
@@ -826,7 +834,8 @@ def selection_rows_for_query(query):
         rows = [row for row in rows if row["trade_date"] >= date_from]
     if date_to:
         rows = [row for row in rows if row["trade_date"] <= date_to]
-    return rows
+    caliber = (query.get("review_caliber") or ["strict"])[0]
+    return with_caliber_status(rows, caliber)
 
 
 def handle_route(route):
@@ -910,6 +919,10 @@ def handle_api(route, request, url, path):
         return
     if path == "/api/dragons":
         STATE["requests"].append({"path": path, "query": query})
+        if STATE["fail_dragons_count"] > 0:
+            STATE["fail_dragons_count"] -= 1
+            route.fulfill(status=500, json={"error": "mock dragons failure"})
+            return
         rows = selection_rows_for_query(query)
         summary = selection_summary(rows)
         if not rows:
@@ -935,7 +948,8 @@ def handle_api(route, request, url, path):
                     "best_return_strict": None,
                 }
             )
-        route.fulfill(json={"data": rows, "count": len(rows), "summary": summary, "coverage": selection_summary(SELECTION_ROWS)})
+        caliber = (query.get("review_caliber") or ["strict"])[0]
+        route.fulfill(json={"data": rows, "count": len(rows), "summary": summary, "coverage": selection_summary(with_caliber_status(SELECTION_ROWS, caliber))})
         return
     if path.startswith("/api/dragons/"):
         parts = path.split("/")
@@ -1003,6 +1017,10 @@ def handle_api(route, request, url, path):
         route.fulfill(json={"state": "idle", "last_run": None})
         return
     if path == "/api/account/runs":
+        if STATE["fail_runs_count"] > 0:
+            STATE["fail_runs_count"] -= 1
+            route.fulfill(status=500, json={"error": "mock runs failure"})
+            return
         if STATE["empty_runs"]:
             route.fulfill(json={"data": [], "count": 0})
             return
@@ -1228,6 +1246,67 @@ def wait_idle(page, selector=None):
         page.locator(selector).first.wait_for(state="visible", timeout=8000)
 
 
+def set_delays(page, rules):
+    page.evaluate(
+        "rules => localStorage.setItem('dq.test.delays', JSON.stringify(rules))",
+        rules,
+    )
+
+
+def clear_delays(page):
+    page.evaluate("localStorage.removeItem('dq.test.delays')")
+
+
+def selection_geometry(page):
+    return page.evaluate(
+        """() => {
+          const rect = (el) => (el ? el.getBoundingClientRect().toJSON() : null);
+          const summary = document.querySelector('section[aria-label="最终入榜龙头概览"]');
+          const scan = document.querySelector('[data-testid="scan-quality-panel"]');
+          const trend = document.querySelector('[data-testid="selection-trend"]');
+          const filter = [...document.querySelectorAll('.selection-page-stack .panel')]
+            .find(el => el.querySelector('select') && el.innerText.includes('筛选'));
+          return {
+            summary: rect(summary),
+            scan: rect(scan),
+            trend: rect(trend),
+            filter: rect(filter),
+            h1: rect(document.querySelector('h1')),
+          };
+        }"""
+    )
+
+
+def rect_delta(a, b, key):
+    if not a or not b or a.get(key) is None or b.get(key) is None:
+        return 9999.0
+    return abs(float(a[key]) - float(b[key]))
+
+
+def account_geometry(page):
+    return page.evaluate(
+        """() => {
+          const rect = (el) => (el ? el.getBoundingClientRect().toJSON() : null);
+          const chart = document.querySelector('.skeleton-chart')
+            || document.querySelector('[aria-label^="账户权益与回撤曲线"] svg')
+            || document.querySelector('[aria-label^="账户权益与回撤曲线"]');
+          const chartRoot = document.querySelector('[aria-label^="账户权益与回撤曲线"]');
+          const chartPanel = document.querySelector('.skeleton-chart')?.closest('section.panel')
+            || chartRoot?.closest('section.panel');
+          const tabs = document.querySelector('.account-tabs-skeleton') || document.querySelector('[role="tablist"]');
+          return {
+            h1: rect(document.querySelector('h1')),
+            meta: rect(document.querySelector('.run-meta-bar')),
+            tabs: rect(tabs),
+            metrics: rect(document.querySelector('.metric-strip.account-metrics')),
+            chart: rect(chart),
+            chartPanel: rect(chartPanel),
+            summary: rect(document.querySelector('.position-summary')),
+          };
+        }"""
+    )
+
+
 def locate_chrome():
     if ARGS.chrome:
         return ARGS.chrome
@@ -1255,6 +1334,29 @@ with sync_playwright() as pw:
         launch_kwargs["executable_path"] = CHROME
     browser = pw.chromium.launch(**launch_kwargs)
     context = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light", locale="zh-CN", service_workers="block")
+    context.add_init_script(
+        """(() => {
+          const nativeFetch = window.fetch.bind(window);
+          window.fetch = async (input, init) => {
+            try {
+              const raw = window.localStorage.getItem("dq.test.delays");
+              if (raw) {
+                const rules = JSON.parse(raw);
+                const url = typeof input === "string" ? input : (input && input.url) || String(input);
+                const path = new URL(url, window.location.origin).pathname;
+                let delay = 0;
+                for (const [pattern, ms] of Object.entries(rules || {})) {
+                  if (pattern.endsWith("*") ? path.startsWith(pattern.slice(0, -1)) : path === pattern) {
+                    delay = Math.max(delay, Number(ms) || 0);
+                  }
+                }
+                if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+              }
+            } catch (_err) {}
+            return nativeFetch(input, init);
+          };
+        })();"""
+    )
     context.route("**/*", handle_route)
     page = context.new_page()
     page.set_default_timeout(6000)
@@ -1349,6 +1451,410 @@ with sync_playwright() as pw:
     check("date_from=" in page.url and "from=account" in page.url, "返回选股保留同期日期与来源")
     check("来自操盘回测" in page.locator("body").inner_text(), "返回选股显示同期来源说明")
 
+    # 状态默认 completed、客户端派生状态过滤、草稿不提前生效与重置
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.evaluate("sessionStorage.setItem('dq.ui.selection.v1', JSON.stringify({filters:{review_caliber:'strict'}}))")
+    before_status_requests = len(STATE["requests"])
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    status_select = page.locator('label.field').filter(has_text="状态").locator("select")
+    check(status_select.is_visible(), "状态筛选默认位于筛选卡片首行可见")
+    check(status_select.input_value() == "completed", "旧存储缺状态走 completed 默认")
+    status_reqs = [r for r in STATE["requests"][before_status_requests:] if r["path"] == "/api/dragons"]
+    check(len(status_reqs) >= 1 and all("status" not in r["query"] for r in status_reqs), "状态不传给 /api/dragons")
+    query0 = status_reqs[-1]["query"]
+    rows0 = selection_rows_for_query(query0)
+    expected_completed = [r for r in rows0 if r["derived_status"] == "completed"]
+    pagination = page.locator('nav[aria-label="表格分页"]')
+    check(f"共 {len(expected_completed)} 条" in pagination.inner_text(), f"已完成明细确实过滤（expected={len(expected_completed)}）")
+    table0_texts = page.locator("table.dt tbody tr").all_inner_texts()
+    check(len(table0_texts) > 0 and all("已完成" in t for t in table0_texts), "首次 completed 明细全部为已完成")
+    summary_initial = page.locator(".summary-stats").inner_text()
+    trend_initial_status = page.locator('section[aria-label="入榜表现趋势"]').inner_text()
+    check("总记录" in summary_initial and str(len(rows0)) in summary_initial, "顶部总记录为完整区间行数")
+    # 草稿状态只在查询后生效
+    status_select.select_option("")
+    page.wait_for_timeout(120)
+    check(f"共 {len(expected_completed)} 条" in pagination.inner_text(), "仅修改状态草稿不提前改变明细")
+    check(all("已完成" in t for t in page.locator("table.dt tbody tr").all_inner_texts()), "状态草稿未生效前明细不变")
+    before_query_requests = len(STATE["requests"])
+    page.get_by_role("button", name="查询", exact=True).click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    after_status_reqs = [r for r in STATE["requests"][before_query_requests:] if r["path"] == "/api/dragons"]
+    check(bool(after_status_reqs) and all("status" not in r["query"] for r in after_status_reqs), "状态查询仍不把 status 传给接口")
+    check(f"共 {len(rows0)} 条" in pagination.inner_text(), "查询全部状态后明细恢复完整区间")
+    all_status_texts = page.locator("table.dt tbody tr").all_inner_texts()
+    check(any("已完成" not in t for t in all_status_texts), "全部状态包含非已完成行")
+    check(page.locator(".summary-stats").inner_text() == summary_initial, "顶部概览不随状态筛选变化")
+    check(page.locator('section[aria-label="入榜表现趋势"]').inner_text() == trend_initial_status, "趋势分母不随状态筛选变化")
+    shot(page, "selection-status-all-1440")
+    # 状态过滤为空但区间有数据：正确空态，不误报区间无记录
+    status_select.select_option("pending")
+    page.get_by_role("button", name="查询", exact=True).click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    pending_expected = [r for r in rows0 if r["derived_status"] == "pending"]
+    if not pending_expected:
+        empty_text = page.locator("body").inner_text()
+        check("当前筛选无匹配记录" in empty_text, "状态过滤为空时解释筛选无匹配")
+        check("当前区间暂无最终入榜龙头" not in empty_text, "有数据区间不误报区间无记录")
+        check("查看全部状态" in empty_text and "重置筛选" in empty_text, "状态空态提供全部状态/重置入口")
+        shot(page, "selection-status-empty-1440")
+        page.get_by_role("button", name="查看全部状态").click()
+        page.wait_for_load_state("networkidle")
+        page.wait_for_timeout(200)
+        wait_idle(page, '[data-testid="scan-quality-panel"]')
+        check(status_select.input_value() == "", "查看全部状态应用为空状态")
+        check(f"共 {len(rows0)} 条" in pagination.inner_text(), "查看全部状态恢复完整明细")
+    else:
+        check(f"共 {len(pending_expected)} 条" in pagination.inner_text(), "待回测状态精确过滤")
+        check(all("待回测" in t for t in page.locator("table.dt tbody tr").all_inner_texts()), "待回测行状态一致")
+    # 显式状态跨刷新保留（sessionStorage）
+    status_select.select_option("")
+    page.get_by_role("button", name="查询", exact=True).click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    page.reload(wait_until="networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check(status_select.input_value() == "", "刷新后保留显式选择的状态")
+    check(f"共 {len(rows0)} 条" in pagination.inner_text(), "刷新后应用状态仍生效")
+    # 跨中心返回仍由 sessionStorage 保留显式状态
+    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    page.locator("header nav a.nav-primary").filter(has_text="选股策略").click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check(status_select.input_value() == "", "跨中心返回后保留显式选择的状态")
+    check(f"共 {len(rows0)} 条" in pagination.inner_text(), "跨中心返回后应用状态仍生效")
+    # 重置恢复 completed 默认与严格口径
+    page.get_by_role("button", name="重置", exact=True).click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check(status_select.input_value() == "completed", "重置恢复 completed 默认")
+    reset_reqs = [r for r in STATE["requests"] if r["path"] == "/api/dragons"]
+    reset_rows = selection_rows_for_query(reset_reqs[-1]["query"])
+    reset_completed = [r for r in reset_rows if r["derived_status"] == "completed"]
+    check(f"共 {len(reset_completed)} 条" in pagination.inner_text(), "重置后明细恢复已完成过滤")
+    # 严格/宽松各自派生状态（宽松取 review_status，严格取严格侧 derived_status）
+    summary_panel = page.locator("section.panel").filter(has_text="最终入榜龙头").first
+    summary_panel.get_by_role("button", name="宽松口径", exact=True).click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    loose_reqs = [r for r in STATE["requests"] if r["path"] == "/api/dragons" and r["query"].get("review_caliber") == ["loose"]]
+    check(bool(loose_reqs), "切换宽松口径发出真实请求")
+    loose_rows = selection_rows_for_query(loose_reqs[-1]["query"])
+    loose_completed = [r for r in loose_rows if r["derived_status"] == "completed"]
+    check(status_select.input_value() == "completed", "切换宽松口径保留已应用的 completed")
+    check(f"共 {len(loose_completed)} 条" in pagination.inner_text(), "宽松口径按 review_status 派生 completed 过滤")
+    check(all("已完成" in t for t in page.locator("table.dt tbody tr").all_inner_texts()), "宽松 completed 行展示一致")
+    loose_pending = [r for r in loose_rows if r["derived_status"] == "pending"]
+    check(len(loose_pending) > 0, "fixture 宽松口径存在 pending 样本")
+    status_select.select_option("pending")
+    page.get_by_role("button", name="查询", exact=True).click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check(f"共 {len(loose_pending)} 条" in pagination.inner_text(), "宽松口径 pending 精确过滤")
+    check(all("待回测" in t for t in page.locator("table.dt tbody tr").all_inner_texts()), "宽松待回测行状态一致")
+    page.get_by_role("button", name="重置", exact=True).click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check(status_select.input_value() == "completed", "宽松待回测重置恢复 completed")
+    check(
+        page.locator("label.field").filter(has_text="口径").locator("select").input_value() == "strict",
+        "重置恢复严格口径",
+    )
+
+    # 90 天 12+ 周长区间：桌面双列等高、趋势内部滚动，后续筛选紧邻；移动单列不强嵌套滚动
+    page.evaluate("sessionStorage.removeItem('dq.ui.selection.v1')")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(ORIGIN + "/", wait_until="networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    page.get_by_label("快速区间").select_option("90")
+    page.wait_for_function(
+        "document.querySelectorAll('section[aria-label=\"入榜表现趋势\"] button.trend-row').length >= 12",
+        timeout=6000,
+    )
+    page.wait_for_load_state("networkidle")
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    long_count = page.locator('section[aria-label="入榜表现趋势"] button.trend-row').count()
+    check(long_count >= 12, f"90 天 mock 生成 12+ 周趋势（{long_count} 周）")
+    long_layout = page.evaluate(
+        """() => {
+          const left = document.querySelector('[data-testid="scan-quality-panel"]');
+          const right = document.querySelector('[data-testid="selection-trend"]');
+          const body = document.querySelector('[data-testid="selection-trend-body"]');
+          const filterPanel = [...document.querySelectorAll('.selection-page-stack .panel')]
+            .find(el => el.innerText.includes('筛选') && el.querySelector('select'));
+          const lr = left?.getBoundingClientRect();
+          const rr = right?.getBoundingClientRect();
+          const fr = filterPanel?.getBoundingClientRect();
+          return {
+            left: lr ? {top: lr.top, bottom: lr.bottom, height: lr.height} : null,
+            right: rr ? {top: rr.top, bottom: rr.bottom, height: rr.height} : null,
+            filterTop: fr ? fr.top : null,
+            scrollHeight: body?.scrollHeight ?? 0,
+            clientHeight: body?.clientHeight ?? 0,
+            tabIndex: body?.tabIndex ?? null,
+            ariaLabel: body?.getAttribute('aria-label') ?? '',
+          };
+        }"""
+    )
+    check(
+        long_layout["left"] and long_layout["right"]
+        and abs(long_layout["left"]["top"] - long_layout["right"]["top"]) <= 2
+        and abs(long_layout["left"]["bottom"] - long_layout["right"]["bottom"]) <= 2,
+        f"1440 长区间诊断/趋势双列上下对齐（left={long_layout['left']}, right={long_layout['right']}）",
+    )
+    check(
+        long_layout["scrollHeight"] > long_layout["clientHeight"],
+        f"右侧趋势内部滚动（scrollHeight={long_layout['scrollHeight']} clientHeight={long_layout['clientHeight']}）",
+    )
+    check(
+        long_layout["tabIndex"] == 0 and "滚动" in long_layout["ariaLabel"],
+        f"趋势滚动区有可访问名称与焦点（{long_layout['ariaLabel']}）",
+    )
+    check(
+        page.get_by_text("列表可滚动查看全部期间").is_visible(),
+        "右侧趋势提供可见滚动提示",
+    )
+    check(
+        long_layout["filterTop"] is not None
+        and long_layout["left"] and long_layout["right"]
+        and long_layout["filterTop"] - max(long_layout["left"]["bottom"], long_layout["right"]["bottom"]) <= 14,
+        f"后续筛选紧邻双列底边（filterTop={long_layout['filterTop']}, leftBottom={long_layout['left']['bottom'] if long_layout['left'] else None}）",
+    )
+    # 左侧动态展开分组：右侧趋势卡片同步等高
+    left_height_before = long_layout["left"]["height"]
+    page.get_by_role("button", name="综合分区间", exact=True).click()
+    page.wait_for_timeout(150)
+    expanded_layout = page.evaluate(
+        """() => {
+          const left = document.querySelector('[data-testid="scan-quality-panel"]')?.getBoundingClientRect();
+          const right = document.querySelector('[data-testid="selection-trend"]')?.getBoundingClientRect();
+          return {
+            leftHeight: left?.height ?? 0,
+            rightHeight: right?.height ?? 0,
+            diff: left && right ? Math.abs(left.bottom - right.bottom) : null,
+          };
+        }"""
+    )
+    check(
+        expanded_layout["leftHeight"] > left_height_before
+        and expanded_layout["diff"] is not None and expanded_layout["diff"] <= 2,
+        f"左侧展开分组时右侧趋势同步等高（before={left_height_before}, expanded={expanded_layout}）",
+    )
+    page.get_by_role("button", name="综合分区间", exact=True).click()
+    page.wait_for_timeout(120)
+    trend_body = page.locator('[data-testid="selection-trend-body"]')
+    trend_body.focus()
+    page.keyboard.press("End")
+    page.wait_for_timeout(150)
+    check(trend_body.evaluate("el => el.scrollTop") > 0, "趋势内部滚动区可用键盘滚动")
+    last_row = page.locator('section[aria-label="入榜表现趋势"] button.trend-row').last
+    last_row.scroll_into_view_if_needed()
+    last_row.click()
+    page.wait_for_timeout(250)
+    check("当前明细筛选" in page.locator("body").inner_text(), "滚到末周点击产生期间筛选")
+    check(last_row.get_attribute("data-active") == "true", "末周点击后保持激活状态")
+    page.get_by_role("button", name="清除期间筛选").first.click()
+    page.wait_for_timeout(120)
+    page.evaluate("window.scrollTo(0, 0)")
+    shot(page, "selection-long-1440")
+    page.get_by_role("button", name="深色", exact=True).click()
+    shot(page, "selection-long-1440-dark")
+    page.get_by_role("button", name="浅色", exact=True).click()
+    for width, height in ((768, 1024), (390, 844)):
+        page.set_viewport_size({"width": width, "height": height})
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_timeout(100)
+        assert_no_hscroll(page, f"selection-long-{width}")
+        single_layout = page.evaluate(
+            """() => {
+              const summary = document.querySelector('section[aria-label="最终入榜龙头概览"]');
+              const scan = document.querySelector('[data-testid="scan-quality-panel"]');
+              const body = document.querySelector('[data-testid="selection-trend-body"]');
+              const sr = summary?.getBoundingClientRect();
+              const cr = scan?.getBoundingClientRect();
+              return {
+                summaryTop: sr?.top ?? null,
+                summaryBottom: sr?.bottom ?? null,
+                scanTop: cr?.top ?? null,
+                overflowY: body ? getComputedStyle(body).overflowY : '',
+                docHeight: document.documentElement.scrollHeight,
+              };
+            }"""
+        )
+        check(
+            single_layout["summaryTop"] is not None and single_layout["summaryBottom"] is not None
+            and single_layout["summaryTop"] >= 0 and single_layout["summaryBottom"] <= height
+            and single_layout["scanTop"] is not None and single_layout["scanTop"] > single_layout["summaryBottom"],
+            f"{width} 单列最终入榜概览在首屏且诊断位于其下（{single_layout}）",
+        )
+        check(
+            single_layout["overflowY"] not in ("auto", "scroll"),
+            f"{width} 单列不强嵌套滚动（overflowY={single_layout['overflowY']}）",
+        )
+        check(single_layout["docHeight"] > height, f"{width} 正常页面纵向滚动")
+        shot(page, f"selection-long-{width}")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.evaluate("sessionStorage.removeItem('dq.ui.selection.v1')")
+
+    # 选股骨架：首次/区间切换/更新/失败/真实空、1440/390 几何与主题/减动效
+    set_delays(
+        page,
+        {
+            "/api/dragons": 1200,
+            "/api/research/scan-quality": 1200,
+            "/api/dragons/trade-dates": 1200,
+        },
+    )
+    page.goto(ORIGIN + "/", wait_until="domcontentloaded")
+    page.locator('.summary-stats[aria-busy="true"]').wait_for(state="visible", timeout=4000)
+    check(page.locator('.summary-stats[aria-busy="true"] > .summary-stat').count() == 7, "选股加载时 summary 7 cell 骨架")
+    check(
+        page.locator('[data-testid="scan-quality-panel"] .metric-strip .metric-cell').count() == 4
+        and page.locator('[data-testid="scan-quality-panel"] .bar-row').count() >= 3,
+        "选股加载时诊断 4 cell + 条形图骨架",
+    )
+    check(page.locator('.skeleton-trend-row').count() >= 4, "选股加载时趋势若干行骨架")
+    check(page.locator('.skeleton-table tbody tr').count() >= 5, "选股加载时明细表骨架")
+    check(page.locator('.selection-page-stack').inner_text().count("近几日榜单") >= 1, "选股加载时保留近几日榜单区域")
+    loading_body = page.locator("body").inner_text()
+    check("当前区间暂无最终入榜龙头" not in loading_body, "选股加载中不闪区间空态")
+    check("查询" in loading_body and "重置" in loading_body and "应用区间" in loading_body, "选股加载中保留操作")
+    check(
+        page.evaluate("() => [...document.querySelectorAll('.skeleton')].every(el => !el.matches('button,a,input,select,textarea') && !el.querySelector('button,a,input,select,textarea'))"),
+        "骨架占位不可点击且不进入焦点",
+    )
+    page.emulate_media(reduced_motion="reduce")
+    check(
+        page.evaluate("getComputedStyle(document.querySelector('.skeleton')).animationName") == "none",
+        "prefers-reduced-motion 下骨架动画关闭",
+    )
+    page.emulate_media(reduced_motion="no-preference")
+    selection_loading_geo = selection_geometry(page)
+    shot(page, "selection-loading-1440")
+    page.get_by_role("button", name="深色", exact=True).click()
+    shot(page, "selection-loading-1440-dark")
+    page.get_by_role("button", name="浅色", exact=True).click()
+    page.locator('.summary-stats[aria-busy="true"]').wait_for(state="detached", timeout=6000)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    selection_loaded_geo = selection_geometry(page)
+    check(
+        all(
+            rect_delta(selection_loading_geo["summary"], selection_loaded_geo["summary"], key) <= 32
+            and rect_delta(selection_loading_geo["scan"], selection_loaded_geo["scan"], key) <= 32
+            and rect_delta(selection_loading_geo["trend"], selection_loaded_geo["trend"], key) <= 32
+            for key in ("top",)
+        )
+        and rect_delta(selection_loading_geo["filter"], selection_loaded_geo["filter"], "top") <= 32,
+        f"1440 选股骨架关键区块位置接近最终（loading={selection_loading_geo}, loaded={selection_loaded_geo}）",
+    )
+    shot(page, "selection-loaded-after-skeleton-1440")
+    clear_delays(page)
+
+    # 区间切换时全量骨架，旧结果不标成新日期
+    set_delays(page, {"/api/dragons": 900, "/api/research/scan-quality": 900})
+    page.get_by_label("快速区间").select_option("90")
+    page.locator('.summary-stats[aria-busy="true"]').wait_for(state="visible", timeout=4000)
+    switching_body = page.locator("body").inner_text()
+    check("总记录" not in page.locator('.summary-stats').inner_text(), "区间切换加载时隐藏旧统计值")
+    check("当前区间暂无最终入榜龙头" not in switching_body, "区间切换加载中不闪空态")
+    check(page.locator('.skeleton-table').count() == 1, "区间切换加载时使用明细表骨架")
+    shot(page, "selection-switch-loading-1440")
+    page.locator('.summary-stats[aria-busy="true"]').wait_for(state="detached", timeout=6000)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check(page.locator('.skeleton-table').count() == 0, "区间切换完成后骨架消失")
+    check(page.locator('section[aria-label="入榜表现趋势"] button.trend-row').count() >= 12, "区间切换后加载长区间数据")
+    clear_delays(page)
+
+    # 同条件状态筛选：保留已知数据并显式更新态，不跳整页骨架
+    set_delays(page, {"/api/dragons": 800})
+    page.locator('label.field').filter(has_text="状态").locator("select").select_option("")
+    page.get_by_role("button", name="查询", exact=True).click()
+    page.wait_for_timeout(120)
+    check(page.locator('.summary-stats[aria-busy="true"]').count() == 0, "同条件状态筛选不跳全页骨架")
+    check(page.locator('.skeleton-table').count() == 0, "同条件状态筛选保留已有明细")
+    check("总记录" in page.locator('.summary-stats').inner_text(), "同条件状态筛选保留旧统计数据")
+    check(page.locator('.selection-page-stack[aria-busy="true"]').count() == 1, "同条件更新标记 aria-busy")
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    clear_delays(page)
+    check("总记录" in page.locator('.summary-stats').inner_text(), "同条件状态筛选完成后数据仍在")
+    page.get_by_role("button", name="重置", exact=True).click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(200)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+
+    # 失败真实提示与重试；真实空区间不先闪空态
+    ALLOW_CONSOLE_ERRORS += 3
+    STATE["fail_dragons_count"] = 5
+    set_delays(page, {"/api/dragons": 500, "/api/research/scan-quality": 500})
+    page.get_by_label("快速区间").select_option("30")
+    page.locator('.summary-stats[aria-busy="true"]').wait_for(state="visible", timeout=4000)
+    check("加载失败" not in page.locator("body").inner_text(), "失败响应前保持骨架不提前报错")
+    page.locator(".alert-danger").filter(has_text="加载失败").wait_for(state="visible", timeout=5000)
+    check("加载失败：" in page.locator(".alert-danger").filter(has_text="加载失败").inner_text(), "选股加载失败真实提示")
+    check(
+        "保留上一次成功查询的结果" in page.locator(".alert-danger").filter(has_text="加载失败").inner_text(),
+        "选股新条件请求失败明确标记旧统计和明细",
+    )
+    check(page.locator('.skeleton-table').count() == 0, "加载失败后骨架退出")
+    STATE["fail_dragons_count"] = 0
+    clear_delays(page)
+    page.locator(".alert-danger").filter(has_text="加载失败").get_by_role("button", name="重试").click()
+    page.locator(".alert-danger").filter(has_text="加载失败").wait_for(state="detached", timeout=5000)
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(250)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    check(page.locator(".alert-danger").filter(has_text="加载失败").count() == 0, "选股重试后错误消失")
+
+    STATE["empty_selection"] = True
+    set_delays(page, {"/api/dragons": 500})
+    page.goto(ORIGIN + "/", wait_until="domcontentloaded")
+    page.locator('.summary-stats[aria-busy="true"]').wait_for(state="visible", timeout=4000)
+    check("当前区间暂无最终入榜龙头" not in page.locator("body").inner_text(), "真实空区间在响应前不提前显示空态")
+    page.get_by_text("当前区间暂无最终入榜龙头").wait_for(timeout=5000)
+    check(page.locator('.skeleton-table').count() == 0, "真实空区间加载后退出骨架并显示空态")
+    STATE["empty_selection"] = False
+    clear_delays(page)
+
+    # 390 选股加载骨架几何、明暗、无横滚
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("sessionStorage.removeItem('dq.ui.selection.v1')")
+    set_delays(page, {"/api/dragons": 1100, "/api/research/scan-quality": 1100, "/api/dragons/trade-dates": 1100})
+    page.goto(ORIGIN + "/", wait_until="domcontentloaded")
+    page.locator('.summary-stats[aria-busy="true"]').wait_for(state="visible", timeout=4000)
+    assert_no_hscroll(page, "selection-loading-390")
+    selection_390_loading_geo = selection_geometry(page)
+    shot(page, "selection-loading-390")
+    page.get_by_role("button", name="深色", exact=True).click()
+    shot(page, "selection-loading-390-dark")
+    page.get_by_role("button", name="浅色", exact=True).click()
+    page.locator('.summary-stats[aria-busy="true"]').wait_for(state="detached", timeout=6000)
+    wait_idle(page, '[data-testid="scan-quality-panel"]')
+    selection_390_loaded_geo = selection_geometry(page)
+    check(
+        rect_delta(selection_390_loading_geo["summary"], selection_390_loaded_geo["summary"], "top") <= 32
+        and rect_delta(selection_390_loading_geo["scan"], selection_390_loaded_geo["scan"], "top") <= 32
+        and rect_delta(selection_390_loading_geo["trend"], selection_390_loaded_geo["trend"], "top") <= 32,
+        f"390 选股骨架关键区块位置接近最终（loading={selection_390_loading_geo}, loaded={selection_390_loaded_geo}）",
+    )
+    assert_no_hscroll(page, "selection-loaded-390")
+    clear_delays(page)
+    page.set_viewport_size({"width": 1440, "height": 900})
+
     # 首屏位置（数据态）
     page.set_viewport_size({"width": 1440, "height": 900})
     page.goto(ORIGIN + "/", wait_until="networkidle")
@@ -1357,15 +1863,33 @@ with sync_playwright() as pw:
     assert_no_hscroll(page, "selection-1440")
     rects = page.evaluate(
         """() => {
+          const summary = document.querySelector('section[aria-label="最终入榜龙头概览"]');
           const panel = document.querySelector('[data-testid="scan-quality-panel"]');
           const chart = panel?.querySelector('.group-chart');
+          const firstDataCard = document.querySelector('.selection-page-stack > .panel');
           return {
+            summary: summary?.getBoundingClientRect().toJSON(),
+            firstDataIsSummary: firstDataCard === summary,
             panel: panel?.getBoundingClientRect().toJSON(),
             chart: chart?.getBoundingClientRect().toJSON(),
           };
         }"""
     )
-    check(rects["chart"] and rects["chart"]["bottom"] <= 900, f"1440 选股指标与分组图同屏（bottom={rects['chart']['bottom'] if rects['chart'] else None}）")
+    check(
+        rects["summary"] and rects["summary"]["top"] >= 0 and rects["summary"]["bottom"] <= 900
+        and rects["firstDataIsSummary"],
+        f"1440 首张数据卡片为最终入榜概览且首屏可见（bottom={rects['summary']['bottom'] if rects['summary'] else None}）",
+    )
+    check(
+        rects["panel"] and rects["summary"] and rects["panel"]["top"] > rects["summary"]["bottom"],
+        "1440 筛选诊断位于最终入榜概览之后",
+    )
+    page.locator('[data-testid="scan-quality-panel"]').scroll_into_view_if_needed()
+    reachable_chart = page.locator('[data-testid="scan-quality-panel"] .group-chart').first.bounding_box()
+    check(
+        reachable_chart is not None and reachable_chart["y"] >= 0 and reachable_chart["y"] < 900,
+        f"1440 筛选诊断可滚动到达（chart.y={reachable_chart['y'] if reachable_chart else None}）",
+    )
     page.set_viewport_size({"width": 1280, "height": 800})
     page.goto(ORIGIN + "/", wait_until="networkidle")
     wait_idle(page, '[data-testid="scan-quality-panel"]')
@@ -1373,12 +1897,25 @@ with sync_playwright() as pw:
     assert_no_hscroll(page, "selection-1280")
     rects1280 = page.evaluate(
         """() => {
+          const summary = document.querySelector('section[aria-label="最终入榜龙头概览"]');
           const panel = document.querySelector('[data-testid="scan-quality-panel"]');
-          const chart = panel?.querySelector('.group-chart');
-          return { chart: chart?.getBoundingClientRect().toJSON() };
+          return {
+            summary: summary?.getBoundingClientRect().toJSON(),
+            panel: panel?.getBoundingClientRect().toJSON(),
+          };
         }"""
     )
-    check(rects1280["chart"] and rects1280["chart"]["bottom"] <= 800, f"1280 选股指标与分组图同屏（bottom={rects1280['chart']['bottom'] if rects1280['chart'] else None}）")
+    check(
+        rects1280["summary"] and rects1280["summary"]["bottom"] <= 800
+        and rects1280["panel"] and rects1280["panel"]["top"] > rects1280["summary"]["bottom"],
+        "1280 首屏展示最终入榜概览且诊断在其下方",
+    )
+    page.locator('[data-testid="scan-quality-panel"]').scroll_into_view_if_needed()
+    reachable_chart_1280 = page.locator('[data-testid="scan-quality-panel"] .group-chart').first.bounding_box()
+    check(
+        reachable_chart_1280 is not None and reachable_chart_1280["y"] >= 0 and reachable_chart_1280["y"] < 800,
+        f"1280 筛选诊断可滚动到达（chart.y={reachable_chart_1280['y'] if reachable_chart_1280 else None}）",
+    )
     page.set_viewport_size({"width": 768, "height": 1024})
     page.goto(ORIGIN + "/", wait_until="networkidle")
     wait_idle(page, '[data-testid="scan-quality-panel"]')
@@ -1401,7 +1938,7 @@ with sync_playwright() as pw:
     first_screen = page.evaluate(
         """() => {
           const h1 = document.querySelector('h1')?.getBoundingClientRect().toJSON();
-          const metrics = document.querySelector('.metric-strip')?.getBoundingClientRect().toJSON();
+          const metrics = document.querySelector('.metric-strip.account-metrics')?.getBoundingClientRect().toJSON();
           const svg = document.querySelector('[aria-label^="账户权益"] svg, [aria-label^="账户权益"]')?.getBoundingClientRect().toJSON();
           const dd = document.querySelector('section[aria-label="最大回撤区间"]')?.getBoundingClientRect().toJSON();
           return { h1, metrics, svg, dd, vh: window.innerHeight };
@@ -1434,6 +1971,65 @@ with sync_playwright() as pw:
     check(chart_style["benchDash"] not in ("", "none") and "灰" in chart_style["legend"], "基准为灰色虚线")
     check(chart_style["hasDdArea"], "回撤为独立面积图")
     check("蓝线" in chart_style["legend"] and "灰虚线" in chart_style["legend"], "图例与主线/基准样式一致")
+    overview_layout = page.evaluate(
+        """() => {
+          const position = document.querySelector('section[aria-label="样本覆盖与当前持仓"]');
+          const chartRoot = document.querySelector('[aria-label^="账户权益与回撤曲线"]');
+          const equityPanel = chartRoot?.closest('section.panel');
+          const aside = document.querySelector('section[aria-label="最大回撤区间"]')?.closest('aside');
+          const overviewRow = equityPanel?.parentElement?.parentElement;
+          const monthly = document.querySelector('section[aria-label="月度收益"]');
+          const pr = position?.getBoundingClientRect().toJSON();
+          const er = equityPanel?.getBoundingClientRect().toJSON();
+          const rr = overviewRow?.getBoundingClientRect().toJSON();
+          const mr = monthly?.getBoundingClientRect().toJSON();
+          return {
+            position: pr,
+            equityPanel: er,
+            overviewRow: rr,
+            monthly: mr,
+            asideChildren: aside ? aside.children.length : null,
+            asideLabels: aside ? aside.innerText : '',
+            text: position ? position.innerText : '',
+            overflow: position ? position.scrollWidth - position.clientWidth : null,
+          };
+        }"""
+    )
+    check(
+        overview_layout["position"] and overview_layout["equityPanel"]
+        and overview_layout["position"]["top"] >= overview_layout["equityPanel"]["bottom"]
+        and overview_layout["position"]["top"] - overview_layout["equityPanel"]["bottom"] <= 72
+        and abs(overview_layout["position"]["width"] - overview_layout["equityPanel"]["width"]) <= 2,
+        f"摘要紧邻权益曲线下方且与左列同宽（equity={overview_layout['equityPanel']}, position={overview_layout['position']}）",
+    )
+    check(
+        all(token in overview_layout["text"] for token in ("快照覆盖", "已平仓 / 未平仓", "当前持仓", "期末权益")),
+        "样本/持仓摘要四项信息齐全",
+    )
+    check(
+        overview_layout["asideChildren"] == 2
+        and "最大回撤区间" in overview_layout["asideLabels"]
+        and "贡献集中度与样本" in overview_layout["asideLabels"]
+        and "样本覆盖与当前持仓" not in overview_layout["asideLabels"],
+        f"操盘右侧仅保留回撤与贡献两卡（children={overview_layout['asideChildren']}）",
+    )
+    check(
+        overview_layout["monthly"] and overview_layout["overviewRow"]
+        and overview_layout["monthly"]["top"] - overview_layout["overviewRow"]["bottom"] <= 16
+        and overview_layout["monthly"]["top"] > overview_layout["overviewRow"]["bottom"],
+        f"月度区域紧邻概览行（rowBottom={overview_layout['overviewRow']['bottom'] if overview_layout['overviewRow'] else None}, monthlyTop={overview_layout['monthly']['top'] if overview_layout['monthly'] else None}）",
+    )
+    check(overview_layout["overflow"] is not None and overview_layout["overflow"] <= 1, "样本/持仓摘要无横向裁切")
+    page.locator('section[aria-label="样本覆盖与当前持仓"]').scroll_into_view_if_needed()
+    page.wait_for_timeout(100)
+    shot(page, "account-overview-summary-1440")
+    page.get_by_role("button", name="深色", exact=True).click()
+    shot(page, "account-overview-summary-1440-dark")
+    page.locator('section[aria-label="月度收益"]').scroll_into_view_if_needed()
+    page.wait_for_timeout(100)
+    shot(page, "account-overview-monthly-1440-dark")
+    page.get_by_role("button", name="浅色", exact=True).click()
+    page.evaluate("window.scrollTo(0, 0)")
     # AccountStats 折叠区文案不再出现旧标签/空值乱码
     page.get_by_text("展开更多指标与口径").click()
     page.wait_for_timeout(120)
@@ -1742,7 +2338,7 @@ with sync_playwright() as pw:
     check("同起点基准" in table_headers and "相对基准（百分点）" in table_headers, "数据表区分同起点基准与相对差")
     first_row = page.locator("table.dt").first.locator("tbody tr").first.inner_text()
     check("0.00%" in first_row and "+0.00" in first_row, "数据表首行同起点收益与差值均为 0")
-    sharpe_metric = page.locator('.metric-strip .metric-cell').nth(2).inner_text()
+    sharpe_metric = page.locator('.metric-strip.account-metrics .metric-cell').nth(2).inner_text()
     check("不可算" in sharpe_metric, "summary sharpe=null 显示不可算，不回退本地重算")
     # 长策略名在 390 不横向溢出、不裁切
     page.set_viewport_size({"width": 390, "height": 844})
@@ -1762,9 +2358,9 @@ with sync_playwright() as pw:
     flat_dd = page.locator('section[aria-label="最大回撤区间"]').inner_text()
     check("本段无回撤" in flat_dd, "0 回撤明确标注本段无回撤")
     check("已修复前高" not in flat_dd and "缺区间外前高日期" not in flat_dd, "0 回撤不虚构修复/未知前高事件")
-    flat_metric = page.locator('.metric-strip .metric-cell').nth(1).inner_text()
+    flat_metric = page.locator('.metric-strip.account-metrics .metric-cell').nth(1).inner_text()
     check("本段无回撤" in flat_metric, "最大回撤指标 0 回撤不显示前高→谷底")
-    check("不可算" in page.locator('.metric-strip .metric-cell').nth(2).inner_text(), "持平序列夏普不可算")
+    check("不可算" in page.locator('.metric-strip.account-metrics .metric-cell').nth(2).inner_text(), "持平序列夏普不可算")
     STATE["extra_runs"] = False
 
     # 无否决样本样例与有否决样例分开：只有无否决时展示覆盖缺口
@@ -1788,6 +2384,210 @@ with sync_playwright() as pw:
     sparse_1 = page.get_by_test_id("scan-quality-panel").inner_text()
     check("2.10%" in sparse_1 and page.locator('[data-testid="scan-quality-panel"] .group-chart').count() >= 1, "3 日整体不足时 1 日有效数据仍可见")
     STATE["sparse_quality"] = False
+
+    # 操盘加载骨架：首次 runs/detail pending、新批次不闪旧详情、同 run 保留、失败/重试
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.evaluate("localStorage.removeItem('dq.theme')")
+    set_delays(page, {"/api/account/runs": 1200})
+    page.goto(ORIGIN + "/account", wait_until="domcontentloaded")
+    page.locator('.skeleton-chart').wait_for(state="visible", timeout=4000)
+    initial_loading_body = page.locator("body").inner_text()
+    check(
+        "还没有操盘回测记录" not in initial_loading_body
+        and "回测列表加载失败" not in initial_loading_body,
+        "操盘首批次加载不闪空态/错误",
+    )
+    check("累计收益" not in initial_loading_body, "操盘首批次骨架不显示伪 0/旧指标")
+    skeleton_chart_height = page.locator('.skeleton-chart').evaluate(
+        "el => el.getBoundingClientRect().height"
+    )
+    check(
+        abs(skeleton_chart_height - 300) <= 8,
+        f"操盘骨架主图预留接近 300px（{skeleton_chart_height}）",
+    )
+    check(page.get_by_role("button", name="新建回测").first.is_visible(), "操盘骨架保留头部操作")
+    check(page.get_by_role("status").count() >= 1, "操盘骨架提供可访问加载说明")
+    check(
+        page.evaluate("() => [...document.querySelectorAll('.skeleton')].every(el => !el.matches('button,a,input,select,textarea') && !el.querySelector('button,a,input,select,textarea'))"),
+        "操盘骨架不可点击且不进入焦点",
+    )
+    shot(page, "account-loading-initial-1440")
+    account_loading_geo = account_geometry(page)
+    page.locator('.skeleton-chart').wait_for(state="detached", timeout=6000)
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("run_id=2" in page.url, "操盘骨架后默认批次写入 URL")
+    account_loaded_geo = account_geometry(page)
+    check(
+        all(
+            rect_delta(account_loading_geo[key], account_loaded_geo[key], "top") <= 32
+            for key in ("h1", "meta", "tabs", "metrics", "chart", "summary")
+        )
+        and rect_delta(account_loading_geo["chart"], account_loaded_geo["chart"], "height") <= 32,
+        f"1440 操盘骨架关键区块位置接近最终（loading={account_loading_geo}, loaded={account_loaded_geo}）",
+    )
+    shot(page, "account-loaded-after-skeleton-1440")
+    clear_delays(page)
+
+    # 390 首次加载（深色）骨架几何与无横滚
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("localStorage.setItem('dq.theme', 'dark')")
+    set_delays(page, {"/api/account/runs": 1100})
+    page.goto(ORIGIN + "/account", wait_until="domcontentloaded")
+    page.locator('.skeleton-chart').wait_for(state="visible", timeout=4000)
+    assert_no_hscroll(page, "account-loading-initial-390")
+    check(
+        page.evaluate("document.documentElement.dataset.theme") == "dark",
+        "390 操盘加载骨架深色主题生效",
+    )
+    shot(page, "account-loading-initial-390-dark")
+    account_390_loading_geo = account_geometry(page)
+    page.locator('.skeleton-chart').wait_for(state="detached", timeout=6000)
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    account_390_loaded_geo = account_geometry(page)
+    check(
+        all(
+            rect_delta(account_390_loading_geo[key], account_390_loaded_geo[key], "top") <= 32
+            for key in ("h1", "meta", "tabs", "metrics", "chart", "summary")
+        )
+        and rect_delta(account_390_loading_geo["chart"], account_390_loaded_geo["chart"], "height") <= 32,
+        f"390 操盘骨架关键区块位置接近最终（loading={account_390_loading_geo}, loaded={account_390_loaded_geo}）",
+    )
+    assert_no_hscroll(page, "account-loaded-390")
+    shot(page, "account-loaded-after-skeleton-390")
+    page.evaluate("localStorage.removeItem('dq.theme')")
+    page.get_by_role("button", name="浅色", exact=True).click()
+    page.set_viewport_size({"width": 1440, "height": 900})
+    clear_delays(page)
+
+    # 新批次切换：延迟 detail 请求，不能闪旧详情或伪空态
+    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    set_delays(
+        page,
+        {
+            "/api/account/snapshots": 900,
+            "/api/account/trades": 900,
+            "/api/account/positions": 900,
+            "/api/account/summary": 900,
+            "/api/account/benchmark": 900,
+            "/api/account/events": 900,
+        },
+    )
+    page.locator('button[aria-haspopup="listbox"]').click()
+    page.get_by_role("option").filter(has_text="方案乙").click()
+    page.locator('.skeleton-chart').wait_for(state="visible", timeout=4000)
+    switch_body = page.locator("body").inner_text()
+    check("方案乙" in switch_body, "新批次切换保留已知标题/批次选择")
+    check(
+        "累计收益" not in switch_body and "最大回撤（点击定位）" not in switch_body,
+        "新批次 pending 不显示旧批次指标",
+    )
+    check("暂无快照，无法计算回撤区间" not in switch_body, "新批次 pending 不闪伪空态")
+    check(
+        page.locator('.skeleton-chart').evaluate("el => Math.abs(el.getBoundingClientRect().height - 300) <= 8"),
+        "新批次骨架主图维持约 300px",
+    )
+    check(page.locator('[aria-busy="true"]').count() >= 1, "新批次骨架标记 aria-busy")
+    check(page.locator('.run-meta-bar .skeleton-inline').count() >= 2, "元数据未知快照/已平仓用骨架不伪 0")
+    check(
+        page.locator(".run-meta-bar").count() == 1
+        and page.locator(".account-tabs-skeleton").count() == 0,
+        "切换批次保留真实元数据和页签，不重复渲染骨架占位",
+    )
+    switch_loading_geo = account_geometry(page)
+    shot(page, "account-switch-loading-1440")
+    page.locator('.skeleton-chart').wait_for(state="detached", timeout=6000)
+    page.get_by_text("正在读取上证基准…", exact=True).wait_for(state="visible", timeout=4000)
+    check(
+        page.locator('[data-series="equity"]').count() >= 1
+        and "基准数据不足，不展示差额" not in page.locator("body").inner_text(),
+        "核心权益已可见，辅助基准等待期间不误报缺失",
+    )
+    page.get_by_text("正在读取上证基准…", exact=True).wait_for(state="detached", timeout=6000)
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check(
+        "累计收益" in page.locator("body").inner_text() and "run_id=1" in page.url,
+        "新批次加载完成显示对应详情",
+    )
+    switch_loaded_geo = account_geometry(page)
+    check(
+        all(
+            rect_delta(switch_loading_geo[key], switch_loaded_geo[key], "top") <= 32
+            for key in ("meta", "tabs", "metrics", "chart", "summary")
+        ),
+        f"切换批次骨架与加载后区块位置接近（loading={switch_loading_geo}, loaded={switch_loaded_geo}）",
+    )
+    clear_delays(page)
+
+    # 已知视图新批次 pending：诊断等有结构占位，不闪旧数据
+    page.goto(ORIGIN + "/account?run_id=2&view=diagnosis", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    set_delays(
+        page,
+        {
+            "/api/account/snapshots": 700,
+            "/api/account/trades": 700,
+            "/api/account/positions": 700,
+            "/api/account/summary": 700,
+            "/api/account/benchmark": 700,
+            "/api/account/events": 700,
+        },
+    )
+    page.locator('button[aria-haspopup="listbox"]').click()
+    page.get_by_role("option").filter(has_text="方案乙").click()
+    page.locator('.skeleton-table').wait_for(state="visible", timeout=4000)
+    diag_loading_body = page.locator("body").inner_text()
+    check("分组盈亏诊断" not in diag_loading_body, "诊断新批次骨架不显示旧批次诊断")
+    check(
+        page.locator('.skeleton-table tbody tr').count() >= 1
+        and page.locator('[aria-busy="true"]').count() >= 1,
+        "诊断新批次展示结构骨架",
+    )
+    shot(page, "account-switch-diagnosis-loading-1440")
+    page.locator('.skeleton-table').wait_for(state="detached", timeout=6000)
+    wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
+    check(
+        "分组盈亏诊断" in page.locator("body").inner_text() and "run_id=1" in page.url,
+        "诊断新批次加载完成显示对应诊断",
+    )
+    clear_delays(page)
+
+    # 同 run 刷新：保留原有已成功内容，不用全页骨架
+    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    set_delays(
+        page,
+        {
+            "/api/account/snapshots": 700,
+            "/api/account/trades": 700,
+            "/api/account/positions": 700,
+            "/api/account/summary": 700,
+            "/api/account/benchmark": 700,
+            "/api/account/events": 700,
+        },
+    )
+    page.get_by_role("button", name="批次操作").click()
+    page.get_by_role("menuitem", name="增量回测").click()
+    page.get_by_role("button", name="确认增量回测", exact=True).click()
+    page.wait_for_function("() => document.querySelector('[aria-busy=\"true\"]') !== null", timeout=5000)
+    check(page.locator('.skeleton-chart').count() == 0, "同 run 刷新不使用全页骨架")
+    check("累计收益" in page.locator("body").inner_text(), "同 run 刷新保留已成功内容")
+    shot(page, "account-refresh-retain-1440")
+    page.wait_for_function("() => document.querySelectorAll('[aria-busy=\"true\"]').length === 0", timeout=6000)
+    clear_delays(page)
+    check("累计收益" in page.locator("body").inner_text(), "同 run 刷新完成后内容保持")
+
+    # 首批次 runs 失败与重试
+    ALLOW_CONSOLE_ERRORS += 1
+    STATE["fail_runs_count"] = 1
+    page.goto(ORIGIN + "/account", wait_until="networkidle")
+    page.get_by_text("回测列表加载失败").first.wait_for(timeout=5000)
+    check("回测列表加载失败" in page.locator("body").inner_text(), "操盘首批次失败真实提示")
+    check(page.get_by_role("button", name="重试读取").is_visible(), "操盘首批次失败提供重试")
+    page.get_by_role("button", name="重试读取").click()
+    page.wait_for_load_state("networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("累计收益" in page.locator("body").inner_text(), "操盘批次重试后恢复加载")
 
     # 3) 空态与响应式、主题、弹窗、移动端
     STATE["empty_selection"] = True
@@ -1827,21 +2627,41 @@ with sync_playwright() as pw:
             check(all(box["left"] >= 0 and box["right"] <= 390 for box in primary_boxes), "390 双中心入口在视口内")
             header_h = page.locator("header.sticky").evaluate("e => e.getBoundingClientRect().height")
             check(header_h <= 70, f"390 顶栏紧凑单行（h={header_h}）")
-            sel_metrics = page.locator('[data-testid="scan-quality-panel"] .metric-strip').bounding_box()
-            sel_chart = page.locator('[data-testid="scan-quality-panel"] .group-chart').first.bounding_box()
-            sel_visible = (
-                min(sel_chart["y"] + sel_chart["height"], 844) - max(sel_chart["y"], 0)
-                if sel_chart
-                else 0
+            top_layout = page.evaluate(
+                """() => {
+                  const summary = document.querySelector('section[aria-label="最终入榜龙头概览"]');
+                  const stats = summary?.querySelector('.summary-stats');
+                  const scan = document.querySelector('[data-testid="scan-quality-panel"]');
+                  const firstCard = document.querySelector('.selection-page-stack > .panel');
+                  return {
+                    summary: summary?.getBoundingClientRect().toJSON(),
+                    stats: stats?.getBoundingClientRect().toJSON(),
+                    scan: scan?.getBoundingClientRect().toJSON(),
+                    firstIsSummary: firstCard === summary,
+                  };
+                }"""
             )
             check(
-                sel_metrics is not None and sel_metrics["y"] + sel_metrics["height"] <= 844
-                and sel_chart is not None and sel_chart["y"] < 844 and sel_chart["height"] >= 100 and sel_visible >= 80,
-                f"390 选股四指标与主图绘图区在首屏可见（metrics.bottom={sel_metrics['y'] + sel_metrics['height'] if sel_metrics else None}, chart={sel_chart['y'] if sel_chart else None}..{sel_chart['y'] + sel_chart['height'] if sel_chart else None}, visible={sel_visible}）",
+                top_layout["summary"] and top_layout["stats"]
+                and top_layout["summary"]["top"] >= 0 and top_layout["summary"]["bottom"] <= 844
+                and top_layout["stats"]["height"] > 120 and top_layout["firstIsSummary"],
+                f"390 首张数据卡片为最终入榜概览且首屏可见（bottom={top_layout['summary']['bottom'] if top_layout['summary'] else None}）",
+            )
+            check(
+                top_layout["scan"] and top_layout["summary"]
+                and top_layout["scan"]["top"] > top_layout["summary"]["bottom"],
+                "390 筛选诊断位于最终入榜概览下方",
             )
             shot(page, "selection-390")
             chart_width = page.locator('[data-testid="scan-quality-panel"]').evaluate("e => e.getBoundingClientRect().width")
             check(chart_width >= 300, "390 选股主图/面板宽度可用")
+            page.locator('[data-testid="scan-quality-panel"] .group-chart').first.scroll_into_view_if_needed()
+            reachable_chart_390 = page.locator('[data-testid="scan-quality-panel"] .group-chart').first.bounding_box()
+            check(
+                reachable_chart_390 is not None and reachable_chart_390["y"] >= 0 and reachable_chart_390["y"] < 844,
+                f"390 筛选诊断图可滚动到达（chart.y={reachable_chart_390['y'] if reachable_chart_390 else None}）",
+            )
+            page.evaluate("window.scrollTo(0, 0)")
             # 移动端工具菜单可达
             page.locator("header.sticky").get_by_role("button", name="研究工具").click()
             check(page.get_by_role("menu", name="研究工具").is_visible(), "390 研究工具菜单展开")
@@ -1859,19 +2679,36 @@ with sync_playwright() as pw:
             page.get_by_role("button", name="浅色", exact=True).click()
             check(page.evaluate("document.documentElement.dataset.theme") == "light", f"{width} 浅色主题恢复")
 
+            pending_hint = page.get_by_role("button", name="待回测口径", exact=True)
+            pending_hint.focus()
+            tooltip = page.locator(
+                ".summary-stats [role='tooltip']"
+            )
+            tooltip.scroll_into_view_if_needed()
+            check(
+                tooltip.evaluate("""el => {
+                  const rect = el.getBoundingClientRect();
+                  const x = (rect.left + rect.right) / 2;
+                  return [rect.top + 2, rect.bottom - 2].every(y =>
+                    el.contains(document.elementFromPoint(x, y)));
+                }"""),
+                f"{width} 待回测口径提示框上下边缘均未被统计栏裁切",
+            )
+            page.keyboard.press("Escape")
+
         page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
         wait_idle(page, 'section[aria-label="最大回撤区间"]')
         assert_no_hscroll(page, f"account-{width}")
         if width == 390:
             header_h = page.locator("header.sticky").evaluate("e => e.getBoundingClientRect().height")
             check(header_h <= 70, f"390 操盘顶栏紧凑（h={header_h}）")
-            metric_boxes = page.locator(".metric-strip .metric-cell").evaluate_all(
+            metric_boxes = page.locator(".metric-strip.account-metrics .metric-cell").evaluate_all(
                 "els => els.map(e => e.getBoundingClientRect().toJSON())"
             )
             check(len(metric_boxes) == 4 and all(box["width"] > 100 for box in metric_boxes), "390 操盘四项核心指标可见")
             chart_box = page.locator('[aria-label^="账户权益与回撤曲线"]').first.bounding_box()
             check(chart_box is not None and chart_box["width"] >= 300 and chart_box["width"] <= 390, f"390 操盘主图宽度适配 {chart_box['width'] if chart_box else None}")
-            acc_metrics = page.locator(".metric-strip").bounding_box()
+            acc_metrics = page.locator(".metric-strip.account-metrics").bounding_box()
             acc_svg = page.locator('[aria-label^="账户权益与回撤曲线"] svg').bounding_box()
             acc_visible = (
                 min(acc_svg["y"] + acc_svg["height"], 844) - max(acc_svg["y"], 0)
@@ -1884,6 +2721,20 @@ with sync_playwright() as pw:
                 f"390 操盘四指标与实际绘图区首屏可见（metrics.bottom={acc_metrics['y'] + acc_metrics['height'] if acc_metrics else None}, svg={acc_svg['y'] if acc_svg else None}..{acc_svg['y'] + acc_svg['height'] if acc_svg else None}, visible={acc_visible}）",
             )
             shot(page, "account-390")
+            position_cells = page.locator('section[aria-label="样本覆盖与当前持仓"] .metric-cell').evaluate_all(
+                "els => els.map(e => e.getBoundingClientRect().toJSON())"
+            )
+            check(
+                len(position_cells) == 4
+                and len({round(box["top"]) for box in position_cells}) == 2
+                and all(box["width"] > 120 for box in position_cells),
+                f"390 样本/持仓摘要 2×2 四项信息齐备（{len(position_cells)}）",
+            )
+            page.locator('section[aria-label="样本覆盖与当前持仓"]').scroll_into_view_if_needed()
+            page.wait_for_timeout(100)
+            shot(page, "account-overview-summary-390")
+            assert_no_hscroll(page, "account-overview-summary-390")
+            page.evaluate("window.scrollTo(0, 0)")
             # 窄屏弹窗不裁切
             page.get_by_role("button", name="新建回测").first.click()
             modal = page.locator('[role="dialog"]')
@@ -1921,6 +2772,9 @@ with sync_playwright() as pw:
             page.get_by_role("button", name="浅色", exact=True).click()
         else:
             shot(page, "account-1440")
+            page.get_by_role("button", name="深色", exact=True).click()
+            shot(page, "account-1440-dark")
+            page.get_by_role("button", name="浅色", exact=True).click()
 
     # 策略配置页历史结果与浏览不改变选择
     page.set_viewport_size({"width": 1280, "height": 900})

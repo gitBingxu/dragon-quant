@@ -25,6 +25,13 @@ import {
   isTrendWin,
   primaryHorizon,
 } from "../src/lib/scanCompute.ts";
+import {
+  DEFAULT_DRAGON_STATUS,
+  displayStatus,
+  dragonStatusLabel,
+  filterDragonsByStatus,
+  normalizeDragonStatus,
+} from "../src/lib/caliber.ts";
 import { buildExperimentReportView } from "../src/lib/experimentView.ts";
 
 const baseSnap = {
@@ -1027,6 +1034,32 @@ test("入榜趋势：命中条件与后端 _win 一致，严格/宽松分母与�
   assert.equal(filtered.length, rows.length);
   const filteredWeek = filterByTrendPeriod(rows, week1.key, "week");
   assert.equal(filteredWeek.length, 8);
+});
+
+test("选股状态：默认 completed、派生状态回退与严格/宽松规范化", () => {
+  assert.equal(DEFAULT_DRAGON_STATUS, "completed");
+  assert.equal(normalizeDragonStatus(undefined, "strict"), "completed");
+  assert.equal(normalizeDragonStatus("", "strict"), "", "显式全部状态必须保留");
+  assert.equal(normalizeDragonStatus("unknown-status", "strict"), "completed");
+  assert.equal(normalizeDragonStatus("pending_recompute", "strict"), "pending_recompute");
+  assert.equal(
+    normalizeDragonStatus("pending_recompute", "loose"),
+    "",
+    "宽松口径不支持严格专属状态，回退全部状态"
+  );
+  const rows = [
+    trendRow({ derived_status: "completed", review_status: "pending" }),
+    trendRow({ derived_status: "partial", review_status: "completed" }),
+    trendRow({ derived_status: null, review_status: "completed" }),
+    trendRow({ derived_status: "pending_recompute", review_status: "completed" }),
+  ];
+  assert.equal(displayStatus(rows[0]), "completed", "derived_status 是精确真源");
+  assert.equal(displayStatus(rows[2]), "completed", "缺 derived_status 回退 review_status");
+  assert.equal(filterDragonsByStatus(rows, "").length, 4);
+  assert.equal(filterDragonsByStatus(rows, "completed").length, 2);
+  assert.equal(filterDragonsByStatus(rows, "pending_recompute").length, 1);
+  assert.equal(dragonStatusLabel("completed"), "已完成");
+  assert.equal(dragonStatusLabel(""), "全部状态");
 });
 
 test("选股窗口：固定 1/3/5、非主窗口指标隔离与缺主窗口数据仍可看 1 日", () => {

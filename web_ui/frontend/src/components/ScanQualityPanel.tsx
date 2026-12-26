@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import type { ScanQuality } from "../api/research";
 import { Badge } from "./Badge";
 import { EmptyState } from "./EmptyState";
+import { Skeleton, SkeletonMetricCell } from "./Skeleton";
 import { HintIcon } from "./HintIcon";
 import { IconAlert } from "./icons-extra";
 import { fmtNum, fmtPct, fmtPoints, pnlClass } from "../lib/format";
@@ -282,8 +283,7 @@ export function ScanQualityPanel({
           </HintIcon>
         </h2>
         <p className="panel-desc hidden sm:block">
-          原始扫描候选按日 + 代码去重；T+1 开盘、排除一字板、持有期末收盘、扣接口成本。
-          样本单位：股票日，与最终入榜榜单分母不同。
+          原始候选按日 + 代码去重；T+1 开盘、排除一字板、期末收盘、扣接口成本。
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -320,9 +320,81 @@ export function ScanQualityPanel({
   }
   if (loading && !data) {
     return (
-      <section className="panel" data-testid="scan-quality-panel">
+      <section
+        className="panel"
+        data-testid="scan-quality-panel"
+        aria-busy="true"
+      >
         {head}
-        <div className="panel-body text-body text-ink-2">正在加载扫描质量…</div>
+        <div className="panel-body grid gap-2 sm:gap-2.5">
+          <span className="sr-only" role="status">
+            正在加载扫描质量…
+          </span>
+          <div
+            className="metric-strip grid-cols-2 sm:grid-cols-4"
+            aria-hidden="true"
+          >
+            {[0, 1, 2, 3].map((index) => (
+              <SkeletonMetricCell key={index} />
+            ))}
+          </div>
+          <div className="group-chart" aria-hidden="true">
+            <div className="group-chart-head">
+              <Skeleton className="skeleton-line" style={{ width: 180 }} />
+              <Skeleton className="skeleton-line" style={{ width: 210 }} />
+            </div>
+            <div className="grid gap-1.5">
+              {[0, 1, 2].map((index) => (
+                <div key={index} className="bar-row bar-row-static">
+                  <Skeleton className="skeleton-line" style={{ width: "70%" }} />
+                  <Skeleton
+                    className="skeleton-line"
+                    style={{ width: "100%", height: 6, borderRadius: 999 }}
+                  />
+                  <Skeleton className="skeleton-line" style={{ width: 56 }} />
+                  <Skeleton className="skeleton-line" style={{ width: 48 }} />
+                </div>
+              ))}
+            </div>
+          </div>
+          <div className="grid gap-2" aria-hidden="true">
+            <Skeleton className="skeleton-line" style={{ width: "72%" }} />
+            <div className="flex flex-wrap gap-2">
+              {[64, 72, 92].map((width) => (
+                <Skeleton
+                  key={width}
+                  className="skeleton-button"
+                  style={{ width, height: 28, borderRadius: 7 }}
+                />
+              ))}
+            </div>
+            <div className="grid gap-2 border-t border-hairline pt-2 sm:grid-cols-4">
+              {[0, 1, 2, 3].map((index) => (
+                <div key={index} className="grid gap-1.5">
+                  <Skeleton className="skeleton-line" style={{ width: "72%" }} />
+                  <Skeleton className="skeleton-line" style={{ width: "54%", height: "1rem" }} />
+                </div>
+              ))}
+            </div>
+            <Skeleton className="skeleton-line" style={{ width: "88%" }} />
+            <Skeleton className="skeleton-line" style={{ width: "62%" }} />
+            <div className="flex flex-wrap gap-2">
+              <Skeleton
+                className="skeleton-button"
+                style={{ width: 52, height: 24, borderRadius: 6 }}
+              />
+              <Skeleton
+                className="skeleton-button"
+                style={{ width: 68, height: 24, borderRadius: 6 }}
+              />
+            </div>
+            <div className="hidden gap-1.5 sm:grid">
+              <Skeleton className="skeleton-line" style={{ width: "90%" }} />
+              <Skeleton className="skeleton-line" style={{ width: "74%" }} />
+              <Skeleton className="skeleton-line" style={{ width: "56%" }} />
+            </div>
+          </div>
+        </div>
       </section>
     );
   }
@@ -355,7 +427,7 @@ export function ScanQualityPanel({
   return (
     <section className="panel" data-testid="scan-quality-panel">
       {head}
-      <div className="panel-body grid gap-2 sm:gap-3">
+      <div className="panel-body grid gap-2 sm:gap-2.5">
         {data.status !== "ok" ? (
           <div className="rounded-lg border border-warning-line bg-warning-soft px-3.5 py-2 text-caption text-warning">
             整体状态提醒：{STATUS_HINTS[data.reason ?? "insufficient_data"] ?? "样本不足"}
@@ -365,7 +437,7 @@ export function ScanQualityPanel({
         <div className="metric-strip grid-cols-2 sm:grid-cols-4">
           <div className="metric-cell">
             <div className="metric-label">
-              {view.passed ? "通过组" : "全部候选"}均净收益 · {view.horizon} 日
+              {view.passed ? "通过组" : "全部候选"}均净收益 ·&nbsp;{view.horizon}&nbsp;日
             </div>
             <div className={`metric-value ${pnlClass(main.meanNetReturnPct)}`}>
               {fmtPct(main.meanNetReturnPct)}
@@ -546,7 +618,7 @@ export function ScanQualityPanel({
         ) : null}
 
         {view.isPrimary && view.mainWindowExtra ? (
-          <div className="grid gap-1 rounded-lg border border-hairline px-3.5 py-2.5 text-caption text-ink-2 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-x-4 gap-y-1 border-t border-hairline pt-2.5 text-caption text-ink-2 sm:grid-cols-2 lg:grid-cols-4">
             <span>
               主窗口中位数净收益{" "}
               <span className="num text-ink">

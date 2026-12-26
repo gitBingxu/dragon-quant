@@ -172,16 +172,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ref={headerRef}
         className="sticky top-0 z-40 border-b border-hairline bg-header backdrop-blur-xl"
       >
-        <div className="app-header mx-auto flex max-w-[1600px] items-center gap-2 px-3 py-1.5 sm:gap-3 sm:px-5 2xl:max-w-none 2xl:px-12">
+        <div className="app-header mx-auto flex max-w-[1360px] items-center gap-2 px-4 py-2 sm:gap-3 sm:px-6">
           <Link to="/" className="flex shrink-0 items-center gap-2 no-underline" aria-label="Dragon Quant 选股策略">
             <BrandMark size={26} />
-            <span className="hidden flex-col leading-none md:flex">
-              <span className="text-caption font-semibold tracking-[0.04em] text-ink">
-                DRAGON QUANT
+            <span className="hidden items-baseline gap-1.5 md:flex">
+              <span className="text-body font-semibold tracking-[0.01em] text-ink">
+                Dragon Quant
               </span>
-              <span className="mt-0.5 font-mono text-caption uppercase tracking-[0.16em] text-ink-3">
-                双中心终端
-              </span>
+              <span className="text-caption text-ink-3">量化研究终端</span>
             </span>
           </Link>
 
@@ -221,13 +219,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1600px] px-3 py-4 sm:px-5 sm:py-5 2xl:max-w-none 2xl:px-12">
+      <main className="mx-auto max-w-[1360px] px-4 py-4 sm:px-6 sm:py-5">
         {children}
       </main>
 
-      <footer className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-3 pb-5 pt-1 text-caption text-ink-3 sm:px-5 2xl:max-w-none 2xl:px-12">
+      <footer className="mx-auto flex max-w-[1360px] flex-wrap items-center justify-between gap-2 px-4 pb-5 pt-1 text-caption text-ink-3 sm:px-6">
         <span>Dragon Quant · 选股策略 / 操盘策略双中心</span>
-        <span className="font-mono">A股语义：红涨 · 绿跌</span>
+        <span>A股语义：红涨 · 绿跌</span>
       </footer>
     </div>
   );

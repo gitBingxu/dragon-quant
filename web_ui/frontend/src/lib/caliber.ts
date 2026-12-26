@@ -41,6 +41,53 @@ export function effectiveCaliber(caliber?: ReviewCaliber): ReviewCaliber {
   return caliber === "loose" ? "loose" : "strict";
 }
 
+// 选股明细的状态默认与选项；后端 derived_status 是唯一精确真源，前端只做展示筛。
+export const DEFAULT_DRAGON_STATUS = "completed";
+export const STRICT_ONLY_STATUSES = new Set(["pending_recompute", "cannot_evaluate"]);
+export const DRAGON_STATUS_OPTIONS = [
+  { value: "completed", label: "已完成" },
+  { value: "", label: "全部状态" },
+  { value: "pending", label: "待回测" },
+  { value: "pending_recompute", label: "待重算" },
+  { value: "cannot_evaluate", label: "无法评估" },
+  { value: "no_entry", label: "无介入" },
+  { value: "error", label: "失败" },
+];
+const DRAGON_STATUS_VALUES = new Set(DRAGON_STATUS_OPTIONS.map((option) => option.value));
+
+export function dragonStatusOptions(caliber: ReviewCaliber) {
+  return caliber === "loose"
+    ? DRAGON_STATUS_OPTIONS.filter((option) => !STRICT_ONLY_STATUSES.has(option.value))
+    : DRAGON_STATUS_OPTIONS;
+}
+
+export function dragonStatusLabel(status: string): string {
+  return (
+    DRAGON_STATUS_OPTIONS.find((option) => option.value === status)?.label ??
+    (status || "全部状态")
+  );
+}
+
+export function normalizeDragonStatus(
+  status: unknown,
+  caliber: ReviewCaliber
+): string {
+  const value = typeof status === "string" ? status : DEFAULT_DRAGON_STATUS;
+  if (!DRAGON_STATUS_VALUES.has(value)) return DEFAULT_DRAGON_STATUS;
+  if (caliber === "loose" && STRICT_ONLY_STATUSES.has(value)) return "";
+  return value;
+}
+
+/** 与原表状态渲染同源：优先服务端 derived_status，旧数据回退 review_status。 */
+export function displayStatus(row: Dragon): string | null {
+  return row.derived_status != null ? row.derived_status : row.review_status;
+}
+
+export function filterDragonsByStatus(rows: Dragon[], status: string): Dragon[] {
+  if (!status) return rows;
+  return rows.filter((row) => displayStatus(row) === status);
+}
+
 export function caliberField(
   caliber: ReviewCaliber,
   field: CaliberField

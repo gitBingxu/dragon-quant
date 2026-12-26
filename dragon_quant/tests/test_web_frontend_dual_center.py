@@ -65,6 +65,35 @@ def test_dual_center_navigation_and_legacy_routes_are_wired():
         assert route in router, f"router 缺少 {route!r}"
 
 
+def test_loading_skeletons_and_account_overview_summary_contract():
+    skeleton = _read(SRC / "components" / "Skeleton.tsx")
+    for token in ('aria-hidden="true"', "SkeletonDataTable", "SkeletonMetricCell"):
+        assert token in skeleton, f"Skeleton.tsx 缺少 {token!r}"
+    css = _read(SRC / "styles.css")
+    for token in ("--color-skeleton:", "prefers-reduced-motion", ".skeleton", ".position-summary", ".skeleton-chart"):
+        assert token in css, f"styles.css 缺少 {token!r}"
+    account = _read(SRC / "pages" / "account" / "AccountPage.tsx")
+    for token in (
+        "AccountViewSkeleton",
+        "aria-busy",
+        "position-summary",
+        "样本覆盖与当前持仓",
+        "正在更新批次详情",
+        "loading={!detailMatchesRun}",
+    ):
+        assert token in account, f"AccountPage 缺少 {token!r}"
+    account_skeletons = _read(SRC / "pages" / "account" / "AccountSkeletons.tsx")
+    for token in ("AccountOverviewSkeleton", "skeleton-chart", "AccountRunMetaSkeleton", "aria-busy"):
+        assert token in account_skeletons, f"AccountSkeletons 缺少 {token!r}"
+    dragons = _read(SRC / "pages" / "dragons" / "DragonsPage.tsx")
+    for token in ("queryLoadingMode", "SkeletonDataTable", "aria-busy", "正在加载最终入榜明细"):
+        assert token in dragons, f"DragonsPage 缺少 {token!r}"
+    trend = _read(SRC / "pages" / "dragons" / "SelectionTrend.tsx")
+    assert "aria-busy={loading}" in trend and "loading?: boolean" in trend
+    summary = _read(SRC / "pages" / "dragons" / "SummaryCards.tsx")
+    assert "if (loading)" in summary and "summary-stat--primary" in summary
+
+
 def test_selection_center_diagnostics_and_strict_final_list():
     page = _read(SRC / "pages" / "dragons" / "DragonsPage.tsx")
     panel = _read(SRC / "components" / "ScanQualityPanel.tsx")
@@ -85,6 +114,11 @@ def test_selection_center_diagnostics_and_strict_final_list():
         "最终入榜龙头 · ",
         "严格口径",
         "宽松口径",
+        "DEFAULT_DRAGON_STATUS",
+        "filterDragonsByStatus",
+        "delete requestFilters.status",
+        "当前筛选无匹配记录",
+        "查看全部状态",
     ):
         assert token in page, f"DragonsPage 缺少 {token!r}"
     for token in (
@@ -111,8 +145,16 @@ def test_selection_center_diagnostics_and_strict_final_list():
         "待重算",
         "清除期间筛选",
         "trend-row",
+        "selection-trend-body",
+        "列表可滚动查看全部期间",
     ):
         assert token in trend, f"SelectionTrend 缺少 {token!r}"
+    filter_bar = _read(SRC / "pages" / "dragons" / "FilterBar.tsx")
+    for token in ("dragonStatusOptions", "normalizeDragonStatus", "label=\"状态\""):
+        assert token in filter_bar, f"FilterBar 缺少 {token!r}"
+    caliber = _read(SRC / "lib" / "caliber.ts")
+    for token in ("DEFAULT_DRAGON_STATUS", "displayStatus", "filterDragonsByStatus", "normalizeDragonStatus"):
+        assert token in caliber, f"caliber.ts 缺少 {token!r}"
     api = _read(SRC / "api" / "research.ts")
     assert "by_horizon" in api and "read_errors" in api
 
@@ -335,8 +377,9 @@ def test_dual_center_fixture_uses_real_backend_contract():
     # 缺否决样本与 3 日整体不足但 1 日有效分场景覆盖。
     assert "sparse_quality" in text
     assert "no_rejected_quality" in text
-    # 390 首屏纵向绘图区坐标断言存在。
-    assert "sel_visible" in text and "acc_visible" in text
+    # 390 首屏：选股改为最终入榜概览优先 + 诊断可达，操盘仍保留纵向绘图区坐标断言。
+    for token in ("top_layout", "reachable_chart_390", "acc_visible", "status_select", "selection-long-1440", "列表可滚动查看全部期间", "dq.test.delays", "selection-loading-1440", "account-loading-initial-1440"):
+        assert token in text, f"UI 脚本缺少 {token!r}"
 
 
 def test_dual_center_dist_contract():

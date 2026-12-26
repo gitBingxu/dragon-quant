@@ -17,7 +17,7 @@ export const THEME_STORAGE_KEY = "dq.theme";
 /** 与 index.html 内联脚本的 meta theme-color 取值保持一致。 */
 export const THEME_META_COLORS: Record<ResolvedTheme, string> = {
   light: "#F4F6FB",
-  dark: "#0B0E14",
+  dark: "#0B1118",
 };
 
 export function isThemePreference(value: unknown): value is ThemePreference {

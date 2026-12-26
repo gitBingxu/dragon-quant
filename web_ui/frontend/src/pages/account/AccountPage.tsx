@@ -25,9 +25,11 @@ import { Badge } from "../../components/Badge";
 import { CollapsibleSection } from "../../components/CollapsibleSection";
 import { EmptyState } from "../../components/EmptyState";
 import { Modal } from "../../components/Modal";
+import { Skeleton } from "../../components/Skeleton";
 import { IconPlus, IconRefresh } from "../../components/icons";
 import { IconAlert } from "../../components/icons-extra";
 import { AccountStats } from "./AccountStats";
+import { AccountViewSkeleton } from "./AccountSkeletons";
 import { EntryReasonStats } from "./EntryReasonStats";
 import { EquityCurve } from "./EquityCurve";
 import { CurrentPosition } from "./CurrentPosition";
@@ -224,11 +226,13 @@ function RunMetaBar({
   summary,
   snapshotCount,
   closedCount,
+  loading = false,
 }: {
   run: AccountRun;
   summary: AccountSummary | null;
-  snapshotCount: number;
+  snapshotCount: number | null;
   closedCount: number | null;
+  loading?: boolean;
 }) {
   const [paramsOpen, setParamsOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -239,7 +243,7 @@ function RunMetaBar({
   const runType = run.base_run_id ? `增量续算 · 基准 #${run.base_run_id}` : "全量回测";
   const strategyRef = run.run_meta?.strategy_ref;
   return (
-    <div className="panel mb-2">
+    <div className="panel run-meta-bar mb-2">
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1 sm:hidden">
         <div className="min-w-0 truncate text-caption text-ink-2">
           <span className="num text-ink">
@@ -278,12 +282,18 @@ function RunMetaBar({
         </div>
         <div className="min-w-0">
           <span className="text-caption text-ink-3">快照 </span>
-          <span className="num text-caption text-ink sm:text-body">{snapshotCount} 天</span>
+          <span className="num text-caption text-ink sm:text-body">
+            {loading ? (
+              <Skeleton className="skeleton-inline" />
+            ) : (
+              `${snapshotCount ?? "—"} 天`
+            )}
+          </span>
         </div>
         <div className="min-w-0">
           <span className="text-caption text-ink-3">已平仓 </span>
           <span className="num text-caption text-ink sm:text-body">
-            {closedCount ?? "—"}
+            {loading ? <Skeleton className="skeleton-inline" /> : closedCount ?? "—"}
           </span>
         </div>
         <div className="min-w-0">
@@ -361,8 +371,8 @@ function DetailFiltersView({
   onClear: () => void;
   onBackToChart: () => void;
   children: ReactNode;
-  matched: { trades: number; positions: number; events: number };
-  totals: { trades: number; positions: number; events: number };
+  matched: { trades: number; positions: number; events: number | null };
+  totals: { trades: number; positions: number; events: number | null };
 }) {
   const [draft, setDraft] = useState<DetailFilters>(filters);
   useEffect(() => {
@@ -494,7 +504,7 @@ function DetailFiltersView({
               持仓批次 <span className="num text-ink">{matched.positions}</span> / {totals.positions}
             </span>
             <span>
-              决策时间线 <span className="num text-ink">{matched.events}</span> / {totals.events}
+              决策时间线 <span className="num text-ink">{matched.events ?? "—"}</span> / {totals.events ?? "—"}
             </span>
           </div>
           {filters.origin === "drawdown" ? (
@@ -534,6 +544,7 @@ export function AccountPage() {
   const [events, setEvents] = useState<AccountTimelineEvent[]>([]);
   const [summary, setSummary] = useState<AccountSummary | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [auxLoading, setAuxLoading] = useState(false);
   const [auxError, setAuxError] = useState<string | null>(null);
   const [partialError, setPartialError] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -567,6 +578,8 @@ export function AccountPage() {
     [runs, runId]
   );
   const detailMatchesRun = runId != null && detailRunId === runId;
+  const benchmarkPending = auxLoading && benchmark.length === 0;
+  const eventsPending = auxLoading && events.length === 0;
   const activeSummary = detailMatchesRun ? summary : null;
   const latest = detailMatchesRun
     ? snapshots[snapshots.length - 1] ?? null
@@ -706,9 +719,11 @@ export function AccountPage() {
     }
     if (!runId) {
       setDetailLoading(false);
+      setAuxLoading(false);
       return;
     }
     setDetailLoading(true);
+    setAuxLoading(true);
     const isCurrent = () => requestSeq.current === requestId;
     // 局部失败/重试：同批次刷新时保留已成功内容，只覆盖成功返回的端点。
     Promise.allSettled([
@@ -781,6 +796,7 @@ export function AccountPage() {
               ? `辅助数据暂不可用：${auxFailures.join("、")}`
               : null
           );
+          setAuxLoading(false);
         });
       })
       .finally(() => {
@@ -1058,6 +1074,17 @@ export function AccountPage() {
                 onSelect={selectRun}
                 onDelete={setDeleteTarget}
               />
+            ) : !runsLoaded ? (
+              <>
+                <Skeleton
+                  className="skeleton-button hidden sm:inline-block"
+                  style={{ width: 220, height: 34 }}
+                />
+                <Skeleton
+                  className="skeleton-button"
+                  style={{ width: 150, height: 34 }}
+                />
+              </>
             ) : null}
             <button
               type="button"
@@ -1123,6 +1150,8 @@ export function AccountPage() {
                   </div>
                 ) : null}
               </div>
+            ) : !runsLoaded ? (
+              <Skeleton className="skeleton-button" style={{ width: 84, height: 34 }} />
             ) : null}
           </>
         }
@@ -1204,12 +1233,6 @@ export function AccountPage() {
           >
             重试
           </button>
-        </div>
-      ) : null}
-
-      {detailLoading ? (
-        <div className="mb-3 rounded-lg border border-hairline px-3.5 py-2.5 text-body text-ink-2">
-          正在加载批次详情…
         </div>
       ) : null}
 
@@ -1311,9 +1334,7 @@ export function AccountPage() {
       </Modal>
 
       {!runsLoaded ? (
-        <div className="panel px-4 py-8 text-center text-body text-ink-2">
-          正在读取回测批次…
-        </div>
+        <AccountViewSkeleton view={activeView} includeChrome />
       ) : runs.length === 0 ? (
         error ? (
           <div className="panel p-0">
@@ -1364,15 +1385,21 @@ export function AccountPage() {
           />
         </div>
       ) : selectedRun ? (
-        <div className="grid gap-3">
+        <div className="grid gap-3" aria-busy={detailLoading && detailMatchesRun}>
+          {detailLoading && detailMatchesRun ? (
+            <span className="sr-only" role="status">
+              正在更新批次详情…
+            </span>
+          ) : null}
           <RunMetaBar
             run={selectedRun}
             summary={activeSummary}
-            snapshotCount={detailMatchesRun ? snapshots.length : 0}
+            snapshotCount={detailMatchesRun ? snapshots.length : null}
             closedCount={activeSummary?.closed_count ?? null}
+            loading={!detailMatchesRun}
           />
 
-          <div className="flex flex-nowrap items-center justify-between gap-2 border-b border-hairline pb-1 sm:flex-wrap">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-1.5">
             <div className="tabs" role="tablist" aria-label="操盘策略视图">
               {VIEW_TABS.map((tab) => (
                 <button
@@ -1388,7 +1415,7 @@ export function AccountPage() {
                 </button>
               ))}
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="ml-auto flex shrink-0 items-center gap-2">
               <Link
                 to={selectionSyncHref}
                 className="btn btn-ghost btn-sm shrink-0"
@@ -1403,9 +1430,11 @@ export function AccountPage() {
             </div>
           </div>
 
-          {activeView === "overview" ? (
+          {!detailMatchesRun ? <AccountViewSkeleton view={activeView} /> : null}
+
+          {activeView === "overview" && detailMatchesRun ? (
             <div className="grid gap-3">
-              <div className="metric-strip grid-cols-2 lg:grid-cols-4">
+              <div className="metric-strip account-metrics grid-cols-2 lg:grid-cols-4">
                 <div
                   className="metric-cell"
                   tabIndex={0}
@@ -1475,19 +1504,21 @@ export function AccountPage() {
                   className="metric-cell"
                   tabIndex={0}
                   role="group"
-                  aria-label={`相对上证收益差 ${benchmarkComparison.available ? fmtPoints(benchmarkComparison.diffPctPoints) : "不可用"}，按双方首末同日收盘收益率相减`}
+                  aria-label={`相对上证收益差 ${benchmarkPending ? "正在读取基准" : benchmarkComparison.available ? fmtPoints(benchmarkComparison.diffPctPoints) : "不可用"}，按双方首末同日收盘收益率相减`}
                 >
                   <div className="metric-label">相对上证收益差（百分点）</div>
                   <div
                     className={`metric-value ${pnlClass(benchmarkComparison.diffPctPoints)}`}
                   >
-                    {benchmarkComparison.available &&
+                    {benchmarkPending ? (
+                      <Skeleton className="skeleton-inline" style={{ width: "58%", height: "1em" }} />
+                    ) : benchmarkComparison.available &&
                     benchmarkComparison.diffPctPoints != null
                       ? `${benchmarkComparison.diffPctPoints > 0 ? "+" : ""}${benchmarkComparison.diffPctPoints.toFixed(2)}`
                       : "—"}
                   </div>
                   <div className="metric-sub">
-                    {benchmarkComparison.available &&
+                    {benchmarkPending ? "正在读取基准…" : benchmarkComparison.available &&
                     benchmarkComparison.firstDate &&
                     benchmarkComparison.lastDate
                       ? "首末同日收盘"
@@ -1506,10 +1537,45 @@ export function AccountPage() {
                     data={detailMatchesRun ? snapshots : []}
                     benchmark={detailMatchesRun ? benchmark : []}
                     trades={detailMatchesRun ? trades : []}
+                    benchmarkLoading={benchmarkPending}
                   />
                   <p className="mt-2 text-caption text-ink-3">
-                    {benchmarkComparison.disclosure}
+                    {benchmarkPending ? "正在读取同起点基准…" : benchmarkComparison.disclosure}
                   </p>
+                  <section
+                    className="metric-strip position-summary grid-cols-2 sm:grid-cols-4"
+                    aria-label="样本覆盖与当前持仓"
+                  >
+                    <div className="metric-cell">
+                      <div className="metric-label">快照覆盖</div>
+                      <div className="position-summary-value">
+                        {detailMatchesRun ? snapshots.length : "—"} 天
+                      </div>
+                    </div>
+                    <div className="metric-cell">
+                      <div className="metric-label">已平仓 / 未平仓</div>
+                      <div className="position-summary-value">
+                        {activeSummary?.closed_count ?? "—"} /{" "}
+                        {activeSummary?.open_count ?? "—"}
+                      </div>
+                    </div>
+                    <div className="metric-cell">
+                      <div className="metric-label">当前持仓</div>
+                      <div className="position-summary-value">
+                        {latest?.position_code
+                          ? `${latest.position_code} ${latest.position_name}`
+                          : detailMatchesRun
+                            ? "空仓"
+                            : "—"}
+                      </div>
+                    </div>
+                    <div className="metric-cell">
+                      <div className="metric-label">期末权益</div>
+                      <div className="position-summary-value">
+                        {fmtMoney(latest?.total_equity ?? selectedRun.final_equity ?? null)}
+                      </div>
+                    </div>
+                  </section>
                 </div>
                 <aside className="grid min-w-0 content-start gap-3">
                   <DrawdownPanel
@@ -1521,38 +1587,6 @@ export function AccountPage() {
                     fees={activeSummary?.fees ?? null}
                     onOpenDiagnosis={() => setView("diagnosis")}
                   />
-                  <section className="panel" aria-label="样本覆盖与当前持仓">
-                    <div className="panel-body grid gap-1.5 text-caption text-ink-2">
-                      <div className="flex flex-wrap justify-between gap-2">
-                        <span>快照覆盖</span>
-                        <span className="num text-ink">
-                          {detailMatchesRun ? snapshots.length : 0} 天
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap justify-between gap-2">
-                        <span>已平仓 / 未平仓</span>
-                        <span className="num text-ink">
-                          {activeSummary?.closed_count ?? "—"} / {activeSummary?.open_count ?? "—"}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap justify-between gap-2">
-                        <span>当前持仓</span>
-                        <span className="text-ink">
-                          {latest?.position_code
-                            ? `${latest.position_code} ${latest.position_name}`
-                            : detailMatchesRun
-                              ? "空仓"
-                              : "—"}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap justify-between gap-2">
-                        <span>期末权益</span>
-                        <span className="num text-ink">
-                          {fmtMoney(latest?.total_equity ?? selectedRun.final_equity ?? null)}
-                        </span>
-                      </div>
-                    </div>
-                  </section>
                 </aside>
               </div>
 
@@ -1620,7 +1654,7 @@ export function AccountPage() {
             </div>
           ) : null}
 
-          {activeView === "diagnosis" ? (
+          {activeView === "diagnosis" && detailMatchesRun ? (
             <div className="grid gap-3">
               <AccountDiagnosis
                 positions={detailMatchesRun ? positions : []}
@@ -1642,7 +1676,7 @@ export function AccountPage() {
             </div>
           ) : null}
 
-          {activeView === "details" ? (
+          {activeView === "details" && detailMatchesRun ? (
             <DetailFiltersView
               filters={detailFilters}
               onApply={applyDetailFilters}
@@ -1651,12 +1685,12 @@ export function AccountPage() {
               matched={{
                 trades: filteredTrades.length,
                 positions: filteredPositions.length,
-                events: filteredEvents.length,
+                events: eventsPending ? null : filteredEvents.length,
               }}
               totals={{
                 trades: detailMatchesRun ? trades.length : 0,
                 positions: detailMatchesRun ? positions.length : 0,
-                events: detailMatchesRun ? events.length : 0,
+                events: eventsPending ? null : events.length,
               }}
             >
               <TradesTable trades={filteredTrades} />
@@ -1664,11 +1698,12 @@ export function AccountPage() {
               <AccountTimeline
                 events={filteredEvents}
                 positions={filteredPositions}
+                loading={eventsPending}
               />
             </DetailFiltersView>
           ) : null}
 
-          {activeView === "experiments" ? (
+          {activeView === "experiments" && detailMatchesRun ? (
             <div className="grid gap-3">
               <RunComparePanel
                 currentRun={selectedRun}
@@ -1682,6 +1717,8 @@ export function AccountPage() {
             </div>
           ) : null}
         </div>
+      ) : runs.length > 0 ? (
+        <AccountViewSkeleton view={activeView} includeChrome />
       ) : null}
     </>
   );

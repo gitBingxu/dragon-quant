@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { ReviewCaliber, Summary } from "../../api/dragons";
 import { HintIcon } from "../../components/HintIcon";
+import { Skeleton } from "../../components/Skeleton";
 import { StatCard } from "../../components/StatCard";
 import { fmtPct, pnlClass, pnlStatTone } from "../../lib/format";
 
@@ -19,6 +20,7 @@ export function SummaryCards({
   caliber,
   pendingHeader,
   pendingFooter,
+  loading = false,
 }: {
   summary: Summary | null;
   coverage?: Summary | null;
@@ -27,6 +29,7 @@ export function SummaryCards({
   pendingHeader?: ReactNode;
   /** 「待回测」卡片底部的状态/说明文案。 */
   pendingFooter?: ReactNode;
+  loading?: boolean;
 }) {
   const s = summary;
   const isStrict = caliber === "strict";
@@ -47,46 +50,117 @@ export function SummaryCards({
   const strictUnavailable =
     (s?.cannot_evaluate ?? 0) + partialWindow + partialMissing;
 
+  if (loading) {
+    return (
+      <div className="summary-stats" aria-busy="true">
+        <span className="sr-only" role="status">
+          正在加载最终入榜统计…
+        </span>
+        {Array.from({ length: 7 }, (_, index) => (
+          <div
+            key={index}
+            className={`summary-stat ${index < 2 ? "summary-stat--primary" : ""}`}
+            aria-hidden="true"
+          >
+            {index === 5 ? (
+              <div className="flex items-center gap-1.5">
+                <Skeleton className="skeleton-label" style={{ width: 42 }} />
+                <Skeleton className="skeleton-button" />
+                <Skeleton className="skeleton-inline" style={{ width: 14 }} />
+              </div>
+            ) : (
+              <Skeleton className="skeleton-label" />
+            )}
+            <Skeleton
+              className={
+                index < 2
+                  ? "skeleton-value"
+                  : index < 3
+                    ? "skeleton-value skeleton-value-sm"
+                    : "skeleton-value skeleton-value-xs"
+              }
+            />
+            {index === 5 ? (
+              <>
+                <Skeleton className="skeleton-sub" />
+                <div className="mt-1.5 grid gap-1">
+                  <Skeleton className="skeleton-line" style={{ width: "86%" }} />
+                  <Skeleton className="skeleton-line" style={{ width: "72%" }} />
+                </div>
+              </>
+            ) : (
+              <Skeleton className="skeleton-sub" />
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  }
+
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-7">
-      <StatCard label="总记录" value={s?.total ?? 0} />
-      <StatCard label="已回测" value={s?.derived_completed ?? s?.completed ?? 0} />
+    <div className="summary-stats">
       <StatCard
-        label="待回测"
-        value={s?.derived_pending ?? s?.pending ?? 0}
-        tone={(s?.derived_pending ?? s?.pending ?? 0) > 0 ? "warning" : "neutral"}
-        headerAction={pendingHeader}
-        labelExtra={
-          <HintIcon label="待回测口径" align="start">
-            {PENDING_HINT}
-          </HintIcon>
-        }
-        footer={pendingFooter}
-      />
-      <StatCard
+        variant="cell"
+        className="summary-stat--primary"
+        valueClassName="summary-value summary-value--primary"
         label="平均最大潜在涨幅"
         value={fmtPct(avgReturn)}
         sub={caliberLabel}
         tone={pnlStatTone(avgReturn)}
       />
       <StatCard
-        label="宽松胜率"
-        labelExtra={<HintIcon label="宽松胜率口径" align="start">{LOOSE_HINT}</HintIcon>}
-        value={looseRate != null ? `${looseRate.toFixed(1)}%` : "—"}
-        sub={`n=${looseN ?? 0}`}
-        tone="neutral"
-      />
-      <StatCard
+        variant="cell"
+        className="summary-stat--primary"
+        valueClassName="summary-value summary-value--primary"
         label="严格胜率"
         labelExtra={<HintIcon label="严格胜率口径" align="end">{STRICT_HINT}</HintIcon>}
         value={strictRate != null ? `${strictRate.toFixed(1)}%` : "—"}
         sub={
-          `n=${strictN ?? 0}` +
+          `n=${s ? strictN ?? 0 : "—"}` +
           (strictUnavailable > 0 ? ` · 无法评估 ${strictUnavailable}` : "")
         }
         tone="neutral"
       />
       <StatCard
+        variant="cell"
+        valueClassName="summary-value summary-value--reference"
+        label="宽松胜率"
+        labelExtra={<HintIcon label="宽松胜率口径" align="start">{LOOSE_HINT}</HintIcon>}
+        value={looseRate != null ? `${looseRate.toFixed(1)}%` : "—"}
+        sub={`n=${s ? looseN ?? 0 : "—"}`}
+        tone="muted"
+      />
+      <StatCard
+        variant="cell"
+        valueClassName="summary-value summary-value--count"
+        label="总记录"
+        value={s?.total ?? "—"}
+        tone="muted"
+      />
+      <StatCard
+        variant="cell"
+        valueClassName="summary-value summary-value--count"
+        label="已回测"
+        value={s ? s.derived_completed ?? s.completed ?? 0 : "—"}
+        tone="muted"
+      />
+      <StatCard
+        variant="cell"
+        valueClassName="summary-value summary-value--count"
+        label="待回测"
+        value={s ? s.derived_pending ?? s.pending ?? 0 : "—"}
+        tone={(s?.derived_pending ?? s?.pending ?? 0) > 0 ? "warning" : "neutral"}
+        headerAction={pendingHeader}
+        labelExtra={
+          <HintIcon label="待回测口径" align="end">
+            {PENDING_HINT}
+          </HintIcon>
+        }
+        footer={pendingFooter}
+      />
+      <StatCard
+        variant="cell"
+        valueClassName="summary-value summary-value--best"
         label="最佳"
         value={<span className="text-section">{bestName || "—"}</span>}
         sub={

@@ -77,7 +77,7 @@ export function EquityPlot({
             y={tick.y + 3.5}
             fontSize="14"
             fill="var(--color-ink-3)"
-            style={{ fontFamily: "var(--font-mono)" }}
+            style={{ fontFamily: "var(--font-sans)" }}
           >
             {fmtEquityTick(tick.value)}
           </text>
@@ -108,7 +108,7 @@ export function EquityPlot({
             y={tick.y + 3.5}
             fontSize="14"
             fill="var(--color-ink-3)"
-            style={{ fontFamily: "var(--font-mono)" }}
+            style={{ fontFamily: "var(--font-sans)" }}
           >
             {tick.value === 0 ? "0%" : fmtPct(tick.value, 1)}
           </text>
@@ -122,19 +122,27 @@ export function EquityPlot({
         y2={geom.drawdown.bottom}
         stroke={AXIS}
       />
-      {chart.dateTicks.map((tick) => (
-        <text
-          key={`dt-${tick.x}`}
-          x={tick.x}
-          y={geom.height - 8}
-          fontSize="14"
-          fill="var(--color-ink-3)"
-          textAnchor="middle"
-          style={{ fontFamily: "var(--font-mono)" }}
-        >
-          {tick.label}
-        </text>
-      ))}
+      {chart.dateTicks.map((tick) => {
+        const anchor =
+          tick.x <= geom.equity.left + 0.5
+            ? "start"
+            : tick.x >= geom.equity.right - 0.5
+              ? "end"
+              : "middle";
+        return (
+          <text
+            key={`dt-${tick.x}`}
+            x={tick.x}
+            y={geom.height - 8}
+            fontSize="14"
+            fill="var(--color-ink-3)"
+            textAnchor={anchor}
+            style={{ fontFamily: "var(--font-sans)" }}
+          >
+            {tick.label}
+          </text>
+        );
+      })}
 
       <path d={chart.equityArea} fill="url(#equity-wash)" data-series="equity-area" />
       <path

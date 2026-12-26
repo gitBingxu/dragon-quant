@@ -116,6 +116,12 @@ python -m dragon_quant data cookie-fetch    # 不启浏览器、不访问网络�
   T+1 开盘入场、固定 1/3/5 持有期净收益；不改 dragons gate 与生产候选池。
   历史未持久化否决候选时明确 `coverage_gap`，不虚造召回率。
 
+## 双中心选股策略展示（2026-12-26）
+
+- `/` 选股策略中心首屏为扫描原始候选项研究（1/3/5 日窗口、通过/否决、综合分区间、排名区间、首次/重复入榜分组汇总）；独立请求 `/api/research/scan-quality`，失败仅影响诊断区，不清空最终入榜榜单。
+- 最终入榜默认严格口径，严格/宽松各自成熟分母独立：命中条件与后端一致（五日最大潜在涨幅 > 0 且峰值前不利波动 > −5，NULL 不算命中）；严格已审 completed 排除 `PARTIAL_REASONS`，宽松命中分母是宽松 completed 与严格成熟交集。周/月趋势同时展示命中率与分母、平均最大潜在涨幅、峰值前不利波动，部分样本与待重算分列，并可下钻到榜单筛选。1/3/5 日窗口固定可切，非主窗口只展示该窗口指标；整体 3 日不足时 1 日有效样本仍可查看。缺否决候选保留 `coverage_gap`，不推断漏选率。
+- 选股区间可一键查看日期重叠的历史回测（列出实际覆盖期供选择），日期重叠仅定位复查方向，不证明交易来源于扫描，也不计算机会转化率/漏买损失。
+
 ## research 读回（2026-11-06）
 
 - `scan/storage/research_reads.py` 是 owner 侧严格只读适配（`mode=ro`）：`scan_runs` / `scan_candidates` / `dragons` / `review_strict` / `scan_dates` / `contributions_by_date`。字段与既有 `scans.py` 投影一致，不建表、不写 WAL。

@@ -29,7 +29,7 @@ def _dist_js() -> str:
 
 def test_page_source_has_title_empty_state_filters_and_pagination():
     page = _read(FRONTEND / "pages" / "bs" / "BsPage.tsx")
-    for token in ("BS策略", "假想买卖点回放", "PaginatedDataTable",
+    for token in ("买卖点回放", "假想买卖点回放", "假想信号研究", "PaginatedDataTable",
                   "python -m dragon_quant bs-eval", "窗口不足",
                   "显示窗口不足样本", "半仓腿",
                   "全部重算", "增量计算", "Modal", "fetchBsJobStatus",
@@ -51,7 +51,8 @@ def test_api_router_and_nav_are_wired():
     router = _read(FRONTEND / "router.tsx")
     assert "BsPage" in router and "/^\\/bs$/" in router
     shell = _read(FRONTEND / "AppShell.tsx")
-    assert 'to: "/bs"' in shell and 'label: "策略回测"' in shell
+    assert 'to: "/bs"' in shell and 'label: "买卖点回放"' in shell
+    assert "策略回测" not in shell
 
 
 def test_new_source_uses_typography_tokens_not_tailwind_scale():
@@ -65,7 +66,7 @@ def test_new_source_uses_typography_tokens_not_tailwind_scale():
 def test_dist_is_built_and_contains_static_page_contract():
     assert (DIST / "index.html").is_file()
     js = _dist_js()
-    for token in ("BS策略", "假想买卖点回放", "四类买点",
+    for token in ("买卖点回放", "假想买卖点回放", "假想信号研究", "四类买点",
                   "十条卖出规则", "评估口径", "回放上限",
                   "python -m dragon_quant bs-eval", "窗口不足",
                   "全部重算", "增量计算", "/api/bs/jobs/status",

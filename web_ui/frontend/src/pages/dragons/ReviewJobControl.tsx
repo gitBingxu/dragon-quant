@@ -217,10 +217,13 @@ export function useIncrementalReview({
     if (!readIntroSeen()) setIntroOpen(true);
   }, [showButton]);
 
-  const closeIntro = useCallback((persist: boolean) => {
+  const closeIntro = useCallback((persist: boolean, restoreFocus = false) => {
     if (persist) writeIntroSeen();
     setIntroOpen(false);
-    anchorRef.current?.focus();
+    if (persist || restoreFocus) {
+      // 避免点击外部关闭时滚动页面/抢焦点；需要还焦点时不触发滚动。
+      anchorRef.current?.focus({ preventScroll: true });
+    }
   }, []);
 
   useLayoutEffect(() => {
@@ -237,6 +240,8 @@ export function useIncrementalReview({
       // 优先放在「回测」按钮右上方：底边贴按钮上沿，从按钮左缘向右展开。
       let top = rect.top - height - 6;
       if (top < 8) top = rect.bottom + 6; // 上方空间不足 → 退回下方
+      // 触发按钮在滚动区外/屏幕下方时也必须夹在视口内，避免弹出框不可点。
+      top = Math.min(Math.max(8, top), Math.max(8, window.innerHeight - height - 8));
       const left = Math.min(
         Math.max(8, rect.left),
         Math.max(8, window.innerWidth - width - 8)
@@ -267,7 +272,7 @@ export function useIncrementalReview({
       closeIntro(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeIntro(false);
+      if (event.key === "Escape") closeIntro(false, true);
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);

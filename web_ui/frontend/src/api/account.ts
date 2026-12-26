@@ -25,7 +25,10 @@ export interface AccountRun {
   /** 本段起点权益（增量=基准最后收盘权益；全量=初始资金）。 */
   start_equity?: number | null;
   start_positions?: AccountPositionSeed[];
+  start_state_recorded?: boolean;
+  start_peak_equity?: number | null;
   start_realized_pnl?: number | null;
+  start_cash?: number | null;
   /** 运行质量/候选池/降级与版本元数据；旧 run 为空对象（unknown）。 */
   run_meta?: Record<string, unknown>;
 }
@@ -139,6 +142,10 @@ export interface EntryReasonStatRow {
   avg_return: number | null;
   contribution: number | null;
   period_pnl?: number | null;
+  /** 本段账本归入该买点的持仓批次数；真实空占位组为 0。 */
+  period_codes?: number | null;
+  realized_part?: number | null;
+  unrealized_part?: number | null;
   codes?: number;
   has_open?: boolean;
 }
@@ -148,8 +155,17 @@ export interface AccountPositionStats {
   /** 本段贡献分母（本段起点权益）。 */
   start_equity?: number;
   total_trades: number;
-  /** period_pnl = 精确金额归因；legacy_approximation = 旧数据近似。 */
-  contribution_basis?: "period_pnl" | "legacy_approximation" | "unknown";
+  /**
+   * precise / period_pnl = 精确金额归因（入口分别返回 precise / summary 返回
+   * period_pnl）；legacy_approximation = 旧数据近似；unknown = 旧数据缺期初估值；
+   * not_provided = 接口未提供口径（不得当作精确）。
+   */
+  contribution_basis?:
+    | "precise"
+    | "period_pnl"
+    | "legacy_approximation"
+    | "unknown"
+    | "not_provided";
   precise_attribution_count?: number;
   period_complete?: boolean;
   unknown_rows?: number;
@@ -159,6 +175,25 @@ export interface AccountPositionStats {
     tolerance: number;
   } | null;
   rows: EntryReasonStatRow[];
+}
+
+export interface AccountLedgerRow {
+  code: string;
+  entry_reason_code: string;
+  entry_date: string | null;
+  start_qty: number;
+  start_value: number;
+  buy_qty: number;
+  buy_cost: number;
+  sell_qty: number;
+  sell_net: number;
+  end_qty: number;
+  end_value: number | null;
+  period_pnl: number | null;
+  realized_part: number | null;
+  unrealized_part: number | null;
+  inherited: boolean;
+  status: "open" | "closed" | string;
 }
 
 export interface AccountSummary {
@@ -185,16 +220,51 @@ export interface AccountSummary {
   unrealized_basis?: "mark" | "unknown";
   largest_loss_amount: number | null;
   /** period_pnl = 精确金额归因；legacy_approximation = 旧数据近似；unknown = 旧数据缺期初估值。 */
-  contribution_basis: "period_pnl" | "legacy_approximation" | "unknown";
+  contribution_basis:
+    | "precise"
+    | "period_pnl"
+    | "legacy_approximation"
+    | "unknown"
+    | "not_provided";
+  /** 原始本段账本行（含继承仓/未平仓/部分卖出），期间贡献下钻使用。 */
+  ledger_rows?: AccountLedgerRow[];
+  reconciliation?: {
+    diff: number | null;
+    within_tolerance: boolean;
+    tolerance: number;
+  } | null;
   data_quality: string | null;
   run_meta: Record<string, unknown>;
 }
 
-export async function fetchAccountRuns(): Promise<{ data: AccountRun[]; count: number }> {
+export async function fetchAccountRuns(
+  limit?: number
+): Promise<{ data: AccountRun[]; count: number }> {
   const params = new URLSearchParams({ source: ACCOUNT_SOURCE });
+  if (limit != null && Number.isFinite(limit) && limit > 0) {
+    params.set("limit", String(Math.floor(limit)));
+  }
   const res = await fetch("/api/account/runs?" + params.toString());
   if (!res.ok) throw new Error(`account runs ${res.status}`);
   return res.json();
+}
+
+/**
+ * 按需取全历史批次：后端默认 limit=20 且没有 offset，只支持调大 limit。
+ * 逐级放大 limit 直到返回条数小于请求上限，保证旧 run 深链、对比与策略历史可用。
+ */
+export async function fetchAllAccountRuns(): Promise<{
+  data: AccountRun[];
+  count: number;
+}> {
+  let limit = 50;
+  let last: { data: AccountRun[]; count: number } = { data: [], count: 0 };
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    last = await fetchAccountRuns(limit);
+    if (last.data.length < limit) return last;
+    limit *= 3;
+  }
+  return last;
 }
 
 export async function createAccountRun(

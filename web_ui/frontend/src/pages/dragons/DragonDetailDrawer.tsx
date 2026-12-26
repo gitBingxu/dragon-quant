@@ -13,6 +13,7 @@ import { Drawer } from "../../components/Drawer";
 import { IconAlert } from "../../components/icons-extra";
 import { IconRefresh } from "../../components/icons";
 import { fmtNum, fmtPct, pnlClass } from "../../lib/format";
+import { Link } from "../../router";
 import { DimBars } from "./DimBars";
 
 export function DragonDetailDrawer({
@@ -143,6 +144,14 @@ function DetailBody({
         <Badge tone="outline">{detail.caliber === "strict" ? "严格口径" : "宽松口径"}</Badge>
         {detail.is_true_dragon === false && detail.reject_reason ? (
           <Badge tone="warning">已否决</Badge>
+        ) : null}
+        {detail.scan_id ? (
+          <Link
+            to={`/scans/${encodeURIComponent(detail.scan_id)}`}
+            className="btn btn-subtle btn-sm"
+          >
+            查看扫描记录 {detail.scan_id}
+          </Link>
         ) : null}
       </div>
 

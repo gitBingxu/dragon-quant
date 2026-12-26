@@ -1,8 +1,9 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link, usePathname } from "./router";
 import { ThemeToggle } from "./components/ThemeToggle";
 import {
   IconCalendar,
+  IconChevronDown,
   IconGrid,
   IconRadar,
   IconSigma,
@@ -31,31 +32,111 @@ function BrandMark({ size = 28 }: { size?: number }) {
   );
 }
 
-/**
- * 导航按两个核心组织（D1）：
- * 1) 龙头识别：scan → review 机会质量与候选对照；
- * 2) 账户验证：prep / auction / 买卖点都服务真实账户结果；
- * 3) 次级入口：扫描研究、扫描日志、因子。全部是真实路由，不设伪入口。
- * 保留全部旧深链（/scans、/prep、/auction、/account、/bs、/factors）。
- */
+/** 两个同级中心：始终并排可见、一键互切，手机也不折叠。 */
 const PRIMARY_NAV = [
-  { to: "/", label: "龙头识别", icon: IconGrid, match: (p: string) => p === "/" },
-  { to: "/account", label: "账户验证", icon: IconWallet, match: (p: string) => p === "/account" },
+  {
+    to: "/",
+    label: "选股策略",
+    icon: IconGrid,
+    match: (p: string) =>
+      p === "/" || p.startsWith("/scans") || p.startsWith("/research"),
+  },
+  {
+    to: "/account",
+    label: "操盘策略",
+    icon: IconWallet,
+    match: (p: string) =>
+      p === "/account" || p.startsWith("/strategies") || p.startsWith("/bs"),
+  },
 ];
 
-const SECONDARY_NAV = [
-  { to: "/scans", label: "龙头扫描", icon: IconRadar, match: (p: string) => p.startsWith("/scans") },
-  { to: "/prep", label: "复盘", icon: IconCalendar, match: (p: string) => p === "/prep" },
-  { to: "/auction", label: "竞价", icon: IconClock, match: (p: string) => p === "/auction" },
-  { to: "/bs", label: "策略回测", icon: IconTrendUp, match: (p: string) => p === "/bs" },
-  { to: "/strategies", label: "策略配置", icon: IconSigma, match: (p: string) => p === "/strategies" },
-  { to: "/research", label: "扫描研究", icon: IconRadar, match: (p: string) => p === "/research" },
-  { to: "/factors", label: "因子检索", icon: IconSigma, match: (p: string) => p === "/factors" },
+/** 研究工具：低频路由收进可键盘操作菜单，所有旧深链仍可达。 */
+const RESEARCH_TOOLS = [
+  { to: "/scans", label: "龙头扫描", icon: IconRadar },
+  { to: "/research", label: "筛选诊断", icon: IconRadar },
+  { to: "/prep", label: "盘后复盘", icon: IconCalendar },
+  { to: "/auction", label: "集合竞价", icon: IconClock },
+  { to: "/factors", label: "因子检索", icon: IconSigma },
 ];
+
+/** 操盘相关入口：保留全部深链，命名对齐双中心与假想研究语义。 */
+const ACCOUNT_TOOLS = [
+  { to: "/strategies", label: "操盘策略配置", icon: IconSigma },
+  { to: "/bs", label: "买卖点回放", icon: IconTrendUp },
+];
+
+function ToolMenu({
+  label,
+  items,
+  pathname,
+}: {
+  label: string;
+  items: Array<{ to: string; label: string; icon: React.ComponentType<{ size?: number }> }>;
+  pathname: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const active = items.some((item) => pathname === item.to || pathname.startsWith(`${item.to}/`));
+
+  return (
+    <div className="relative" ref={wrapRef}>
+      <button
+        type="button"
+        className={`nav-btn ${active ? "nav-btn-active" : ""}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        {label}
+        <IconChevronDown size={13} />
+      </button>
+      {open ? (
+        <div className="nav-menu" role="menu" aria-label={label}>
+          {items.map((item) => {
+            const Icon = item.icon;
+            const itemActive = pathname === item.to || pathname.startsWith(`${item.to}/`);
+            return (
+              <Link
+                key={item.to}
+                to={item.to}
+                className={`nav-menu-item ${itemActive ? "nav-menu-item-active" : ""}`}
+                style={{ display: "flex" }}
+              >
+                <Icon size={14} />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 /**
- * 顶栏在窄屏会换行（高度 > 56px），把真实高度写进 ``--dq-header-h``，
- * 供日历面板 sticky 使用，避免固定 ``top-14`` 遮挡内容。
+ * 顶栏把真实高度写进 ``--dq-header-h``，供日历面板 sticky 使用；
+ * 桌面与手机都保持紧凑单行/定高，避免遮挡内容。
  */
 function useHeaderHeightVar(ref: React.RefObject<HTMLElement>) {
   useEffect(() => {
@@ -91,20 +172,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ref={headerRef}
         className="sticky top-0 z-40 border-b border-hairline bg-header backdrop-blur-xl"
       >
-        <div className="mx-auto flex min-h-14 max-w-[1600px] flex-wrap items-center gap-x-4 gap-y-1 px-4 py-1.5 sm:px-6 2xl:max-w-none 2xl:px-16">
-          <Link to="/" className="order-1 flex shrink-0 items-center gap-2.5 no-underline">
-            <BrandMark size={28} />
-            <span className="hidden flex-col leading-none sm:flex">
-              <span className="text-body font-semibold tracking-[0.02em] text-ink">
+        <div className="app-header mx-auto flex max-w-[1600px] items-center gap-2 px-3 py-1.5 sm:gap-3 sm:px-5 2xl:max-w-none 2xl:px-12">
+          <Link to="/" className="flex shrink-0 items-center gap-2 no-underline" aria-label="Dragon Quant 选股策略">
+            <BrandMark size={26} />
+            <span className="hidden flex-col leading-none md:flex">
+              <span className="text-caption font-semibold tracking-[0.04em] text-ink">
                 DRAGON QUANT
               </span>
-              <span className="mt-1 font-mono text-caption uppercase tracking-[0.22em] text-ink-3">
-                龙头量化终端
+              <span className="mt-0.5 font-mono text-caption uppercase tracking-[0.16em] text-ink-3">
+                双中心终端
               </span>
             </span>
           </Link>
 
-          <nav className="order-3 flex w-full min-w-0 flex-wrap items-center gap-1 lg:order-2 lg:w-auto lg:flex-1 lg:flex-nowrap lg:overflow-x-auto">
+          <nav className="flex min-w-0 flex-1 items-center gap-1" aria-label="主导航">
             {PRIMARY_NAV.map((item) => {
               const active = item.match(pathname);
               const Icon = item.icon;
@@ -112,51 +193,40 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <Link
                   key={item.to}
                   to={item.to}
-                  className={`flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-body font-semibold no-underline transition-colors ${
-                    active
-                      ? "bg-brand-soft text-brand-bright ring-1 ring-inset ring-brand-focus"
-                      : "text-ink hover:bg-hover"
-                  }`}
+                  className={`nav-btn nav-primary ${active ? "nav-btn-active" : ""}`}
+                  style={{ display: "flex" }}
                 >
                   <Icon size={15} />
                   {item.label}
                 </Link>
               );
             })}
-            <span
-              aria-hidden="true"
-              className="mx-1 h-5 w-px shrink-0 bg-hairline"
-            />
-            {SECONDARY_NAV.map((item) => {
-              const active = item.match(pathname);
-              const Icon = item.icon;
-              return (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  className={`flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-caption font-medium no-underline transition-colors ${
-                    active
-                      ? "bg-brand-soft text-brand-bright ring-1 ring-inset ring-brand-focus"
-                      : "text-ink-2 hover:bg-hover hover:text-ink"
-                  }`}
-                >
-                  <Icon size={14} />
-                  {item.label}
-                </Link>
-              );
-            })}
+            <span aria-hidden="true" className="mx-1 hidden h-5 w-px shrink-0 bg-hairline sm:block" />
+            <div className="hidden items-center gap-1 sm:flex">
+              <ToolMenu label="研究工具" items={RESEARCH_TOOLS} pathname={pathname} />
+              <ToolMenu label="操盘工具" items={ACCOUNT_TOOLS} pathname={pathname} />
+            </div>
+            <div className="sm:hidden">
+              <ToolMenu
+                label="研究工具"
+                items={[...RESEARCH_TOOLS, ...ACCOUNT_TOOLS]}
+                pathname={pathname}
+              />
+            </div>
           </nav>
 
-          <div className="order-2 ml-auto flex shrink-0 items-center gap-2 lg:order-3 lg:ml-0">
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             <ThemeToggle />
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1600px] px-4 py-5 sm:px-6 sm:py-6 2xl:max-w-none 2xl:px-16">{children}</main>
+      <main className="mx-auto max-w-[1600px] px-3 py-4 sm:px-5 sm:py-5 2xl:max-w-none 2xl:px-12">
+        {children}
+      </main>
 
-      <footer className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 pb-6 pt-2 text-caption text-ink-3 sm:px-6 2xl:max-w-none 2xl:px-16">
-        <span>Dragon Quant · 龙头战法量化筛选系统</span>
+      <footer className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-3 pb-5 pt-1 text-caption text-ink-3 sm:px-5 2xl:max-w-none 2xl:px-12">
+        <span>Dragon Quant · 选股策略 / 操盘策略双中心</span>
         <span className="font-mono">A股语义：红涨 · 绿跌</span>
       </footer>
     </div>

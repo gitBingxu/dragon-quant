@@ -1,40 +1,107 @@
-import { useState } from "react";
-import type { AccountBenchmarkPoint, AccountSnapshot } from "../../api/account";
+import { useMemo, useState } from "react";
+import type {
+  AccountBenchmarkPoint,
+  AccountSnapshot,
+  AccountTrade,
+} from "../../api/account";
 import { EmptyState } from "../../components/EmptyState";
+import { HintIcon } from "../../components/HintIcon";
 import { Section } from "../../components/Section";
-import { fmtMoney, fmtPct } from "../../lib/format";
+import { Badge } from "../../components/Badge";
+import { fmtMoney, fmtNum, fmtPct, pnlClass } from "../../lib/format";
+import { buildSameStartBenchmark } from "../../lib/accountCompute";
 import { EquityChart } from "./EquityChart";
 import { EquityDataTable } from "./EquityDataTable";
-import { BENCH_COLOR } from "./equityTheme";
+import { BENCH_COLOR, BENCH_DASH, EQUITY_COLOR } from "./equityTheme";
+
+function fmtSignedPoints(value: number | null): string {
+  if (value == null) return "—";
+  return `${value >= 0 ? "+" : ""}${value.toFixed(2)} 个百分点`;
+}
 
 export function EquityCurve({
   data,
   benchmark,
+  trades = [],
 }: {
   data: AccountSnapshot[];
   benchmark: AccountBenchmarkPoint[];
+  trades?: AccountTrade[];
 }) {
   const [showTable, setShowTable] = useState(false);
+  const [showBenchmark, setShowBenchmark] = useState(true);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const last = data[data.length - 1] ?? null;
+  const selected = useMemo(
+    () => data.find((row) => row.trade_date === selectedDate) ?? null,
+    [data, selectedDate]
+  );
+  const dayTrades = useMemo(
+    () => (selectedDate ? trades.filter((row) => row.trade_date === selectedDate) : []),
+    [trades, selectedDate]
+  );
+  const sameStart = useMemo(
+    () => buildSameStartBenchmark(data, benchmark),
+    [data, benchmark]
+  );
+  const benchmarkReady = sameStart.available && sameStart.points.length > 0;
+  const benchByDate = useMemo(
+    () =>
+      new Map(
+        (benchmarkReady ? sameStart.points : []).map((point) => [
+          point.trade_date,
+          point,
+        ])
+      ),
+    [benchmarkReady, sameStart.points]
+  );
+  const firstEquity = data[0]?.total_equity ?? null;
+  const selectedBench = selected ? benchByDate.get(selected.trade_date) ?? null : null;
+  const selectedSameStartPct =
+    selected && firstEquity != null && firstEquity > 0 && selected.total_equity != null
+      ? (selected.total_equity / firstEquity - 1) * 100
+      : null;
+  const selectedRelativePct =
+    selectedSameStartPct != null && selectedBench?.cumulative_return != null
+      ? selectedSameStartPct - selectedBench.cumulative_return
+      : null;
+  const disclosure = `${sameStart.disclosure} 账户主线按稳定蓝色显示，基准为灰色虚线；回撤为下方独立面积图（绿=下行）。涨跌红绿语义仅用于收益数字与分段，不改变主线颜色。`;
+  const description = "蓝线账户权益，灰虚线同首日收盘归一基准；下方面积为回撤。";
 
   return (
     <Section
-      title="权益与回撤曲线"
-      description="上：总权益逐日红涨 / 绿跌 vs 上证（中性灰）；下：回撤（绿，独立面板，不设双 y 轴）"
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          权益与回撤
+          <HintIcon label="权益与基准口径说明" align="start">
+            {disclosure}
+          </HintIcon>
+        </span>
+      }
+      description={description}
+      descriptionClassName="hidden sm:block"
       right={
-        <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1.5">
-          <TrendLegend />
-          <Legend color={BENCH_COLOR} label="上证指数" />
-          {last ? (
-            <>
-              <span className="text-body text-ink-3">
-                最新权益 <span className="num text-ink">{fmtMoney(last.total_equity)}</span>
-              </span>
-              <span className="text-body text-ink-3">
-                回撤 <span className="num text-down">{fmtPct(last.drawdown)}</span>
-              </span>
-            </>
-          ) : null}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="seg" role="group" aria-label="图表基准显示">
+            <button
+              type="button"
+              className="seg-item"
+              data-active={showBenchmark}
+              aria-pressed={showBenchmark}
+              onClick={() => setShowBenchmark(true)}
+            >
+              同起点基准
+            </button>
+            <button
+              type="button"
+              className="seg-item"
+              data-active={!showBenchmark}
+              aria-pressed={!showBenchmark}
+              onClick={() => setShowBenchmark(false)}
+            >
+              仅账户权益
+            </button>
+          </div>
           <button
             type="button"
             className="btn btn-subtle btn-sm"
@@ -48,29 +115,153 @@ export function EquityCurve({
       {data.length === 0 ? (
         <EmptyState title="暂无快照数据" description="运行一次回测后展示权益与回撤曲线。" />
       ) : (
-        <EquityChart data={data} benchmark={benchmark} />
+        <>
+          <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-ink-2">
+            <Legend color={EQUITY_COLOR} label="账户权益（蓝线）" />
+            {showBenchmark && benchmarkReady ? (
+              <Legend
+                color={BENCH_COLOR}
+                label="上证（同首日归一·灰虚线）"
+                dashed
+              />
+            ) : null}
+            {!benchmarkReady ? (
+              <span className="text-caption text-warning">
+                基准缺日可能沿用前一有效收盘；{sameStart.disclosure}
+              </span>
+            ) : null}
+            {last ? (
+              <>
+                <span className="hidden text-caption text-ink-3 sm:inline">
+                  最新权益{" "}
+                  <span className="num text-ink">{fmtMoney(last.total_equity)}</span>
+                </span>
+                <span className="hidden text-caption text-ink-3 sm:inline">
+                  回撤 <span className="num text-down">{fmtPct(last.drawdown)}</span>
+                </span>
+              </>
+            ) : null}
+          </div>
+          <EquityChart
+            data={data}
+            benchmark={showBenchmark && benchmarkReady ? sameStart.points : []}
+            onSelectDate={setSelectedDate}
+          />
+          {selected ? (
+            <div className="mt-3 grid gap-2 rounded-lg border border-hairline bg-raise px-3.5 py-3">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-ink-2">
+                <Badge tone="outline">{selected.trade_date}</Badge>
+                <span>
+                  总权益 <span className="num text-ink">{fmtMoney(selected.total_equity)}</span>
+                </span>
+                <span>
+                  当日收益{" "}
+                  <span className={`num ${pnlClass(selected.daily_return)}`}>
+                    {fmtPct(selected.daily_return)}
+                  </span>
+                </span>
+                <span>
+                  原批次累计{" "}
+                  <span className={`num ${pnlClass(selected.cumulative_return)}`}>
+                    {fmtPct(selected.cumulative_return)}
+                  </span>
+                </span>
+                <span>
+                  同起点账户{" "}
+                  <span className={`num ${pnlClass(selectedSameStartPct)}`}>
+                    {fmtPct(selectedSameStartPct)}
+                  </span>
+                </span>
+                <span>
+                  同起点基准{" "}
+                  <span className="num text-ink-2">
+                    {fmtPct(selectedBench?.cumulative_return ?? null)}
+                  </span>
+                </span>
+                <span>
+                  相对基准{" "}
+                  <span className={`num ${pnlClass(selectedRelativePct)}`}>
+                    {fmtSignedPoints(selectedRelativePct)}
+                  </span>
+                </span>
+                <span>
+                  回撤 <span className="num text-down">{fmtPct(selected.drawdown)}</span>
+                </span>
+              </div>
+              <div className="text-caption text-ink-2">
+                当日交易（{dayTrades.length} 笔）：
+                {dayTrades.length === 0 ? (
+                  <span className="text-ink-3">无交割，持仓/空仓见决策时间线</span>
+                ) : (
+                  <ul className="mt-1 grid gap-1">
+                    {dayTrades.map((trade, index) => (
+                      <li
+                        key={`${trade.trade_date}-${trade.code}-${trade.side}-${index}`}
+                        className="flex flex-wrap items-center gap-2"
+                      >
+                        <Badge tone={trade.side === "BUY" ? "up" : "down"}>
+                          {trade.side === "BUY" ? "买入" : "卖出"}
+                        </Badge>
+                        <span className="num text-ink-3">{trade.code}</span>
+                        <span className="text-ink">{trade.name}</span>
+                        <span className="num">
+                          {fmtNum(trade.price)} × {trade.qty}
+                        </span>
+                        <span className="num text-ink-3">
+                          {fmtMoney(trade.amount)}
+                        </span>
+                        <span className={`num ${pnlClass(trade.realized_pnl)}`}>
+                          {fmtMoney(trade.realized_pnl)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          ) : (
+            <p className="mt-2 text-caption text-ink-3">
+              鼠标悬停或触控/键盘移动读数；点击图表锁定当日并查看对应交易，Escape 解除。
+            </p>
+          )}
+        </>
       )}
-      {showTable ? <EquityDataTable data={data} benchmark={benchmark} /> : null}
+      {showTable ? (
+        <EquityDataTable
+          data={data}
+          benchmark={benchmarkReady ? sameStart.points : []}
+        />
+      ) : null}
     </Section>
   );
 }
 
-function TrendLegend() {
+function Legend({
+  color,
+  label,
+  dashed = false,
+}: {
+  color: string;
+  label: string;
+  dashed?: boolean;
+}) {
   return (
-    <span className="inline-flex items-center gap-1.5 text-body text-ink-2">
-      <span className="flex h-[2px] w-3 overflow-hidden rounded-full">
-        <span className="h-full w-1/2" style={{ background: "var(--color-up)" }} />
-        <span className="h-full w-1/2" style={{ background: "var(--color-down)" }} />
-      </span>
-      总权益（红涨 / 绿跌）
-    </span>
-  );
-}
-
-function Legend({ color, label }: { color: string; label: string }) {
-  return (
-    <span className="inline-flex items-center gap-1.5 text-body text-ink-2">
-      <span className="h-[2px] w-3 rounded-full" style={{ background: color }} />
+    <span className="inline-flex items-center gap-1.5 text-caption text-ink-2">
+      {dashed ? (
+        <svg width="18" height="4" aria-hidden="true">
+          <line
+            x1="0"
+            y1="2"
+            x2="18"
+            y2="2"
+            stroke={color}
+            strokeWidth="1.8"
+            strokeDasharray={BENCH_DASH}
+          />
+        </svg>
+      ) : (
+        <span className="h-[2px] w-3.5 rounded-full" style={{ background: color }} />
+      )}
       {label}
     </span>
   );

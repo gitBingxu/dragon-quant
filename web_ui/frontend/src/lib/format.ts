@@ -10,6 +10,18 @@ export function fmtNum(v: number | null | undefined, digits = 2): string {
   return v.toFixed(digits);
 }
 
+/** 两个百分数之差（百分点）：保留符号与「个百分点」，避免与收益率混写。 */
+export function fmtPoints(v: number | null | undefined, digits = 2): string {
+  if (v == null || Number.isNaN(v)) return "—";
+  return `${v > 0 ? "+" : ""}${v.toFixed(digits)} 个百分点`;
+}
+
+/** 0–1 比率 → 百分数；null 不填 0。 */
+export function fmtRatePct(v: number | null | undefined, digits = 1): string {
+  if (v == null || Number.isNaN(v)) return "—";
+  return `${(v * 100).toFixed(digits)}%`;
+}
+
 export function fmtMoney(v: number | null | undefined): string {
   if (v == null || Number.isNaN(v)) return "—";
   return (
@@ -111,4 +123,29 @@ export function defaultDateRange(): { dateFrom: string; dateTo: string } {
 
 export function runReturnLabel(run: { total_return: number | null }): string {
   return fmtPct(run.total_return);
+}
+
+/** 行情质量/状态枚举 → 面向用户的中文；未知值保留原值便于排查。 */
+export function fmtDataQuality(value: string | null | undefined): string {
+  if (value == null || value === "") return "未提供";
+  const labels: Record<string, string> = {
+    strict_5min: "严格 5 分钟",
+    strict_1min: "严格 1 分钟",
+    strict_15min: "严格 15 分钟",
+    strict_day: "严格日线",
+    mixed: "混合",
+    fallback: "降级回退",
+    degraded: "降级",
+    unknown: "未知",
+    ok: "正常",
+  };
+  return labels[value] ?? value;
+}
+
+/** 策略标识前缀翻译；未知自定义名称原样展示。 */
+export function fmtStrategyName(value: string | null | undefined): string {
+  if (!value) return "未提供";
+  if (value.startsWith("user:")) return `用户策略 ${value.slice(5)}`;
+  if (value.startsWith("builtin:")) return `内建策略 ${value.slice(8)}`;
+  return value;
 }

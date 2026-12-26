@@ -252,3 +252,36 @@ def test_st8_live_cli_rejects_legacy_and_never_writes_state():
                             "--confirm-not-sent", "--json"])
         assert rec.returncode == 1
         assert "缺少模拟账户配置" in rec.stdout
+
+
+def test_st11_logs_help_readonly_query_and_invalid_params():
+    with sandbox("sim-st11", now=ST_OPEN) as box:
+        help_res = run_cli(box, ["sim-trade", "logs", "-h"])
+        assert help_res.returncode == 0, help_res.stderr
+        for flag in ("--account-id", "--run-id", "--date", "--level",
+                     "--event", "--order-id", "--tail", "--follow", "--json"):
+            assert flag in help_res.stdout, flag
+        before = _relative_tree(box.data_dir)
+        empty = run_cli(box, ["sim-trade", "logs", "--account-id",
+                              "acct-e2e-logs-missing", "--json"])
+        assert empty.returncode == 0, empty.stderr
+        payload = json.loads(empty.stdout)
+        assert payload["ok"] is True
+        assert payload["events"] == []
+        assert payload["meta"]["data_available"] is False
+        assert _relative_tree(box.data_dir) == before
+
+        human = run_cli(box, ["sim-trade", "logs", "--account-id",
+                              "acct-e2e-logs-missing"])
+        assert human.returncode == 0, human.stderr
+        assert "无事件日志数据" in human.stdout
+        assert _relative_tree(box.data_dir) == before
+
+        bad = run_cli(box, ["sim-trade", "logs", "--account-id",
+                            "acct-e2e-logs-missing",
+                            "--run-id", "../evil", "--json"])
+        assert bad.returncode == 2
+        bad_payload = json.loads(bad.stdout)
+        assert bad_payload["ok"] is False
+        assert "run_id" in bad_payload["error"]
+        assert _relative_tree(box.data_dir) == before

@@ -403,6 +403,8 @@ def _apply_unapplied_fills(account_id: str, day: str, now_ms: int) -> dict:
     """
     diagnostics: list[str] = []
     applied_ids: list[int] = []
+    applied_fills: list[dict] = []
+    quarantined_fills: list[dict] = []
     unresolved: list[dict] = []
     resolved_keys: list[str] = []
     with _lock:
@@ -435,6 +437,14 @@ def _apply_unapplied_fills(account_id: str, day: str, now_ms: int) -> dict:
                     "UPDATE sim_trade_fills SET applied = 2 WHERE id = ?",
                     (fill_id,))
                 diagnostics.append(f"{kind}:{exec_id}:{code}".strip(":"))
+                quarantined_fills.append({
+                    "fill_id": int(fill_id),
+                    "local_order_id": (int(detail.get("order_id")) if detail.get(
+                        "order_id") is not None else None),
+                    "code": str(code or ""),
+                    "reason": str(kind or "quarantined"),
+                    "permanent": bool(permanent),
+                })
                 unresolved.append({
                     "issue_key": f"exec:{exec_id}" if exec_id else f"fill:{fill_id}",
                     "kind": kind, "code": code or "", "permanent": bool(permanent),
@@ -599,6 +609,17 @@ def _apply_unapplied_fills(account_id: str, day: str, now_ms: int) -> dict:
                 conn.execute("UPDATE sim_trade_fills SET applied = 1 WHERE id = ?",
                              (fill_id,))
                 applied_ids.append(int(fill_id))
+                applied_fills.append({
+                    "fill_id": int(fill_id),
+                    "local_order_id": int(order_id),
+                    "code": str(code or ""),
+                    "side": side_value,
+                    "leg": str(leg or ""),
+                    "qty": int(qty),
+                    "price": float(px),
+                    "commission": float(fee),
+                    "applied_date": str(fill_date),
+                })
                 resolved_keys.append(f"exec:{exec_text}")
             conn.execute(
                 "INSERT INTO sim_trade_account_state(account_id, trade_date, "
@@ -626,7 +647,8 @@ def _apply_unapplied_fills(account_id: str, day: str, now_ms: int) -> dict:
     for key in resolved_keys:
         _resolve_issue(account_id, key)
     return {"applied_fill_ids": applied_ids, "diagnostics": diagnostics,
-            "unresolved": unresolved}
+            "unresolved": unresolved, "applied_fills": applied_fills,
+            "quarantined_fills": quarantined_fills}
 
 
 # ── 券商刷新与本地委托/成交关联 ─────────────────────────────────────────
@@ -780,6 +802,7 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
     并返回 ``identity_ok=False`` 供上层阻断全部发单与恢复。
     """
     diagnostics: list[str] = []
+    order_updates: list[dict] = []
     raw_cash = broker.get_cash() or {}
     cash = normalize_cash(raw_cash)
     broker_account = str(cash.get("account_id") or "").strip()
@@ -794,6 +817,8 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
         return {
             "cash": cash, "positions": [], "orders": [], "exec_reports": [],
             "diagnostics": diagnostics, "applied_fill_ids": [],
+            "applied_fills": [], "quarantined_fills": [],
+            "order_updates": [],
             "identity_ok": False, "identity_error": "account_identity_missing",
             "simulation_ok": False, "simulation_error": "account_identity_missing",
         }
@@ -807,6 +832,8 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
         return {
             "cash": cash, "positions": [], "orders": [], "exec_reports": [],
             "diagnostics": diagnostics, "applied_fill_ids": [],
+            "applied_fills": [], "quarantined_fills": [],
+            "order_updates": [],
             "identity_ok": False, "identity_error": "account_identity_mismatch",
             "simulation_ok": False, "simulation_error": "account_identity_mismatch",
         }
@@ -824,6 +851,8 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
         return {
             "cash": cash, "positions": [], "orders": [], "exec_reports": [],
             "diagnostics": diagnostics, "applied_fill_ids": [],
+            "applied_fills": [], "quarantined_fills": [],
+            "order_updates": [],
             "identity_ok": True, "identity_error": None,
             "simulation_ok": False, "simulation_error": simulation_reason,
         }
@@ -984,8 +1013,24 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
                 "broker_order": raw_o},
         )
         if updates:
+            prev_status = str(local.get("status") or "")
             storage.update_order(local["id"], **updates)
             touched.add(int(local["id"]))
+            order_updates.append({
+                "local_order_id": int(local["id"]),
+                "code": str(order.get("code") or ""),
+                "side": str(order.get("side") or ""),
+                "prev_status": prev_status,
+                "status": str(updates.get("status") or prev_status),
+                "prev_filled_qty": int(local.get("filled_qty") or 0),
+                "filled_qty": int(updates.get("filled_qty",
+                                          local.get("filled_qty") or 0)),
+                "vwap": updates.get("filled_vwap",
+                                    local.get("filled_vwap")),
+                "reject_reason": updates.get("reject_reason"),
+                "status_source": "broker_snapshot",
+                "persisted": True,
+            })
         _resolve_issue(account_id, issue_key)
         if order.get("cl_ord_id"):
             _resolve_issue(account_id, f"order:{order['cl_ord_id']}")
@@ -1166,6 +1211,9 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
         "exec_reports": raw_execs,
         "diagnostics": diagnostics,
         "applied_fill_ids": applied["applied_fill_ids"],
+        "applied_fills": applied.get("applied_fills") or [],
+        "quarantined_fills": applied.get("quarantined_fills") or [],
+        "order_updates": order_updates,
         "identity_ok": True,
         "identity_error": None,
         "simulation_ok": True,

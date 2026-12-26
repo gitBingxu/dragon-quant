@@ -883,8 +883,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     sim_p = sub.add_parser(
         "sim-trade",
         help="模拟账户自动交易（掘金仿真 gm SDK）",
-        usage="dragon-quant sim-trade {start,status,stop,check,run,config,recover} [options]",
-        description="模拟交易：start/status/stop 管理独立运行生命周期；check 只读验证；run 手动运行；config 管理配置；recover 审计恢复委托。",
+        usage="dragon-quant sim-trade {start,status,stop,check,run,config,recover,logs} [options]",
+        description="模拟交易：start/status/stop 管理独立运行生命周期；check 只读验证；run 手动运行；config 管理配置；recover 审计恢复委托；logs 只读查询结构化事件日志。",
         epilog="""Examples:
   dragon-quant sim-trade config set --account-id ID --token-stdin --strategy-id SID --endpoint 192.168.9.128:7001
   dragon-quant sim-trade config show
@@ -892,6 +892,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
   dragon-quant sim-trade start --json
   dragon-quant sim-trade status --json
   dragon-quant sim-trade stop --json
+  dragon-quant sim-trade logs --date 2026-12-26 --level error --json
+  dragon-quant sim-trade logs --follow --json
   dragon-quant sim-trade run --once --dry-run
   dragon-quant sim-trade run --poll-seconds 60
 """,
@@ -929,6 +931,39 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                           help="显式账户 ID（不依赖当前默认账户配置）")
     sim_stop.add_argument("--json", dest="json", action="store_true",
                           help="机器可读输出")
+    sim_logs = sim_subs.add_parser(
+        "logs",
+        help="只读查询模拟交易结构化事件日志（JSONL）",
+        usage="dragon-quant sim-trade logs [--account-id ID] [--run-id RUN] "
+              "[--date YYYY-MM-DD] [--level LEVEL] [--event NAME] "
+              "[--order-id N] [--tail N] [--follow] [--json]",
+        description="只读查询按账户/日期/运行隔离的 .events.jsonl；支持级别/事件/本地订单过滤与跟踪，"
+                    "不写库/不建目录/不构造 provider/broker/不清理日志。",
+        epilog="""Examples:
+  dragon-quant sim-trade logs --json
+  dragon-quant sim-trade logs --account-id ID --date 2026-12-26 --level ERROR --json
+  dragon-quant sim-trade logs --run-id RUN --event order.sent --event fill.applied
+  dragon-quant sim-trade logs --order-id 12 --tail 50
+  dragon-quant sim-trade logs --follow --json
+""",
+    )
+    sim_logs.add_argument("--account-id", default=None,
+                          help="显式账户 ID（不依赖当前默认账户配置）")
+    sim_logs.add_argument("--run-id", default=None, help="精确 run_id（[A-Za-z0-9_.-]{1,64}）")
+    sim_logs.add_argument("--date", default=None,
+                          help="交易日期 YYYY-MM-DD 或 YYYYMMDD")
+    sim_logs.add_argument("--level", default="info",
+                          help="最低级别 debug|info|warn|error（不区分大小写，默认 info）")
+    sim_logs.add_argument("--event", action="append", default=None,
+                          help="精确事件名（可重复，多个为 OR）")
+    sim_logs.add_argument("--order-id", type=int, default=None,
+                          help="按本地订单号精确匹配 local_order_id")
+    sim_logs.add_argument("--tail", type=int, default=100,
+                          help="返回尾部 N 条（1-1000，默认 100）")
+    sim_logs.add_argument("--follow", action="store_true",
+                          help="持续跟踪新事件（JSON 为 NDJSON 事件行+summary）")
+    sim_logs.add_argument("--json", dest="json", action="store_true",
+                          help="机器可读输出（非 follow 为 JSON，follow 为 NDJSON）")
     sim_check = sim_subs.add_parser(
         "check",
         help="只读登录并验证模拟账户身份/仿真证据/资金/持仓/委托/成交",

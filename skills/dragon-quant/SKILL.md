@@ -1,6 +1,6 @@
 ---
 name: dragon-quant
-description: Use when the user asks about A-share 个股行情, 真龙/龙头扫榜 scan/dragons, 盘后复盘 prep, 集合竞价 auction, 盘前预案 premarket, 龙头回测 review, 账户回测 review-account, 因子入库与读回 factor build/query, 自定义策略/用户因子 workspace/strategy, 扫描诊断/识别质量归因 research scan-quality, 账户策略优化/消融实验 research experiments, 自动模拟交易管理/仿真账户配置与启停状态核对 sim-trade, or 历史证据读回 research account/signals/snapshots with the dragon-quant CLI. Do not use for generic stock picking or investment advice.
+description: Use when the user asks about A-share 个股行情, 真龙/龙头扫榜 scan/dragons, 盘后复盘 prep, 集合竞价 auction, 盘前预案 premarket, 龙头回测 review, 账户回测 review-account, 因子入库与读回 factor build/query, 自定义策略/用户因子 workspace/strategy, 扫描诊断/识别质量归因 research scan-quality, 账户策略优化/消融实验 research experiments, 自动模拟交易管理/仿真账户配置与启停状态核对/只读事件日志 sim-trade/logs, or 历史证据读回 research account/signals/snapshots with the dragon-quant CLI. Do not use for generic stock picking or investment advice.
 license: MIT
 compatibility: Requires dragon-quant CLI >=0.8.0 (Python >=3.10). Node >=22.20 is only needed for installation.
 metadata:
@@ -62,7 +62,7 @@ metadata:
 9. **可视化面板**：`dashboard`（T0 长驻，**启动本身不回测、不写业务记录，默认不生成 BS 派生数据**；本机 CLI 默认允许用户显式保存策略选择与执行 workspace 用户策略，`--no-workspace-writes`/`DQ_DASHBOARD_WORKSPACE_WRITES=0` 可关闭；显式 `--bs-autogen`/`DQ_BS_AUTOGEN=1` 才开启 BS 生成，此时按 T1 确认）；缺 `[web]` 时只给手动安装指令，禁止 `--yes` 自动安装。
 10. **研究读回与对照实验**：`research datasets/schema/query/scan-quality/account/signals/snapshots/strategy` 与 `research experiments list/show` 为 T0 只读；`research experiments run` 是 T1，必须 `--run-id N --confirm`。用于扫描诊断、识别质量归因、历史证据读回与策略消融；不构造 provider、不自动推广结论。详细问题→覆盖→样本→基线→实验流程见 `references/research.md`，数据集导航见 `references/datasets.md`。
 11. **自定义策略与用户因子**：`workspace init/check`、`strategy list/current/validate/use`、workspace 用户因子的 `factor build/list/query/eval/export`，以及 `review-account` 的 `--workspace/--strategy`。完整渐进流程、FactorSpec/Strategy 契约与最小示例见 `references/workspace.md`；workspace 源码编辑属于用户已授权的开发任务，不逐文件重复确认。
-12. **自动模拟交易管理**：仅仿真账户的 `sim-trade start/status/stop/check/config show/config set --token-stdin`（完整路由、意图选择、凭证安全与状态机话术见 `references/sim-trade.md`）。用户明确指定仿真账户后说“开启/关闭/配置”即构成该动作 T1 授权，不反复确认；不开放实盘、手工下单、清配置或恢复路由，不跨日自动重启，也不因研究/复盘/回测隐式启动。
+12. **自动模拟交易管理**：仅仿真账户的 `sim-trade start/status/stop/check/logs/config show/config set --token-stdin`（完整路由、意图选择、凭证安全与状态机话术见 `references/sim-trade.md`）。用户明确指定仿真账户后说“开启/关闭/配置”即构成该动作 T1 授权，不反复确认；不开放实盘、手工下单、清配置或恢复路由，不跨日自动重启，也不因研究/复盘/回测隐式启动；`logs` 仅只读查询，health 为诊断提示不改变业务权限语义。
 
 单能力请求只执行用户点名的那一个能力，不隐式附带其他写操作；只有用户明确说“每日全流程 / 每日量化入库 / 今天全套”时才按每日复合 workflow 执行。详见 `references/operations.md`。
 

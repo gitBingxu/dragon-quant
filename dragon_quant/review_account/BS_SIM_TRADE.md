@@ -134,3 +134,20 @@ main 决策选择 A：在获得独立信任来源前不做人工替代、不猜�
 
 - 前置增强沿用默认关闭语义（BS 默认跳过关闭的 auction/factor）；`prepare_live_inputs` 绑定协作取消上下文、竞价 `require_verified=True`、批次失败/部分/证据失效不放行依赖买入且不构建依赖竞价的伪成功因子；健康持仓保护性卖出、status/stop 独立不变。
 - 持久化 day_prep 复用前重新核验 auction 批次完整性与因子值存在性；`sim-trade config set/clear` 用 `config` 资源锁覆盖读-合并-原子替换/清除。独立子进程回归见 `dragon_quant/tests/test_cli_resource_locks.py`。
+
+
+## 2026-12-26 可观测性（DQ-OBS-01）实现记录
+
+- 新增 `dragon_quant/sim_trade/observability.py`：事件白名单/按值脱敏（账户明文只落 hash key、token/配置/raw/堆栈不落盘）、有界队列单写者 JSONL（单行≤4KiB、单文件 4MiB 轮转保留当前+`.1`、写失败/丢弃/轮转/30 天仅本账户已结束租约空闲清理计数可见）、只读 `query_events`/`follow_events` 与 `build_health`。
+- 接线 `main.py`（受管/前台/非 dry-run once 注入 observer；阶段进度、cycle 耗时/调度延迟、prep、行情、策略原因、委托/成交/对账/恢复/错误与恢复/启动失败事件；`fill.applied` 仅消费 ledger commit 后返回值）、`ledger.py`（追加 commit 后 `applied_fills/quarantined_fills` 与真实 `order_updates`，不改 SQL/表/撮合）、`worker.py`（握手后最小 observer + 启动失败/配置失败/停止事件）、`lifecycle.py`（记录 `progress/observability`、health、启动失败事件；**不改既有业务权限字段语义**，仅 `health.permissions_stale` 诊断提示 + human 显式说明）、`commands/sim_trade.py` 与 `cli.py`（只读 `sim-trade logs`：日期/级别/事件/`local_order_id` 精确订单/尾部/NDJSON follow/轮转截断续航/Ctrl-C 130，零写入/零清理/不构造 provider/broker）。
+- 测试：`tests/test_sim_trade_observability.py` 覆盖脱敏白名单/容量、队列丢弃与写失败、轮转与 30 天清理边界、事务提交/回滚/隔离成交、cycle 错误与恢复、main once 事件、health 状态机（waiting_market/180s stalled/degraded/连续 3 轮 unhealthy/恢复/clock/process_dead/ended/legacy/日志异常/权限字段不变）、查询过滤/跨账户/符号链接/损坏/截断/上限、follow 轮转与截断复位/终态/CLI Ctrl-C、worker/start 启动失败事件、dry-run/status/logs 零持久化；E2E 增加 `sim-trade logs` 帮助/只读/非法参数节点并同步 90/22 覆盖计数。
+- 文档同步：`docs/agent/trading.md`、`docs/agent/development.md`、`README.md`、`skills/dragon-quant`（SKILL/commands/safety/sim-trade）与根 `AGENTS.md` 仅同步 90 节点硬性计数。
+- 验证（隔离 `DQ_DATA_DIR`/`DQ_TEST_ALLOW_REAL_DATA=0`）：新增观测性单测 12 passed；全量离线单测 3773 passed, 2 skipped, 1696 subtests passed；全量离线 E2E 376 passed；harness self-check OK；`npm test` 175 pass/0 fail；`git diff --check` 无输出。未接真实账户/真实凭据/真实交易，不提交/不推送。
+
+
+## 2026-12-26 可观测性验收返修（round 1）
+
+- 状态健康补全：`build_health`/人读补运行时长、`last_cycle_duration_ms`、本轮唯一非 skipped 委托、commit 后唯一 applied fill/成交量、既有视图在途与账户/行情/对账结论（None 与 0 区分，不新增 DB/Broker 访问）；阶段边界 `ActiveRun.publish_progress` 有界发布且失败不改控制状态；单轮失败 error 级 `error.runtime`（`--level error` 可查）且健康 degraded，连续≥3 或未解决对账 unhealthy，等待不掩盖失败，行情异常/策略报错不虚假恢复，活跃期 >180s 无进展 stalled；等待后时钟倒退两分支记录 clock_anomaly。
+- 日志健康/去重/安全：>8KiB 日志跳过窗口残行、活跃半行忽略/终态半行标截断、读取/截断/写失败/丢弃/序列化/初始化失败不重写 ok；连续去重+恢复重置+不按递增参数去重、预算/队列丢弃可重发、`pending` 锁内维护；`health.recovered.last_error_code` 白名单且正常 producer 无伪 dropped_fields；`log.anomaly` 不再复用 dropped_cycle_budget；解析类型/非有限/嵌套异常安全跳过；查询/跟随/健康核验归属并对数据白名单投影脱敏；健康读取检查父目录链符号链接；自由文本安全码优先。
+- follow/终态/失败：follow 初始 cursor/半行不丢不重、回调追加/跨块续写、`matched` 同查询语义、活跃 run 无文件绑定等待（不跟旧文件）/超时/终态宽限/CTRL-C；终态事件仅在 `lifecycle.finish` 成功后确认，finish 失败如实 `finalize_failed`/失败不报 completed/stopped；启动/非 BrokerError/cleanup 失败计入 health.error 并显示 failed；异常路径 flush/close 在账户锁外；日志失败不改交易语义。
+- 回归：观测性单测新增覆盖上述场景；`test_sim_trade_cli_integration.py` 补强真实 CLI start→status/logs→stop 同 run_id、无串号/无敏感泄漏；修正 `docs/agent/{trading,architecture}.md`、方案文档过时权限/阈值说明与无参用法 `logs`。

@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "description": "M1F2 machine-checkable coverage map: every parser node (89), hidden alias, invocation fact, and independent entry maps to real tests under dragon_quant/tests/e2e.",
+  "description": "M1F2 machine-checkable coverage map: every parser node (90), hidden alias, invocation fact, and independent entry maps to real tests under dragon_quant/tests/e2e.",
   "parser_snapshot": {
     "source": "/tmp/dragon-quant-architecture-research/parser_dump.json",
-    "sha256": "8a7543cac6438ee357f9cfd2f627ca78fe4f4c74d716c2afb15605760903d2a2",
-    "node_count": 89,
+    "sha256": "e94d05c64c1e97111b0c209ac695d3e3792b8a46dd7e5620a200fa709e034d49",
+    "node_count": 90,
     "top_level_count": 22,
     "nodes": [
       {
@@ -869,6 +869,22 @@
         ]
       },
       {
+        "command": "sim-trade logs",
+        "flags": [
+          "--account-id",
+          "--date",
+          "--event",
+          "--follow",
+          "--help",
+          "--json",
+          "--level",
+          "--order-id",
+          "--run-id",
+          "--tail",
+          "-h"
+        ]
+      },
+      {
         "command": "sim-trade check",
         "flags": [
           "--config",
@@ -1678,6 +1694,12 @@
           "dragon_quant/tests/e2e/test_sim_trade.py::test_st10_status_stop_check_missing_config_readonly_and_closed_start"
         ],
         "notes": "只读 check：帮助/缺配置拒绝且零写入（fake broker 验证由单测覆盖）。"
+      },
+      "sim-trade logs": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_sim_trade.py::test_st11_logs_help_readonly_query_and_invalid_params"
+        ],
+        "notes": "只读事件日志查询：叶子帮助/无数据零写入/非法参数拒绝。"
       }
     },
     "hidden_aliases": {

@@ -31,6 +31,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from dragon_quant.infra import clock as runtime_clock
 from dragon_quant.infra.storage import paths as storage_paths
+from dragon_quant.sim_trade import observability
 from dragon_quant.sim_trade.strategy_identity import (
     strategy_identity, strategy_source_identity, verify_user_source_snapshot,
 )
@@ -98,6 +99,84 @@ def lock_path(account_id: str) -> Path:
 def log_path(account_id: str, run_id: str) -> Path:
     safe_run = re.sub(r"[^A-Za-z0-9_.-]", "_", str(run_id or "run"))[:64]
     return log_dir() / f"{account_key(account_id)}-{safe_run}.log"
+
+
+def event_log_path(account_id: str, trade_date: str, run_id: str) -> Path:
+    """结构化事件 JSONL 路径（与旧 .log 旁路并存，同目录按 key/日期/run 隔离）。"""
+    return observability.event_log_path(account_id, trade_date, run_id)
+
+
+def _initial_progress(account_id: str, run_id: str, trade_date: str,
+                      started_iso: str, stage: str = "starting") -> dict:
+    return {
+        "schema": 1, "run_id": run_id, "trade_date": trade_date,
+        "started_at": started_iso, "loop_started_at": None,
+        "tick_seq": 0, "cycle_started_at": None,
+        "cycle_started_mono_ms": None, "stage": stage,
+        "stage_started_at": started_iso, "last_loop_at": None,
+        "waiting": None, "last_cycle_duration_ms": None,
+        "last_schedule_delay_ms": None, "last_success_at": None,
+        "last_error_at": None, "consecutive_failures": 0,
+        "error_total": 0, "recovery_count": 0,
+        "last_recovered_at": None, "last_error": None,
+        "by_error_code": {}, "clock_ok": True, "clock_skew_ms": 0,
+        "orders_submitted": 0, "fills_applied": 0, "filled_qty": 0,
+    }
+
+
+def _record_failure_progress(record: dict, *, error_code: str,
+                             message: str = "", phase: str = "startup") -> None:
+    """把启动/终态失败计入 progress.error（安全码+短消息，无异常穿透）。"""
+    try:
+        progress = record.get("progress")
+        if not isinstance(progress, dict):
+            progress = _initial_progress(
+                str(record.get("account_id") or ""),
+                str(record.get("run_id") or ""),
+                str(record.get("trade_date") or ""),
+                str(record.get("started_at") or _now_iso()))
+            record["progress"] = progress
+        code = re.sub(r"[^A-Za-z0-9_.:+-]", "_", str(error_code or "failed"))[:60] or "failed"
+        safe_message = code
+        at = _now_iso()
+        progress["error_total"] = int(progress.get("error_total") or 0) + 1
+        progress["consecutive_failures"] = int(
+            progress.get("consecutive_failures") or 0) + 1
+        progress["last_error_at"] = at
+        progress["last_error"] = {
+            "code": code, "phase": phase, "at": at,
+            "message": safe_message,
+        }
+        by_code = progress.get("by_error_code")
+        if not isinstance(by_code, dict):
+            by_code = {}
+        by_code[code] = int(by_code.get(code) or 0) + 1
+        if len(by_code) > 10:
+            by_code = dict(list(by_code.items())[:10])
+        progress["by_error_code"] = by_code
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _emit_start_failed_event(account_id: str, run_id: str, trade_date: str,
+                             *, error_code: str, message: str,
+                             token: str = "") -> None:
+    """仅在子进程确认未启动/已退出时写 run.start_failed 最小事件（不抛）。"""
+    try:
+        obs = observability.open_observer(
+            account_id=account_id, run_id=run_id, trade_date=trade_date,
+            source="start", secret_values=[token] if token else (),
+            lease_probe=lambda rid: lease_busy(account_id, rid),
+            current_run_id=run_id)
+        obs.emit("run.start_failed", kind="control", level="error",
+                 data={"stage": "start", "error_code": error_code,
+                       "message": str(error_code or "start_failed"),
+                       "owner_kind": "managed",
+                       "persisted": True, "status_source": "local_db"})
+        obs.flush(0.2)
+        obs.close(0.3)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def lease_path(account_id: str, run_id: str) -> Path:
@@ -668,10 +747,15 @@ def _public_payload(account_id: str, record: Optional[dict],
     }
     base["market"] = dict(base["business"].get("market") or {})
     base["warnings"] = dict(base["business"].get("warnings") or {})
+    base["health"] = observability.build_health(
+        None, account_id=account_id or "",
+        effective={"effective_state": "unconfigured"})
     if not account_id:
         base["message"] = "未配置模拟账户"
         base["business_status"] = "unconfigured"
         base["business"]["status"] = "unconfigured"
+        base["health"] = observability.build_health(
+            None, account_id="", effective={"effective_state": "unconfigured"})
         return base
     if record is None and not corrupt:
         lock_busy = _probe_lock_busy(run_lock_path(account_id))
@@ -694,6 +778,10 @@ def _public_payload(account_id: str, record: Optional[dict],
             base["error"] = "无运行记录，且无法确认账户交易锁状态"
         else:
             base["message"] = "无运行记录"
+        base["health"] = observability.build_health(
+            None, account_id=account_id,
+            effective={"effective_state": base["state"],
+                        "stop_requested": False})
         return base
     if corrupt:
         base["state"] = "stale"
@@ -709,6 +797,9 @@ def _public_payload(account_id: str, record: Optional[dict],
             base["state"] = "unmanaged"
             base["managed"] = False
         base["message"] = "状态文件损坏，只读展示；未清理或发信号"
+        base["health"] = observability.build_health(
+            None, account_id=account_id,
+            effective={"effective_state": base["state"], "corrupt": True})
         return base
     assert record is not None
     info = _evaluate(account_id, record)
@@ -782,6 +873,16 @@ def _public_payload(account_id: str, record: Optional[dict],
     if state in ("starting", "running", "stopping", "stale", "stopped",
                  "completed", "failed"):
         base["log_tail"] = _safe_log_tail(account_id, record)
+    health_effective = {
+        **info,
+        "effective_state": state,
+        "active": bool(info.get("active")),
+        "stop_requested": bool(info.get("stop_requested")),
+        "business": business,
+    }
+    base["health"] = observability.build_health(
+        record, account_id=account_id, effective=health_effective,
+        legacy_log_path=str(record.get("log_path") or "") or None)
     return base
 
 
@@ -1050,7 +1151,8 @@ class ActiveRun:
                            "business", "business_status", "tradable",
                            "buy_allowed", "sell_allowed", "local_strategy_id",
                            "strategy_params_hash", "jimeng_strategy_id",
-                           "runtime_strategy_ref", "strategy_snapshot_id"}
+                           "runtime_strategy_ref", "strategy_snapshot_id",
+                           "progress", "observability"}
                 changed = False
                 for key, value in fields.items():
                     if key in allowed:
@@ -1065,6 +1167,46 @@ class ActiveRun:
         except Exception as exc:  # noqa: BLE001
             return self._fail_closed(
                 f"生命周期写入失败：{type(exc).__name__}")
+
+    def publish_progress(self, progress: dict,
+                         observability_stats: Optional[dict] = None) -> bool:
+        """有界只读式发布进展：失败不改控制状态（额外观测不得触发控制失效）。
+
+        不在状态写入中调用业务时钟/等待；调用方负责传入当前 progress 快照。
+        控制锁短暂超时即放弃，不阻塞交易临界路径。
+        """
+        try:
+            with _control_lock(self.account_id, timeout=0.05):
+                record, corrupt = _read_json(record_path(self.account_id))
+                if corrupt or not self._matches(record, None):
+                    return False
+                assert record is not None
+                if str(record.get("state") or "") in FINAL_STATES:
+                    return False
+                record["progress"] = progress
+                if isinstance(observability_stats, dict):
+                    record["observability"] = observability_stats
+                record["updated_at"] = _now_iso()
+                _atomic_write_json(record_path(self.account_id), record)
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def note_failure(self, error_code: str, message: str = "",
+                     phase: str = "startup") -> None:
+        """启动/退出失败计入 progress.error；尽力而为且不改控制/终态语义。"""
+        try:
+            with _control_lock(self.account_id, timeout=0.5):
+                record, corrupt = _read_json(record_path(self.account_id))
+                if corrupt or not self._matches(record, None):
+                    return
+                assert record is not None
+                _record_failure_progress(record, error_code=error_code,
+                                         message=message, phase=phase)
+                record["updated_at"] = _now_iso()
+                _atomic_write_json(record_path(self.account_id), record)
+        except Exception:  # noqa: BLE001
+            pass
 
     def finish(self, state: str = "completed", error: str = "") -> bool:
         if state not in FINAL_STATES:
@@ -1556,6 +1698,8 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
             "jimeng_strategy_id": str(getattr(cfg, "strategy_id", "") or ""),
             "frozen": frozen,
         }
+        record["progress"] = _initial_progress(
+            account_id, run_id, frozen["trade_date"], record["started_at"])
         _atomic_write_json(record_path(account_id), record)
         # 控制锁跨越短 Popen + PID 持久化（无外部网络），避免子进程被抢占/覆盖
         try:
@@ -1574,7 +1718,12 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                 "error": message, "updated_at": _now_iso(),
                 "stopped_at": _now_iso(),
             })
+            _record_failure_progress(record, error_code="spawn_failed",
+                                     message="spawn_failed")
             _atomic_write_json(record_path(account_id), record)
+            _emit_start_failed_event(
+                account_id, run_id, frozen["trade_date"],
+                error_code="spawn_failed", message=message, token=token)
             return {
                 "ok": False, "action": "start", "state": "failed",
                 "account_id": account_id, "run_id": run_id, "ready": False,
@@ -1647,8 +1796,16 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                             "stage": "failed", "updated_at": _now_iso(),
                             "stopped_at": _now_iso(),
                         })
+                        _record_failure_progress(
+                            latest, error_code="exited_before_ready",
+                            message="exited_before_ready")
                         _atomic_write_json(record_path(account_id), latest)
                         current = latest
+                        _emit_start_failed_event(
+                            account_id, run_id, frozen["trade_date"],
+                            error_code="exited_before_ready",
+                            message=f"子进程在就绪前退出（exit={code}）",
+                            token=token)
                 payload = _start_payload_from_record(current)
                 payload["ok"] = False
                 payload["existing_run"] = False
@@ -1684,6 +1841,9 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                                 "error": "启动等待超时，已请求取消尚未就绪的子进程",
                                 "updated_at": _now_iso(),
                             })
+                            _record_failure_progress(
+                                latest, error_code="start_timeout",
+                                message="start_timeout", phase="startup")
                             _atomic_write_json(record_path(account_id), latest)
                             current = latest
             payload = _start_payload_from_record(current)
@@ -2145,6 +2305,9 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
                     "trade_date": trade_date,
                 },
             }
+            record["progress"] = _initial_progress(
+                account_id, run_id, trade_date, record["started_at"],
+                stage="foreground_starting")
             _atomic_write_json(record_path(account_id), record)
         session = ActiveRun(account_id, run_id, nonce,
                             owner_kind="foreground", log_path_value=lpath)

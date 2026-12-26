@@ -1,7 +1,7 @@
 # sim-trade — 自动模拟交易生命周期（仅仿真账户）
 
 **何时读我**：用户要求配置/查看/核对/开启/停止仿真自动交易时；或旧 CLI/旧 sidecar 缺少新能力需要准确降级时。
-本文件只开放**仿真账户**的 `sim-trade start/status/stop/check/config show/config set --token-stdin`；实盘、手工个股委托、清配置与恢复不在白名单，也不把 `sidecar_cmd` 推荐为任意 shell 指令。
+本文件只开放**仿真账户**的 `sim-trade start/status/stop/check/logs/config show/config set --token-stdin`；实盘、手工个股委托、清配置与恢复不在白名单，也不把 `sidecar_cmd` 推荐为任意 shell 指令。
 
 ## 意图与授权
 
@@ -43,6 +43,7 @@
 - 状态区分 `starting`/`running`/`stopping`/`stopped`/`completed`/`failed`/`stale`/`unmanaged`/`unverified` 与 `pending_stop`（进行中的停止请求不等于已停）；`process_ready=true` 仅在真实持有账户锁与专属租约且实例已验证时成立。
 - 业务字段：`business_status`、`tradable`、`buy_allowed`、`sell_allowed`、`business.market_calendar/market/prep/reconciliation`、`business.positions`，`business.warnings` 含 `missing_prerequisites`/`overnight_positions`/`inflight_orders`/`anomalies`。行情状态按本轮实际买卖报价读取证据计算（`market.status`: ready/partial/unavailable/stale/empty_no_quotes/not_evaluated）；盘前/午休/14:57 后/收盘/全阻断/行情未就绪/无证据时顶层与嵌套买卖权限均为 false；部分失败展示失败标的，不阻断其他有行情持仓的保护性卖出；正常空池不被误报为行情源故障；盘前日历未确认标 `trading_day_unconfirmed`，假期需可信窗口前后有效日期佐证。
 - `stale` 表示进程退出/被杀/锁或专属租约未持有/启动预留过期/状态损坏；`unmanaged` 表示账户锁被未登记进程占用；`unverified` 表示无法核验账户锁状态。不要把过期日志或历史 PID 当运行证明。展示 `run_id/trade_date/pid/process_ready/local_strategy_id/strategy_params_hash/jimeng_strategy_id/business/error` 与有限脱敏 `log_tail`。
+- `status --json` 新增只读 `health`：区分进程/业务/健康；展示当前阶段、最近成功、运行时长与最近周期耗时、本轮唯一非 skipped 委托/已应用成交/成交量/原视图在途（缺数据为未知、0 与缺失区分）、累计/连续错误与恢复时间、行情/连接/对账/交易阻断原因、日志异常与账户/行情/对账结论；`waiting/waiting_market/first_cycle` 等正常等待不误报，单轮失败 `degraded`，连续≥3轮或未解决对账异常 `unhealthy`，活跃交易期超过 180s 无进展 `stalled`；旧记录/无进度显示 `legacy_unknown`/`unknown`。**health 是诊断字段，不改变既有业务权限语义**；发生陈旧/异常时用 `health.permissions_stale=true` 与显眼提示标明，不得把健康状态当作交易许可或替用户判断可交易。
 - 启动中/停止中/超时未确认均不得报告 running 或就绪；控制证据丢失（记录/停止标记/租约异常）时 fail-closed 停止新决策/发单，如实报告失败/停止状态，可用 `status` 确认。
 
 ## 停止 `stop`（T1，协作）
@@ -51,6 +52,13 @@
 - 停止立即阻止新的决策/发单（启动、等待、前置、每轮和发单预检观察标记），清理 sidecar/运行锁；**不撤销已有委托、不清仓、不删账本**，已发出委托可能仍成交，保留原有持仓/委托状态。
 - 只有退出 0 且 `ok=true`、`verified_stopped=true` 才报告已停止；`pending=true`/`state=stopping` 时明确说“尚未确认停止”，按其 `error`/`log_path` 继续 `status` 或再次 `stop`，不得谎称成功。无运行记录/陈旧记录按返回的 `state` 如实说明；目标记录被替换/缺失、锁或租约状态未知、无 PID 或 PID 重用、停止标记损坏/属于其他运行时均不得报成功。
 - 停止与盘中自然完成不同：用户停机只做尽力刷新，不把盘中停机当作收盘，也不标记次日收盘未终态语义。
+
+## 只读事件日志 `logs`（T0）
+
+- `sim-trade logs [--account-id ID] [--run-id RUN] [--date YYYY-MM-DD|YYYYMMDD] [--level debug|info|warn|error] [--event NAME]... [--order-id N] [--tail N] [--follow] [--json]`：只读查询按账户/日期/运行隔离的 `sim-trade/lifecycle/logs/<account_key>-<YYYYMMDD>-<run_id>.events.jsonl`；缺省按账户选最近运行，**绝不跨账户扫描或构造 provider/broker**，不 mkdir/不写入/不清理/不触发重试或恢复。
+- `--level` 为最低级别（不区分大小写，默认 info）；`--event` 可重复表示 OR；`--order-id` **只按 `local_order_id` 精确匹配**（不把同数值 `fill_id` 当订单）；`--tail` 默认 100（1–1000）取匹配尾部并返回 `has_more/matched/returned`；`--json` 非 follow 返回单对象，`--follow --json` 输出 NDJSON 事件行与末尾 `summary`（无文件但当前活跃 run 匹配时绑定等待，有超时/终态宽限，Ctrl-C 安全退出），`stream_reset` 表示轮转/截断复位；Ctrl-C 清理后退出 130 无栈。
+- 无数据/损坏行/截断/旧记录安全退出（exit 0，meta 标 `corrupted_lines/truncated/scan_limit_hit/legacy_log_path`）；旧 `.log` 仅提示路径不解析冒充结构化事件；参数/路径安全/权限错误非零（2/1）；符号链接、路径穿越、非法 `run_id`/日期均拒绝。
+- 日志只用于诊断与追溯：**不得**由日志驱动自动重试、补单、改门禁或传播权限；事件中不含账户明文/token/配置/原始券商报文/堆栈。
 
 ## 响应纪律
 

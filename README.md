@@ -158,6 +158,8 @@ dragon-quant sim-trade run --once --dry-run
 # 5) 独立启停与状态（确认子进程取得账户锁/登录正确账户与仿真证据才报告运行）
 dragon-quant sim-trade start --json            # 15:00 后拒绝；不同策略/参数重复 start 报 strategy_mismatch
 dragon-quant sim-trade status --json           # 只读零写入；区分 process_ready 与 business_status/tradable/买卖权限/提醒
+dragon-quant sim-trade logs --json               # 只读查询结构化事件日志（按账户/日期/运行隔离）
+dragon-quant sim-trade logs --date 2026-12-26 --level error --follow --json  # 过滤/跟踪 NDJSON
 
 dragon-quant sim-trade stop --json             # 协作停止：不撤单/不清仓；仅 verified_stopped 报成功
 
@@ -172,6 +174,9 @@ dragon-quant sell --live --json
 dragon-quant sim-trade recover --order-id 12 --broker-order-id <券商委托ID>
 dragon-quant sim-trade recover --order-id 12 --confirm-not-sent --note "已核对券商无此单"
 ```
+
+事件日志与健康诊断：受管/前台/非 dry-run `once` 运行会把脱敏结构化事件写入 `<DQ_DATA_DIR>/sim_trade/lifecycle/logs/<sha256(account)[:24]>-<YYYYMMDD>-<run_id>.events.jsonl`
+（0600/目录 0700，单文件 4 MiB 轮转保留当前+.1，本账户 30 天过期且确认租约空闲才清理；旧 `.log` 原样保留）。`sim-trade status` 在既有字段外新增只读 `health`（阶段/进展/运行与最近周期耗时/本轮唯一非 skipped 委托、已应用成交与在途/最近成功/错误恢复/阻断原因/日志异常/账户-行情-对账结论，缺数据与 0 区分），`permissions_stale` 仅标记健康/进度陈旧，不改变既有 `tradable/buy_allowed/sell_allowed` 语义；`sim-trade logs` 只读查询 JSONL（支持级别/事件/`--order-id` 精确本地订单/尾数/`--follow` 含活跃 run 绑定等待与超时/终态宽限），不写库/不建目录/不清理。
 
 约束与边界：新增生命周期控制（`start/status/stop/check`）按账户使用私有原子运行记录/协作停止标记/每次运行专属租约锁、启动预留 deadline 与真实进程+nonce+账户锁共同验证；任何下单路径（前台/受管/只读计划）都必须通过可信账户归属与结构化仿真证据校验，缺失/未验证/实盘/账户不符一律禁止发单（不接受 MODE_LIVE、账户名、ID 格式、用户布尔值或测试替身作为凭证）；真实 gm 3.0.194 Python SDK 未发现可将账户唯一映射到可信渠道类型的公开接口，因此 sidecar 真实路径当前 fail-closed 返回未验证（见 [BS_SIM_TRADE.md](dragon_quant/review_account/BS_SIM_TRADE.md)），替代信任方案待定。父 start 在控制锁内完成预留+短启动+PID 持久化，已存在 active 预留/租约或账户锁被占用/未知时拒绝覆盖或新开；foreground 常驻 run 不得覆盖活跃 managed 预留；控制丢失/损坏/标记异常/租约丢失时失败关闭并停止新决策/发单。状态文件/租约/日志仅在数据目录下且 POSIX 0600，token 永不进入 argv、状态、日志或输出（`config set/run/recover` 均拒绝 `--token` argv，参数/选择/sidecar 命令内嵌凭证在写入/启动前拒绝）；`status` 只读零 mkdir/零写入、不构造 provider/broker，默认只解析 `account_id`（保持 env>file 优先与安全权限检查）而不校验/输出 token 值，并展示有效本地策略 ID、参数指纹、掘金策略 ID、`process_ready` 与 `business_status/tradable/buy_allowed/sell_allowed`、缺失前提、隔夜持仓/在途委托提醒；行情状态按本轮实际买卖报价读取证据汇总（覆盖开盘、5 分钟、卖出、过期、未评估、空池及部分失败；部分失败展示失败标的且不阻断其他有行情持仓的保护性卖出，正常空池不误报故障），盘前/午休/14:57 后/终态/全阻断/无行情证据时顶层与嵌套权限及异常一致且不得声称已就绪；交易日历需有前后有效日期佐证才判断假期；重复 `start` 核对已有实例实际策略/参数（同一策略同一有效参数不论显式/默认指纹一致）、掘金策略 ID/终端/sidecar 配置与 user 策略冻结源码快照（只读复用既有摘要/校验，不为 status/check 创建快照或导入用户代码）；不一致分别返回 `strategy_mismatch` / `config_mismatch` / `source_mismatch`，冻结快照无法核验返回 `source_unverified`，均明确旧实例仍运行旧版本、不自动替换；`check`（支持 `--workspace/--strategy/--config`）持账户锁只读登录并校验身份、仿真证据与原始字段，不写账本不发单，策略身份按当前选择/有效参数计算而不拿历史记录或内建默认冒充；`start` 独立子进程跨会话存活，仅握手确认已取得账户锁/租约且登录/读取正确账户与仿真证据才 `running`，`15:00` 后拒绝，启动失败/超时/过期可追溯；`stop` 写仅当前 `run_id` 可接受的停止标记并在所有发单关口观察，不撤销已有委托/不清仓，仅目标记录终态且账户锁+专属租约均确认释放才报成功，否则如实返回 `pending/stopping`；停机仅在真实交易日/已验证账户上做最佳-effort 刷新，不当作收盘标记；不提供隐式自启/跨日重启/长期调度。保证金/手续费以掘金仿真账户设置为准，实际可分配可用资金按券商可用资金扣减在途保留估算；同一（账户,交易日,决策,代码,方向）幂等且同标的同方向在途/未知委托跨分钟/跨日禁止重复发送；每日买入额度按“有真实成交（含终态部分成交）或在途”的买入委托按 ID 去重，零成交撤单释放；先落库审计再发单，传输异常/空返回记 `unknown` 不自动撤单重试；未解释账实差异或未知委托暂停新增买入，已确认归属的保护性卖出仍可执行；精确 ID 恢复不匹配账户/代码/方向/数量/时间即拒绝，禁止模糊自动匹配；`--confirm-not-sent` 需已验证账户、同一委托交易日的只读券商快照（查询失败/跨日空查询不足为证）与人工 `--note`；`--once` 在有效买入窗口内前置失败/未完成、策略/流资金/候选失败或收盘仍有未解决项时摘要 `ok=false` 且非零退出。sidecar 必须声明 `simulation_evidence_v1`/`trading_dates_v1` 能力，旧镜像/旧 sidecar 返回 `sidecar_outdated` 并提示重建；真实掘金终端下单/成交仍未验证，仅离线隔离测试。`--dry-run` 使用隔离内存账户与只读行情缓存，涉及用户策略冻结快照等副作用时显式拒绝/限制；`sim-trade` 运行当天不要再手工并行 `buy`/`sell`（`--live` 计划只读可并行但仍不发送）。完整契约与表结构见 [trading](docs/agent/trading.md)。
 

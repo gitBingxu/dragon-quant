@@ -32,7 +32,7 @@ ALLOWED_RESEARCH = {"datasets", "schema", "query", "scan-quality", "account",
                     "signals", "snapshots", "strategy", "experiments"}
 ALLOWED_WORKSPACE = {"init", "check"}
 ALLOWED_STRATEGY = {"list", "current", "validate", "use"}
-ALLOWED_SIM_TRADE = {"start", "status", "stop", "check", "config"}
+ALLOWED_SIM_TRADE = {"start", "status", "stop", "check", "logs", "config"}
 ALLOWED_SIM_TRADE_CONFIG = {"set", "show"}
 
 EXCLUDED_DATA = ["sector", "components", "cookie-status", "cookie-fetch", "cookie-set"]
@@ -160,6 +160,7 @@ class TestSkillRoutes(unittest.TestCase):
             "dragon-quant sim-trade status",
             "dragon-quant sim-trade stop",
             "dragon-quant sim-trade check",
+            "dragon-quant sim-trade logs",
             "dragon-quant sim-trade config show",
             "dragon-quant sim-trade config set",
         })
@@ -169,6 +170,8 @@ class TestSkillRoutes(unittest.TestCase):
         self.assertEqual(routes["dragon-quant sim-trade config set"]["write_class"], "T1")
         self.assertEqual(routes["dragon-quant sim-trade status"]["write_class"], "T0")
         self.assertEqual(routes["dragon-quant sim-trade check"]["write_class"], "T0")
+        self.assertEqual(routes["dragon-quant sim-trade logs"]["write_class"], "T0")
+        self.assertIn("--follow", routes["dragon-quant sim-trade logs"]["key_flags"])
         self.assertEqual(routes["dragon-quant sim-trade config show"]["write_class"], "T0")
         self.assertIn("--token-stdin",
                       routes["dragon-quant sim-trade config set"]["key_flags"])

@@ -14,7 +14,8 @@ import os
 import sys
 from typing import Any, Callable, Mapping, Optional
 
-from dragon_quant.sim_trade import lifecycle
+from dragon_quant.infra import clock as runtime_clock
+from dragon_quant.sim_trade import lifecycle, observability
 
 
 class _RedactingStream:
@@ -102,21 +103,81 @@ def execute(*, env: Mapping[str, str] | None = None,
             print(text, file=sys.stderr, flush=True)
 
     session = None
+    observer = None
+
+    def emit_start_failed(code: str, message: str) -> None:
+        if observer is None:
+            return
+        observer.emit(
+            "run.start_failed", kind="control", level="error",
+            data={"stage": "startup", "error_code": code,
+                  "message": str(code or "start_failed"),
+                  "owner_kind": "managed", "persisted": True,
+                  "status_source": "local_db"})
+
+    def finish_failed(code: str, message: str, phase: str = "startup") -> bool:
+        try:
+            session.note_failure(code, str(code or "failed"), phase=phase)
+        except Exception:  # noqa: BLE001
+            pass
+        return session.finish("failed", message)
+
+    def record_state() -> str:
+        try:
+            rec, corrupt = lifecycle._read_json(
+                lifecycle.record_path(account_id))
+            if corrupt or not isinstance(rec, dict):
+                return ""
+            if str(rec.get("run_id") or "") != str(run_id):
+                return ""
+            return str(rec.get("state") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
     try:
         if not run_id or not nonce or not account_id:
             safe_error("受管模拟交易子进程缺少内部握手环境；拒绝运行")
             return 2
         try:
-            lifecycle.peek_worker_start(account_id, run_id, nonce)
+            peek_record = lifecycle.peek_worker_start(
+                account_id, run_id, nonce)
         except lifecycle.LifecycleError as exc:
+            try:
+                early = lifecycle.ActiveRun(
+                    account_id, run_id, nonce, owner_kind="managed")
+                early.note_failure("handshake_failed", "handshake_failed",
+                                   phase="startup")
+            except Exception:  # noqa: BLE001
+                pass
             safe_error(f"受管模拟交易子进程握手失败：{exc}")
             return 2
+        trade_date_hint = str((peek_record or {}).get("trade_date") or "")
+        if not trade_date_hint:
+            frozen_hint = (peek_record or {}).get("frozen")
+            if isinstance(frozen_hint, dict):
+                trade_date_hint = str(frozen_hint.get("trade_date") or "")
+        if not trade_date_hint:
+            trade_date_hint = runtime_clock.now(
+                lifecycle.SHANGHAI).strftime("%Y-%m-%d")
+        observer = observability.open_observer(
+            account_id=account_id, run_id=run_id,
+            trade_date=trade_date_hint, source="worker",
+            secret_values=[env_map.get("DQ_JIMENG_TOKEN", "") or ""],
+            clock_obj=clock_obj,
+            lease_probe=lambda rid: lifecycle.lease_busy(account_id, rid),
+            current_run_id=run_id)
         session = lifecycle.ActiveRun(
             account_id, run_id, nonce, owner_kind="managed")
         try:
             session.acquire_lease()
             record = lifecycle.accept_worker_start(account_id, run_id, nonce)
         except lifecycle.LifecycleError as exc:
+            try:
+                session.note_failure("handshake_failed", "handshake_failed",
+                                     phase="startup")
+            except Exception:  # noqa: BLE001
+                pass
+            emit_start_failed("handshake_failed", "handshake_failed")
             safe_error(f"受管模拟交易子进程握手/租约失败：{exc}")
             return 2
         session.log_path = str(record.get("log_path") or "")
@@ -126,12 +187,44 @@ def execute(*, env: Mapping[str, str] | None = None,
                 return None
             if session.control_lost_reason:
                 reason = session.control_lost_reason
-                session.finish("failed", reason)
+                finished = finish_failed("control_lost", reason, phase="control")
+                if observer is not None:
+                    observer.emit(
+                        "run.exit", kind="control", level="error",
+                        data={"outcome": "failed",
+                              "error_code": ("control_lost" if finished
+                                             else "lifecycle_finish_failed"),
+                              "cleanup_ok": False, "control_lost": True,
+                              "message": ("control_lost" if finished
+                                          else "lifecycle_finish_failed"),
+                              "stage": context[:40], "persisted": bool(finished),
+                              "status_source": "local_db"})
                 safe_error(f"模拟交易控制丢失（{context}）：{reason}")
                 return 1
-            session.finish("stopped")
+            finished = session.finish("stopped")
+            if observer is not None:
+                observer.emit(
+                    "stop.requested", kind="control", level="info",
+                    data={"reason_code": "stop_requested",
+                          "stage": context[:40], "persisted": True,
+                          "status_source": "local_db"})
+                if finished:
+                    observer.emit(
+                        "run.stopped", kind="control", level="info",
+                        data={"outcome": "stopped", "cleanup_ok": True,
+                              "control_lost": False, "stage": context[:40],
+                              "persisted": True, "status_source": "local_db"})
+                else:
+                    observer.emit(
+                        "run.exit", kind="control", level="error",
+                        data={"outcome": "finalize_failed",
+                              "error_code": "lifecycle_finish_failed",
+                              "cleanup_ok": False, "control_lost": False,
+                              "message": "lifecycle_finish_failed",
+                              "stage": context[:40], "persisted": False,
+                              "status_source": "local_db"})
             safe_emit(f"模拟交易启动已被停止请求取消（{context}）")
-            return 0
+            return 0 if finished else 1
 
         stopped_code = _stop_now("握手后")
         if stopped_code is not None:
@@ -146,16 +239,25 @@ def execute(*, env: Mapping[str, str] | None = None,
             cfg = load_config(env=env_map)
             validate_for_run(cfg)
         except Exception as exc:  # noqa: BLE001
-            session.finish("failed", f"配置无效：{type(exc).__name__}: {exc}")
+            message = lifecycle.redact_text(
+                f"配置无效：{type(exc).__name__}: {exc}", secrets_values)
+            finish_failed("config_invalid", message)
+            emit_start_failed("config_invalid", message)
             safe_error(f"模拟交易配置无效：{exc}")
             return 1
         candidate_secrets = [cfg.token, env_map.get("DQ_JIMENG_TOKEN", "")]
         secrets_values.extend([item for item in candidate_secrets if item])
+        if observer is not None and getattr(observer, "enabled", False):
+            extra = [str(item) for item in candidate_secrets if item
+                     and str(item) not in observer._secret_values]
+            if extra:
+                observer._secret_values = (*observer._secret_values, *extra)
 
         frozen = record.get("frozen") if isinstance(record.get("frozen"), dict) else {}
         if cfg.token and lifecycle._contains_text(frozen, cfg.token):
             message = "运行记录冻结配置包含凭证内容，拒绝启动"
-            session.finish("failed", message)
+            finish_failed("frozen_token_leak", message)
+            emit_start_failed("frozen_token_leak", message)
             safe_error(message)
             return 1
         frozen_cfg = frozen.get("config") if isinstance(
@@ -172,7 +274,8 @@ def execute(*, env: Mapping[str, str] | None = None,
         if mismatches:
             message = ("配置在启动过程中已变化，冻结账户/策略/终端不一致："
                        + ", ".join(mismatches))
-            session.finish("failed", message)
+            finish_failed("config_changed", message)
+            emit_start_failed("config_changed", message)
             safe_error(message)
             return 1
 
@@ -180,12 +283,14 @@ def execute(*, env: Mapping[str, str] | None = None,
         frozen_day = str(frozen.get("trade_date") or "")
         if frozen_day and now.strftime("%Y-%m-%d") != frozen_day:
             message = "启动日期已变化，拒绝沿用旧启动记录；请重新 start"
-            session.finish("failed", message)
+            finish_failed("date_changed", message)
+            emit_start_failed("date_changed", message)
             safe_error(message)
             return 1
         if now.strftime("%H:%M:%S") >= "15:00:00":
             message = "当前已收盘（15:00 后不允许启动新模拟交易）"
-            session.finish("failed", message)
+            finish_failed("market_closed", message)
+            emit_start_failed("market_closed", message)
             safe_error(message)
             return 1
 
@@ -196,19 +301,32 @@ def execute(*, env: Mapping[str, str] | None = None,
             message = lifecycle.redact_text(
                 f"策略选择解析失败：{type(exc).__name__}: {exc}",
                 secrets_values)
-            session.finish("failed", message)
+            finish_failed("selection_invalid", message)
+            emit_start_failed("selection_invalid", message)
             safe_error(message)
             return 1
         frozen_selection = frozen.get("selection")
         if _selection_dict(selection) != frozen_selection:
             message = "策略选择在启动过程中已变化，拒绝启动以免切换账户/策略"
-            session.finish("failed", message)
+            finish_failed("selection_changed", message)
+            emit_start_failed("selection_changed", message)
             safe_error(message)
             return 1
 
         if session.control_lost_reason:
             reason = session.control_lost_reason
-            session.finish("failed", reason)
+            finished = finish_failed("control_lost", reason, phase="control")
+            if observer is not None:
+                observer.emit(
+                    "run.exit", kind="control", level="error",
+                    data={"outcome": "failed",
+                          "error_code": ("control_lost" if finished
+                                         else "lifecycle_finish_failed"),
+                          "control_lost": True,
+                          "message": ("control_lost" if finished
+                                      else "lifecycle_finish_failed"),
+                          "stage": "pre_trade", "persisted": bool(finished),
+                          "status_source": "local_db"})
             safe_error(f"模拟交易控制丢失（配置后）：{reason}")
             return 1
         stopped_code = _stop_now("交易前检查")
@@ -216,11 +334,10 @@ def execute(*, env: Mapping[str, str] | None = None,
             return stopped_code
         if not session.verify_control():
             if session.stop_requested() and not session.control_lost_reason:
-                session.finish("stopped")
-                safe_emit("模拟交易启动已被停止请求取消（交易前检查）")
-                return 0
+                return _stop_now("交易前检查") or 0
             reason = session.control_lost_reason or "运行控制失效"
-            session.finish("failed", reason)
+            finish_failed("control_verify_failed", reason)
+            emit_start_failed("control_verify_failed", reason)
             safe_error(f"模拟交易控制校验失败：{reason}")
             return 1
 
@@ -231,7 +348,8 @@ def execute(*, env: Mapping[str, str] | None = None,
                 message = lifecycle.redact_text(
                     f"行情服务初始化失败：{type(exc).__name__}: {exc}",
                     secrets_values)
-                session.finish("failed", message)
+                finish_failed("services_unavailable", message)
+                emit_start_failed("services_unavailable", message)
                 safe_error(message)
                 return 1
 
@@ -244,38 +362,92 @@ def execute(*, env: Mapping[str, str] | None = None,
                 cli_overrides=None, env=env_map, as_json=False,
                 out=safe_emit, clock_obj=clock_obj, max_iterations=max_iterations,
                 data=data, prep_fn=prep_fn, broker_factory=broker_factory,
-                lifecycle=session, account_config=cfg)
+                lifecycle=session, account_config=cfg, observer=observer)
         except Exception as exc:  # noqa: BLE001
             message = lifecycle.redact_text(
                 f"{type(exc).__name__}: {exc}", secrets_values)
-            session.finish("failed", message)
+            already = record_state() in lifecycle.FINAL_STATES
+            if already:
+                finished = record_state() == "failed"
+            else:
+                finished = finish_failed("worker_exception", message,
+                                         phase="worker")
+                if observer is not None:
+                    observer.emit(
+                        "run.exit", kind="control", level="error",
+                        data={"outcome": "failed",
+                              "error_code": ("worker_exception" if finished
+                                             else "lifecycle_finish_failed"),
+                              "message": ("worker_exception" if finished
+                                          else "lifecycle_finish_failed"),
+                              "stage": "worker", "persisted": bool(finished),
+                              "status_source": "local_db"})
             safe_error(f"模拟交易异常终止：{message}")
             return 1
-        if payload.get("stopped"):
+        finished = True
+        if payload.get("lifecycle_finish_failed"):
+            finished = False
+        elif payload.get("stopped"):
             if session.control_lost_reason:
-                session.finish("failed", session.control_lost_reason)
+                finished = finish_failed("control_lost",
+                                         session.control_lost_reason,
+                                         phase="control")
             else:
-                session.finish("stopped")
+                finished = session.finish("stopped")
         elif not session.stop_requested() and not session.control_lost_reason:
             error = "" if payload.get("ok", True) else "运行完成但摘要存在未解决/错误项"
-            session.finish("completed", error)
+            finished = session.finish("completed", error)
         elif session.control_lost_reason:
-            session.finish("failed", session.control_lost_reason)
+            finished = finish_failed("control_lost",
+                                     session.control_lost_reason,
+                                     phase="control")
+        if not finished:
+            if (observer is not None
+                    and not getattr(session, "_terminal_exit_emitted", False)):
+                observer.emit(
+                    "run.exit", kind="control", level="error",
+                    data={"outcome": "finalize_failed",
+                          "error_code": "lifecycle_finish_failed",
+                          "message": "lifecycle_finish_failed",
+                          "stage": "worker", "persisted": False,
+                          "status_source": "local_db"})
         ok = (bool(payload.get("ok", True))
               or bool(payload.get("stopped"))) and not payload.get(
-                  "lifecycle_finish_failed")
+                  "lifecycle_finish_failed") and bool(finished)
         return 0 if ok else 1
     except Exception as exc:  # noqa: BLE001
         message = lifecycle.redact_text(f"{type(exc).__name__}: {exc}",
                                         secrets_values)
-        if session is not None:
+        finished = False
+        already = record_state() in lifecycle.FINAL_STATES
+        if session is not None and not already:
             try:
-                session.finish("failed", message)
+                finished = finish_failed("worker_exception", message,
+                                         phase="worker")
             except Exception:  # noqa: BLE001
-                pass
+                finished = False
+            if observer is not None:
+                observer.emit(
+                    "run.exit", kind="control", level="error",
+                    data={"outcome": ("failed" if finished
+                                      else "finalize_failed"),
+                          "error_code": ("worker_exception" if finished
+                                         else "lifecycle_finish_failed"),
+                          "message": ("worker_exception" if finished
+                                      else "lifecycle_finish_failed"),
+                          "stage": "worker", "persisted": bool(finished),
+                          "status_source": "local_db"})
+        elif already:
+            finished = record_state() == "failed"
         safe_error(f"受管模拟交易子进程失败：{message}")
         return 1
     finally:
+        if observer is not None:
+            try:
+                observer.flush(0.2)
+                observer.close(0.3)
+            except Exception:  # noqa: BLE001
+                pass
         if session is not None:
             try:
                 session.release_lease()

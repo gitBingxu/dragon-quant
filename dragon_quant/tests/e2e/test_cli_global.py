@@ -145,4 +145,4 @@ def test_g8_group_without_action_behavior_is_pinned(sandbox):
     sim_trade = runner().run_cli(["sim-trade"], sandbox=sandbox)
     assert sim_trade.returncode == 2
     assert sim_trade.stdout == ""
-    assert "sim-trade {start,status,stop,check,run,config,recover}" in sim_trade.stderr
+    assert "sim-trade {start,status,stop,check,run,config,recover,logs}" in sim_trade.stderr

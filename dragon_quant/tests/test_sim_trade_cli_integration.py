@@ -92,6 +92,19 @@ def _json_stdout(proc: subprocess.CompletedProcess) -> dict:
 
 def test_real_cli_worker_duplicate_start_config_and_preopen_status(tmp_path):
     env = _base_env(tmp_path)
+    # 预置同账户旧运行事件（不同 run/date），验证日志查询不会串到前一轮
+    import hashlib
+    acct_key = hashlib.sha256(ACCOUNT.encode("utf-8")).hexdigest()[:24]
+    logs_dir = tmp_path / "data" / "sim_trade" / "lifecycle" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    decoy = logs_dir / f"{acct_key}-20260906-run-old-decoy.events.jsonl"
+    decoy.write_text(json.dumps({
+        "schema": 1, "ts_ms": 1788652800000, "run_id": "run-old-decoy",
+        "account_key": acct_key, "trade_date": "2026-09-06", "seq": 1,
+        "source": "worker", "event": "order.sent", "level": "info",
+        "kind": "fact",
+        "data": {"code": "600001", "side": "BUY", "status": "filled"},
+    }, ensure_ascii=False) + "\n", encoding="utf-8")
     try:
         first = _run_cli(
             ["sim-trade", "start", "--strategy", "builtin:bs_optimized",
@@ -128,6 +141,15 @@ def test_real_cli_worker_duplicate_start_config_and_preopen_status(tmp_path):
         assert business["market"]["session"] == "pre_open"
         assert status_payload["local_strategy_id"] == "builtin:bs_optimized"
         assert status_payload["jimeng_strategy_id"] == "jimeng-strat-A"
+        health = status_payload["health"]
+        assert health["progress"]["last_cycle_duration_ms"] is not None
+        assert health["duration_ms"] is not None
+        assert health["activity"]["orders_submitted"] == 0
+        assert health["activity"]["fills_applied"] == 0
+        assert health["activity"]["inflight"] == 0
+        assert health["summary"]["account"]["known"] is True
+        assert health["summary"]["market"]["status"] != "unknown"
+        assert health["summary"]["reconciliation"]["known"] is True
         assert TOKEN not in st.stdout and TOKEN not in st.stderr
 
         # 完全相同命令第二次必须幂等成功（不能 strategy_mismatch）
@@ -160,6 +182,39 @@ def test_real_cli_worker_duplicate_start_config_and_preopen_status(tmp_path):
         assert ps["ok"] is True and ps["verified_stopped"] is True
         assert ps["tradable"] is False and ps["sell_allowed"] is False
         assert ps["business"]["tradable"] is False
+
+        # 同一 run_id 的事件可经只读 logs 读回；默认最近运行不串到旧文件
+        logs_run = _run_cli(
+            ["sim-trade", "logs", "--account-id", ACCOUNT,
+             "--run-id", p1["run_id"], "--json"], env, timeout=15)
+        assert logs_run.returncode == 0, (logs_run.stdout, logs_run.stderr)
+        lr = _json_stdout(logs_run)
+        assert lr["ok"] is True and lr["meta"]["data_available"] is True
+        assert lr["run_id"] == p1["run_id"]
+        names = [e["event"] for e in lr["events"]]
+        for expected in ("run.starting", "run.ready", "loop.start",
+                         "cycle.start", "cycle.end", "stop.requested",
+                         "run.stopped", "run.summary"):
+            assert expected in names, (expected, names)
+        assert all(e["run_id"] == p1["run_id"] for e in lr["events"])
+        assert all(e["account_key"] == acct_key for e in lr["events"])
+        assert all(e["trade_date"] == "2026-09-07" for e in lr["events"])
+        assert "run-old-decoy" not in json.dumps(lr["events"], ensure_ascii=False)
+        assert TOKEN not in json.dumps(lr["events"], ensure_ascii=False)
+        assert ACCOUNT not in json.dumps(lr["events"], ensure_ascii=False)
+        logs_latest = _run_cli(
+            ["sim-trade", "logs", "--account-id", ACCOUNT, "--json"],
+            env, timeout=15)
+        assert logs_latest.returncode == 0, (logs_latest.stdout, logs_latest.stderr)
+        ll = _json_stdout(logs_latest)
+        assert ll["run_id"] == p1["run_id"]
+        assert not any(e["run_id"] == "run-old-decoy" for e in ll["events"])
+        stopped_status = _run_cli(["sim-trade", "status", "--json"], env, timeout=15)
+        assert stopped_status.returncode == 0
+        sp = _json_stdout(stopped_status)
+        assert sp["state"] == "stopped"
+        assert sp["health"]["summary"]["account"]["status"] == "stopped"
+        assert sp["health"]["summary"]["health"] in ("ended", "clock_anomaly")
 
         # check 必须报告当前策略，不得使用历史记录冒充
         record_files = [

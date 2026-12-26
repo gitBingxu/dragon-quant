@@ -196,7 +196,8 @@ class TestSkillContent(unittest.TestCase):
                       "verified_stopped", "pending", "starting", "stopping",
                       "stale", "unmanaged", "15:00", "不跨日", "不撤销",
                       "不清仓", "sidecar_cmd", "官方本地 Docker", "叶子",
-                      "--account-id", "T0", "T1", "running", "ready"):
+                      "--account-id", "T0", "T1", "running", "ready",
+                      "logs", "health", "permissions_stale"):
             self.assertIn(token, text, token)
         safety = (ROOT / "references" / "safety.md").read_text(encoding="utf-8")
         for token in ("sim-trade", "T0", "T1", "--token-stdin",

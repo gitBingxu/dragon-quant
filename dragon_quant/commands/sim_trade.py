@@ -5,13 +5,14 @@ from __future__ import annotations
 import getpass
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 
 
 def handle(args, services):
     action = getattr(args, "sim_trade_action", None)
     as_json = bool(getattr(args, "json", False))
     if action is None:
-        print("用法: dragon-quant sim-trade {start,status,stop,check,run,config,recover} ...",
+        print("用法: dragon-quant sim-trade {start,status,stop,check,run,config,recover,logs} ...",
               file=sys.stderr)
         sys.exit(2)
     if action == "config":
@@ -34,6 +35,9 @@ def handle(args, services):
         return
     if action == "recover":
         _handle_recover(args, as_json)
+        return
+    if action == "logs":
+        _handle_logs(args, as_json)
         return
     print("未知 sim-trade 子命令", file=sys.stderr)  # pragma: no cover - argparse 保证
     sys.exit(2)
@@ -92,6 +96,121 @@ def _print_lifecycle_human(payload: dict) -> None:
             str(x) for x in warnings["anomalies"][:5]))
     if payload.get("message"):
         print(f"  说明: {payload['message']}")
+    health = payload.get("health") if isinstance(payload.get("health"), dict) else {}
+    if health:
+        def _known(value, default="未知"):
+            return default if value in (None, "", "unknown") else str(value)
+
+        def _count(value, default="未知"):
+            return default if value is None else str(value)
+
+        status = str(health.get("status") or "unknown")
+        available = "可用" if health.get("available") else "不可用"
+        summary = health.get("summary") if isinstance(
+            health.get("summary"), dict) else {}
+        acc_s = summary.get("account") if isinstance(
+            summary.get("account"), dict) else {}
+        mkt_s = summary.get("market") if isinstance(
+            summary.get("market"), dict) else {}
+        rec_s = summary.get("reconciliation") if isinstance(
+            summary.get("reconciliation"), dict) else {}
+        health_labels = {
+            "healthy": "正常", "waiting": "等待中",
+            "waiting_market": "休市/盘前等待", "first_cycle": "首轮未完成",
+            "stalled": "疑似卡死", "clock_anomaly": "时钟异常",
+            "process_dead": "进程已退出/陈旧", "degraded": "单轮失败",
+            "unhealthy": "异常（连续失败/对账未解决）", "ended": "已结束",
+            "unknown": "未知", "legacy_unknown": "旧记录未知",
+        }
+        acc_labels = {
+            "ready": "已就绪", "running": "运行中", "starting": "启动中",
+            "stopping": "停止中", "stopped": "已停止", "completed": "已完成",
+            "failed": "失败", "blocked": "已阻断", "stale": "陈旧",
+            "unmanaged": "未登记占用", "unverified": "未知",
+            "unconfigured": "未配置", "unknown": "未知",
+        }
+        mkt_labels = {
+            "ready": "就绪", "partial": "部分失败", "stale": "过期",
+            "unavailable": "不可用", "empty_no_quotes": "空池无报价",
+            "not_evaluated": "未评估", "unknown": "未知",
+        }
+        rec_labels = {
+            "ok": "通过", "unresolved": "存在未解决项",
+            "blocked": "已阻断", "unknown": "未知",
+        }
+        acc_status = _known(acc_s.get("status"), "未知") if acc_s.get("known") else "未知"
+        mkt_status = _known(mkt_s.get("status"), "未知") if mkt_s.get("known") else "未知"
+        rec_status = _known(rec_s.get("status"), "未知") if rec_s.get("known") else "未知"
+        print(
+            "  结论: 健康={}；账户={}；行情={}；对账={}".format(
+                health_labels.get(status, status),
+                acc_labels.get(acc_status, acc_status),
+                mkt_labels.get(mkt_status, mkt_status),
+                rec_labels.get(rec_status, rec_status)))
+        duration = health.get("duration_ms")
+        activity = health.get("activity") if isinstance(
+            health.get("activity"), dict) else {}
+        print(
+            "  运行: 时长={} 最近周期={} 委托={} 成交={} 成交量={} 在途={}".format(
+                f"{duration}ms" if duration is not None else "未知",
+                (f"{health.get('last_cycle_duration_ms')}ms"
+                 if health.get("last_cycle_duration_ms") is not None else "未知"),
+                _count(activity.get("orders_submitted")),
+                _count(activity.get("fills_applied")),
+                _count(activity.get("filled_qty")),
+                _count(activity.get("inflight"))))
+        print(f"  健康: {status}（{available}）")
+        progress = health.get("progress") if isinstance(
+            health.get("progress"), dict) else {}
+        if progress:
+            print(
+                "  进展: 阶段={} 周期={} 最近循环={} 最近成功={} 调度延迟={}ms".format(
+                    progress.get("stage") or "未知",
+                    progress.get("cycle") if progress.get("cycle") is not None else "未知",
+                    progress.get("last_loop_at") or "未知",
+                    progress.get("last_success_at") or "未知",
+                    progress.get("schedule_delay_ms")
+                    if progress.get("schedule_delay_ms") is not None else "未知"))
+            if progress.get("waiting_until"):
+                print(f"  等待至: {progress.get('waiting_until')}"
+                      f"（{progress.get('waiting_reason') or '未知'}）")
+        err = health.get("error") if isinstance(health.get("error"), dict) else {}
+        if err:
+            print("  错误: 累计={} 连续={} 恢复次数={} 最近恢复={}".format(
+                err.get("total", 0), err.get("consecutive_failures", 0),
+                err.get("recovery_count", 0),
+                err.get("last_recovered_at") or "未知"))
+            last_err = err.get("last")
+            if isinstance(last_err, dict) and last_err:
+                print(f"  最近错误: {last_err.get('code') or '未知'}"
+                      f"@{last_err.get('phase') or '未知'}"
+                      f" {last_err.get('at') or '未知'}"
+                      f" {last_err.get('message') or ''}".rstrip())
+        blocking = [str(x) for x in (health.get("blocking_reasons") or []) if x]
+        if blocking:
+            print("  阻断原因: " + ", ".join(blocking[:10]))
+        clock = health.get("clock") if isinstance(health.get("clock"), dict) else {}
+        if clock:
+            print(f"  时钟: {clock.get('status') or 'unknown'}"
+                  f" skew_ms={clock.get('skew_ms', 0)}")
+        log_info = health.get("log") if isinstance(health.get("log"), dict) else {}
+        if log_info:
+            print(
+                "  事件日志: {} 路径={} 大小={} 损坏行={} 截断={} 丢弃≈{} 写失败≈{} "
+                "序列化失败={} 丢字段={} 初始化失败={}".format(
+                    log_info.get("status") or "missing",
+                    log_info.get("event_log_path") or "—",
+                    log_info.get("size_bytes", 0),
+                    log_info.get("corrupted_lines", 0),
+                    bool(log_info.get("truncated")),
+                    log_info.get("estimated_dropped", 0),
+                    log_info.get("estimated_write_failed", 0),
+                    log_info.get("serialize_failed", 0),
+                    log_info.get("dropped_fields", 0),
+                    bool(log_info.get("initialization_failed"))))
+        if health.get("permissions_stale"):
+            print("  ⚠️ 健康/进度状态陈旧：业务权限字段保持既有含义，仅健康状况为诊断")
+        print("  说明: 健康状态仅为诊断，不代表允许交易")
     tail = payload.get("log_tail") or []
     if tail:
         print("  最近日志:")
@@ -293,6 +412,233 @@ def _handle_run(args, services, as_json: bool) -> None:
         else:
             print(f"⏸ 模拟交易未执行：{exc}", file=sys.stderr)
         sys.exit(1)
+
+
+def _format_event_line(event: dict) -> str:
+    ts_ms = event.get("ts_ms")
+    try:
+        ts = datetime.fromtimestamp(int(ts_ms) / 1000,
+                                   timezone(timedelta(hours=8))).strftime(
+            "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OSError):
+        ts = str(ts_ms)
+    parts = [ts, str(event.get("level") or "info"),
+             str(event.get("event") or "")]
+    if event.get("tick_seq") is not None:
+        parts.append(f"tick={event.get('tick_seq')}")
+    if event.get("local_order_id") is not None:
+        parts.append(f"order={event.get('local_order_id')}")
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    summary = []
+    for key in ("code", "side", "status", "qty", "price", "filled_qty",
+                "reason_code", "block_reason", "local_skip_reason",
+                "error_code", "duration_ms", "attempts"):
+        value = data.get(key)
+        if value not in (None, ""):
+            summary.append(f"{key}={value}")
+    if summary:
+        parts.append(" ".join(summary[:6]))
+    return " ".join(parts)
+
+
+def _logs_fail(message: str, as_json: bool, code: int) -> None:
+    from dragon_quant.sim_trade import main as sim_main
+    safe = sim_main.lifecycle.redact_text(message)
+    if as_json:
+        print(json.dumps({"ok": False, "action": "logs", "error": safe},
+                         ensure_ascii=False))
+    else:
+        print(f"❌ 无法查询模拟交易日志：{safe}", file=sys.stderr)
+    sys.exit(code)
+
+
+def _legacy_log_hint(account_id: str, result: dict, compact_date,
+                     run_id) -> None:
+    """旧 run 无事件文件时只给出旧 .log 路径提示（不解析旧文本）。"""
+    from dragon_quant.sim_trade import main as sim_main
+    try:
+        payload = sim_main.lifecycle.status_account(account_id, configured=True)
+    except Exception:  # noqa: BLE001
+        return
+    record_run = str(payload.get("run_id") or "")
+    if not record_run:
+        return
+    if run_id and record_run != run_id:
+        return
+    record_day = str(payload.get("trade_date") or "")
+    if compact_date and record_day:
+        parsed = record_day.replace("-", "")
+        if parsed and parsed != compact_date:
+            return
+    legacy_path = payload.get("log_path")
+    try:
+        expected_path = sim_main.lifecycle.log_path(account_id, record_run)
+    except Exception:  # noqa: BLE001
+        expected_path = None
+    if (legacy_path and expected_path is not None
+            and str(legacy_path) == str(expected_path)
+            and "\n" not in str(legacy_path)
+            and "\r" not in str(legacy_path)):
+        result.setdefault("meta", {})["legacy_log_path"] = legacy_path
+        if not result.get("run_id"):
+            result["run_id"] = record_run
+        if not result.get("trade_date") and record_day:
+            result["trade_date"] = record_day
+
+
+def _handle_logs(args, as_json: bool) -> None:
+    from dragon_quant.sim_trade import main as sim_main
+    lifecycle = sim_main.lifecycle
+    observability = sim_main.observability
+    try:
+        account_id, configured = _account_for_query(args)
+    except Exception as exc:  # noqa: BLE001
+        _logs_fail(str(exc), as_json, 1)
+        return
+    try:
+        compact_date = (observability.normalize_date(args.date)
+                        if getattr(args, "date", None) else None)
+        run_id = (observability.validate_run_id(args.run_id)
+                  if getattr(args, "run_id", None) else None)
+        level = str(getattr(args, "level", "info") or "info").lower()
+        if level not in observability.LEVELS:
+            raise ValueError("level 必须为 debug/info/warn/error")
+        events = list(getattr(args, "event", None) or [])
+        order_id = getattr(args, "order_id", None)
+        if order_id is not None:
+            order_id = int(order_id)
+            if order_id <= 0:
+                raise ValueError("--order-id 必须为正整数")
+        tail = int(getattr(args, "tail", 100))
+        if tail < 1 or tail > 1000:
+            raise ValueError("--tail 范围 1-1000")
+        follow = bool(getattr(args, "follow", False))
+    except (ValueError, observability.ObservabilityError) as exc:
+        _logs_fail(str(exc), as_json, 2)
+        return
+    if not account_id:
+        empty = {
+            "ok": True, "account_id": None,
+            "account_key": None, "run_id": run_id,
+            "trade_date": (observability.display_date(compact_date)
+                           if compact_date else None),
+            "events": [],
+            "meta": {"data_available": False, "matched": 0,
+                     "returned": 0, "has_more": False,
+                     "corrupted_lines": 0, "rotated_files": 0,
+                     "truncated": False, "scan_limit_hit": False},
+            "message": "未配置模拟账户",
+        }
+        if follow:
+            summary = {
+                "type": "summary", "ok": True, "account_id": None,
+                "account_key": None, "run_id": run_id,
+                "trade_date": (observability.display_date(compact_date)
+                               if compact_date else None),
+                "meta": {"data_available": False, "matched": 0,
+                         "returned": 0, "has_more": False,
+                         "corrupted_lines": 0, "rotated_files": 0,
+                         "truncated": False, "scan_limit_hit": False,
+                         "stream_resets": 0},
+            }
+            if as_json:
+                print(json.dumps(summary, ensure_ascii=False,
+                                 default=str), flush=True)
+            else:
+                print("无事件日志数据", flush=True)
+        elif as_json:
+            print(json.dumps(empty, ensure_ascii=False, indent=2, default=str))
+        else:
+            print("无事件日志数据")
+        sys.exit(0)
+    if not follow:
+        try:
+            result = observability.query_events(
+                account_id=account_id, run_id=run_id, date=compact_date,
+                min_level=level, event=events or None, order_id=order_id,
+                tail=tail, follow=False)
+        except observability.ObservabilityPathError as exc:
+            _logs_fail(str(exc), as_json, 2)
+            return
+        except observability.ObservabilityError as exc:
+            _logs_fail(str(exc), as_json, 2)
+            return
+        except OSError as exc:
+            _logs_fail(f"日志读取失败：{type(exc).__name__}", as_json, 1)
+            return
+        result = {"ok": True, "account_id": account_id, **result}
+        if not result.get("meta", {}).get("data_available"):
+            _legacy_log_hint(account_id, result, compact_date, run_id)
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        else:
+            events_out = result.get("events") or []
+            if not events_out:
+                print("无事件日志数据")
+            else:
+                for item in events_out:
+                    print(_format_event_line(item))
+            meta = result.get("meta") or {}
+            if meta.get("corrupted_lines"):
+                print(f"⚠️ 已跳过损坏行 {meta.get('corrupted_lines')} 行")
+            if meta.get("truncated") or meta.get("scan_limit_hit"):
+                print("⚠️ 日志扫描被截断（超出上限）")
+            if meta.get("has_more"):
+                print("⚠️ 仍有更早匹配事件 "
+                      f"{max(0, int(meta.get('matched', 0)) - int(meta.get('returned', 0)))} 条")
+            if meta.get("legacy_log_path"):
+                print(f"提示: 旧版纯文本日志（未解析）: {meta.get('legacy_log_path')}")
+        sys.exit(0)
+
+    def _terminal_check(selected_run) -> bool:
+        try:
+            status = lifecycle.status_account(account_id, configured=configured)
+        except Exception:  # noqa: BLE001
+            return True
+        state = str(status.get("state") or "")
+        record_run = str(status.get("run_id") or "")
+        if not record_run:
+            return True
+        if selected_run and record_run != str(selected_run):
+            return True
+        return state in ("stopped", "completed", "failed", "stale",
+                         "unmanaged", "unverified")
+
+    try:
+        def _emit_follow(item: dict) -> None:
+            typ = item.get("type")
+            if as_json:
+                print(json.dumps(item, ensure_ascii=False, default=str),
+                      flush=True)
+                return
+            if typ == "event":
+                print(_format_event_line(item), flush=True)
+            elif typ == "stream_reset":
+                print(f"事件流重置（{item.get('reason') or 'reset'}）",
+                      flush=True)
+            elif typ == "summary":
+                meta = item.get("meta") if isinstance(
+                    item.get("meta"), dict) else {}
+                if (not meta.get("data_available")
+                        and not int(meta.get("returned") or 0)):
+                    print("无事件日志数据", flush=True)
+
+        observability.follow_events(
+            account_id=account_id, run_id=run_id, date=compact_date,
+            min_level=level, event=events, order_id=order_id, tail=tail,
+            out=_emit_follow,
+            run_info=lambda: lifecycle.status_account(
+                account_id, configured=configured),
+            terminal_check=_terminal_check)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except observability.ObservabilityPathError as exc:
+        _logs_fail(str(exc), as_json, 2)
+    except observability.ObservabilityError as exc:
+        _logs_fail(str(exc), as_json, 2)
+    except OSError as exc:
+        _logs_fail(f"日志读取失败：{type(exc).__name__}", as_json, 1)
+    sys.exit(0)
 
 
 def _handle_recover(args, as_json: bool) -> None:

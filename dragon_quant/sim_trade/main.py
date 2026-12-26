@@ -11,6 +11,7 @@ import hashlib
 import inspect
 import json
 import re
+import secrets
 import threading
 import time
 from datetime import datetime, timedelta
@@ -28,7 +29,7 @@ from dragon_quant.review_account.live_trade.live_engine import (
     prepare_live_inputs,
 )
 from dragon_quant.review_account.market import at, bar_times
-from dragon_quant.sim_trade import ledger, lifecycle, storage
+from dragon_quant.sim_trade import ledger, lifecycle, observability, storage
 from dragon_quant.sim_trade.broker import (
     BrokerError, gm_symbol, normalize_cash, normalize_exec, normalize_order,
     normalize_position,
@@ -113,6 +114,635 @@ def _safe_runtime_error(exc, session=None) -> str:
     cfg = getattr(session, "account_cfg", None) if session is not None else None
     token = getattr(cfg, "token", "") if cfg is not None else ""
     return redact_text(str(exc), [token] if token else [])[:500]
+
+
+def _safe_observer_text(session, value: Any, *, limit: int = 240) -> str:
+    if session is None:
+        return ""
+    cfg = getattr(session, "account_cfg", None)
+    token = str(getattr(cfg, "token", "") or "")
+    account = str(getattr(session, "account_id", "") or "")
+    key_value = observability.account_key(account) if account else ""
+    text, _ = observability._sanitize_free_text(
+        value if value is not None else "",
+        secret_values=[token] if token else (),
+        account_id=account, account_key_value=key_value, limit=limit)
+    return text
+
+
+def _observer_of(session):
+    obs = getattr(session, "observer", None)
+    if obs is None:
+        obs = observability.NullObserver()
+        try:
+            session.observer = obs
+        except Exception:  # noqa: BLE001
+            pass
+    return obs
+
+
+def _attach_session_observer(session, observer, *, run_id: str = "",
+                             trade_date: str = "") -> None:
+    if observer is None:
+        return
+    session.observer = observer
+    if run_id:
+        session.progress["run_id"] = run_id
+    elif getattr(observer, "run_id", None):
+        session.progress["run_id"] = str(getattr(observer, "run_id"))
+    if trade_date:
+        session.progress["trade_date"] = trade_date
+        if not session.trade_day:
+            session.trade_day = trade_date
+    elif session.trade_day:
+        session.progress["trade_date"] = session.trade_day
+
+
+def _persist_progress_only(session) -> bool:
+    lc = getattr(session, "lifecycle", None)
+    if lc is None or getattr(session, "dry_run", False):
+        return False
+    try:
+        publisher = getattr(lc, "publish_progress", None)
+        if callable(publisher):
+            return bool(publisher(_progress_snapshot(session),
+                                  _observer_of(session).stats()))
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _session_clock_check(session, now: datetime, mono_ms: int) -> None:
+    wall_ms = int(now.timestamp() * 1000)
+    ref = session._clock_ref
+    session._clock_ref = (wall_ms, mono_ms)
+    if ref is None:
+        return
+    wall_delta = wall_ms - ref[0]
+    mono_delta = mono_ms - ref[1]
+    skew = abs(wall_delta - mono_delta)
+    if skew > 5000:
+        session.progress["clock_ok"] = False
+        session.progress["clock_skew_ms"] = max(
+            int(session.progress.get("clock_skew_ms") or 0), int(skew))
+        _observer_of(session).emit(
+            "clock.anomaly", kind="control", level="warn",
+            phase=str(session.progress.get("stage") or ""),
+            data={"clock_skew_ms": int(skew), "skew_ms": int(skew),
+                  "elapsed_ms": int(mono_delta),
+                  "reason_code": "clock_skew",
+                  "stage": str(session.progress.get("stage") or "")})
+
+
+def _session_set_stage(session, stage: str, now: Optional[datetime] = None) -> None:
+    if not stage or session.progress.get("stage") == stage:
+        return
+    current = now or _now(session.clock_obj)
+    session.progress["stage"] = stage
+    session.progress["stage_started_at"] = _iso_now(current)
+    # 阶段边界有界发布进展（不阻塞发单临界点，失败不影响控制状态）
+    _persist_progress_only(session)
+
+
+def _session_begin_cycle(session, now: datetime, *,
+                         slot_ts_ms: Optional[int] = None,
+                         schedule_delay_ms: int = 0,
+                         emit_start: bool = True) -> None:
+    session._tick_seq += 1
+    session._cycle_open = True
+    mono_ms = int(time.monotonic() * 1000)
+    wall_ms = int(now.timestamp() * 1000)
+    session._cycle_mono_ms = mono_ms
+    session._cycle_wall_ms = wall_ms
+    iso = _iso_now(now)
+    lc = session.lifecycle
+    run_id = (session.progress.get("run_id")
+              or getattr(lc, "run_id", "")
+              or getattr(_observer_of(session), "run_id", ""))
+    trade_date = (session.progress.get("trade_date")
+                  or session.trade_day or now.strftime("%Y-%m-%d"))
+    session.progress.update({
+        "run_id": run_id, "trade_date": trade_date,
+        "tick_seq": session._tick_seq,
+        "cycle_started_at": iso, "cycle_started_mono_ms": mono_ms,
+        "stage": "cycle", "stage_started_at": iso,
+        "last_loop_at": iso, "waiting": None,
+        "last_schedule_delay_ms": int(max(0, schedule_delay_ms)),
+    })
+    if not dry_run_attr(session):
+        _session_clock_check(session, now, mono_ms)
+    _observer_of(session).bind_tick(session._tick_seq, slot_ts_ms)
+    if emit_start:
+        _observer_of(session).emit(
+            "cycle.start", kind="control", level="info",
+            phase=str(session_phase(now)),
+            data={"slot_ts": slot_ts_ms,
+                  "started_at": iso,
+                  "schedule_delay_ms": int(max(0, schedule_delay_ms)),
+                  "stage": "cycle"})
+
+
+def dry_run_attr(session) -> bool:
+    return bool(getattr(session, "dry_run", False))
+
+
+def _waiting_next(session, now: datetime, result: dict) -> Optional[dict]:
+    if isinstance(result, dict) and result.get("stopped"):
+        return None
+    if getattr(session, "final_done", False):
+        return None
+    cal = session.calendar_status or {}
+    if not cal.get("trading"):
+        reason = ("non_trading" if cal.get("status") == "non_trading_day"
+                  else "pre_open")
+        return {"reason": reason, "until_at": None}
+    time_str = now.strftime("%H:%M:%S")
+    day = now.strftime("%Y-%m-%d")
+    if time_str < "09:30:00":
+        return {"reason": "pre_open", "until_at": f"{day}T09:30:00"}
+    if "11:30:00" <= time_str < "13:00:00":
+        return {"reason": "lunch", "until_at": f"{day}T13:00:00"}
+    if time_str >= "15:06:00":
+        return None
+    next_slot = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    return {"reason": "slot_sleep", "until_at": _iso_now(next_slot)}
+
+
+def _record_clock_backwards(session, before: datetime, after: datetime) -> None:
+    """等待前后墙钟倒退/不前进：记录 clock_anomaly 并保留原调度/停机分支。"""
+    try:
+        delta_ms = max(0, int((before - after).total_seconds() * 1000))
+        p = session.progress
+        p["clock_ok"] = False
+        p["clock_skew_ms"] = max(
+            int(p.get("clock_skew_ms") or 0), delta_ms, 5001)
+        stage = str(p.get("stage") or "")
+        _observer_of(session).emit(
+            "clock.anomaly", kind="control", level="warn", phase=stage,
+            data={"clock_skew_ms": int(p["clock_skew_ms"]),
+                  "skew_ms": int(p["clock_skew_ms"]),
+                  "elapsed_ms": 0, "reason_code": "clock_backwards",
+                  "stage": stage})
+        _persist_progress_only(session)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cycle_failure_code(session, result: Optional[dict]) -> str:
+    result = result if isinstance(result, dict) else {}
+    errors = result.get("errors")
+    new_tick_errors = len(session.tick_errors) > session._last_tick_error_len
+    session._last_tick_error_len = len(session.tick_errors)
+    code = ""
+    if isinstance(errors, list) and errors:
+        first = errors[0]
+        if isinstance(first, dict):
+            code = str(first.get("code") or first.get("error_code") or "")
+        if not code:
+            code = "runtime_error"
+    elif new_tick_errors:
+        last = session.tick_errors[-1] if session.tick_errors else None
+        if isinstance(last, dict):
+            code = str(last.get("code") or "")
+        code = code or "tick_error"
+    if not code and session.refresh_error:
+        code = "broker_unavailable"
+    if not code:
+        for key in ("buy_details", "sell_details"):
+            for detail in result.get(key) or []:
+                if not isinstance(detail, dict):
+                    continue
+                if detail.get("error") or str(
+                        detail.get("reason_code") or "") == "strategy_runtime_error":
+                    code = "strategy_runtime_error"
+                    break
+            if code:
+                break
+    if not code:
+        market = result.get("market_evidence")
+        if isinstance(market, dict):
+            status = str(market.get("status") or "")
+            if status == "unavailable":
+                code = "market_data_unavailable"
+            elif status == "partial":
+                code = "market_data_partial_failure"
+            elif status == "stale":
+                code = "market_data_stale"
+    return code
+
+
+def _record_terminal_failure(session, code: str, *, phase: str = "exit") -> None:
+    """启动/非 BrokerError/cleanup 失败计入 progress.error（安全码+短消息）。"""
+    try:
+        code = _safe_observer_text(session, code or "run_failed", limit=60) \
+            or "run_failed"
+        # 只允许安全标识符，避免任意异常文本进入 health
+        if not re.fullmatch(r"[A-Za-z0-9_.:+-]{1,60}", code):
+            code = "run_failed"
+        p = session.progress
+        p["error_total"] = int(p.get("error_total") or 0) + 1
+        p["consecutive_failures"] = int(p.get("consecutive_failures") or 0) + 1
+        p["last_error_at"] = _iso_now(_now(session.clock_obj))
+        p["last_error"] = {"code": code, "phase": phase,
+                           "at": p["last_error_at"], "message": code}
+        by_code = p.get("by_error_code")
+        if not isinstance(by_code, dict):
+            by_code = {}
+        by_code[code] = int(by_code.get(code) or 0) + 1
+        if len(by_code) > 10:
+            by_code = dict(list(by_code.items())[:10])
+        p["by_error_code"] = by_code
+        session._terminal_failure_recorded = True
+        _observer_of(session).emit(
+            "error.runtime", kind="fact", level="error", phase=phase,
+            data={"error_code": code, "message": code, "phase": phase,
+                  "stage": phase, "consecutive": p["consecutive_failures"],
+                  "total": p["error_total"], "reason_code": code})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _session_finalize_cycle(session, result: Optional[dict]) -> None:
+    if not session._cycle_open:
+        return
+    session._cycle_open = False
+    result = result if isinstance(result, dict) else (session.last_result or {})
+    now = _now(session.clock_obj)
+    mono_ms = int(time.monotonic() * 1000)
+    if not dry_run_attr(session):
+        _session_clock_check(session, now, mono_ms)
+    duration_ms = max(0, mono_ms - int(session._cycle_mono_ms or mono_ms))
+    session.progress["last_cycle_duration_ms"] = duration_ms
+    session.progress["last_loop_at"] = _iso_now(now)
+    phase = str(session.progress.get("stage") or "cycle")
+    code = _cycle_failure_code(session, result)
+    failure = bool(code)
+    if failure:
+        code = _safe_observer_text(session, code, limit=60) or "tick_error"
+        if not re.fullmatch(r"[A-Za-z0-9_.:+-]{1,60}", code):
+            code = "tick_error"
+        p = session.progress
+        p["error_total"] = int(p.get("error_total") or 0) + 1
+        p["consecutive_failures"] = int(p.get("consecutive_failures") or 0) + 1
+        p["last_error_at"] = _iso_now(now)
+        p["last_error"] = {"code": code, "phase": phase,
+                           "at": p["last_error_at"], "message": code}
+        by_code = p.get("by_error_code")
+        if not isinstance(by_code, dict):
+            by_code = {}
+        by_code[code] = int(by_code.get(code) or 0) + 1
+        if len(by_code) > 10:
+            by_code = dict(list(by_code.items())[:10])
+        p["by_error_code"] = by_code
+        _observer_of(session).emit(
+            "error.runtime", kind="fact", level="error", phase=phase,
+            data={"error_code": code, "message": code,
+                  "phase": phase, "stage": phase,
+                  "consecutive": p["consecutive_failures"],
+                  "total": p["error_total"], "reason_code": code})
+    else:
+        _observer_of(session).reset_dedup()
+        p = session.progress
+        previous_failures = int(p.get("consecutive_failures") or 0)
+        p["last_success_at"] = _iso_now(now)
+        if previous_failures > 0:
+            p["last_recovered_at"] = _iso_now(now)
+            p["recovery_count"] = int(p.get("recovery_count") or 0) + 1
+            last_error = p.get("last_error") if isinstance(
+                p.get("last_error"), dict) else {}
+            _observer_of(session).emit(
+                "health.recovered", kind="control", level="info",
+                phase=phase,
+                data={"reason_code": "recovered", "stage": phase,
+                      "recovery_count": int(p.get("recovery_count") or 0),
+                      "last_error_code": str(last_error.get("code") or ""),
+                      "consecutive": 0})
+        p["consecutive_failures"] = 0
+        code = ""
+    session.progress["waiting"] = _waiting_next(session, now, result)
+    _observer_of(session).emit(
+        "cycle.end", kind="control",
+        level="warn" if failure else "info", phase=phase,
+        data={"duration_ms": duration_ms,
+              "schedule_delay_ms": int(
+                  session.progress.get("last_schedule_delay_ms") or 0),
+              "stage": phase, "ok": not failure,
+              "error_code": code})
+    session.progress["stage"] = "sleep"
+    session.progress["stage_started_at"] = _iso_now(now)
+
+
+def _progress_snapshot(session) -> dict:
+    p = dict(session.progress)
+    order_ids = getattr(session, "_run_order_ids", None)
+    fill_ids = getattr(session, "_run_fill_ids", None)
+    if isinstance(order_ids, set):
+        p["orders_submitted"] = len(order_ids)
+    if isinstance(fill_ids, set):
+        p["fills_applied"] = len(fill_ids)
+        p["filled_qty"] = getattr(session, "_run_filled_qty", 0.0)
+    p["by_error_code"] = dict(p.get("by_error_code") or {})
+    if isinstance(p.get("last_error"), dict):
+        p["last_error"] = dict(p["last_error"])
+    if isinstance(p.get("waiting"), dict):
+        p["waiting"] = dict(p["waiting"])
+    if not p.get("run_id"):
+        p["run_id"] = str(getattr(getattr(session, "lifecycle", None),
+                                  "run_id", "") or "")
+    if not p.get("trade_date"):
+        p["trade_date"] = str(getattr(session, "trade_day", "") or "")
+    return p
+
+
+def _emit_market_event(session, result: dict, business: dict) -> None:
+    market = business.get("market") if isinstance(business, dict) else None
+    if not isinstance(market, dict) or not market:
+        return
+    status = str(market.get("status") or "not_evaluated")
+    phase = str(result.get("phase") if isinstance(result, dict) else "")
+    if status == "unavailable":
+        event_name, level = "market.unavailable", "error"
+    elif status in ("partial", "stale"):
+        event_name, level = "market.degraded", "warn"
+    else:
+        event_name, level = "market.evidence", "info"
+    buy = market.get("buy") if isinstance(market.get("buy"), dict) else {}
+    sell = market.get("sell") if isinstance(market.get("sell"), dict) else {}
+    data = {
+        "status": status, "reason_code": status,
+        "buy": buy, "sell": sell,
+        "failures": list(market.get("failures") or [])[:20],
+        "evaluated": bool(buy.get("evaluated") or sell.get("evaluated")),
+        "ok": status == "ready",
+        "stage": "market", "phase": phase,
+        "status_source": "local_db", "persisted": True,
+    }
+    _observer_of(session).emit(event_name, kind="fact", level=level,
+                          phase=phase, data=data)
+
+
+def _emit_decision_events(session, result: dict) -> None:
+    if not isinstance(result, dict):
+        return
+    phase = str(result.get("phase") or "")
+    orders = result.get("orders") or []
+    order_map: dict[tuple, int] = {}
+    for order in orders:
+        if not isinstance(order, dict) or order.get("id") is None:
+            continue
+        key = (order.get("decision_ts"), order.get("code"), order.get("side"))
+        order_map.setdefault(key, int(order["id"]))
+    for side_value, event_name, list_key in (
+            ("BUY", "decision.buy", "buys"),
+            ("SELL", "decision.sell", "sells")):
+        for intent in result.get(list_key) or []:
+            if not isinstance(intent, dict):
+                continue
+            code = str(intent.get("code") or "")
+            side = str(intent.get("side") or side_value)
+            local_id = order_map.get((intent.get("decision_ts"), code, side))
+            data = {
+                "code": code, "side": side,
+                "leg": str(intent.get("leg") or ""),
+                "qty": int(intent.get("qty") or 0),
+                "price": intent.get("ref_price"),
+                "reason_code": str(intent.get("reason_code") or ""),
+                "status": str(intent.get("status") or "planned"),
+                "strategy_id": str(intent.get("strategy_id") or ""),
+                "window": str(intent.get("window") or ""),
+                "phase": phase, "selected": True,
+                "persisted": local_id is not None,
+                "status_source": "local_db" if local_id is not None
+                else "precheck",
+            }
+            if local_id is not None:
+                data["local_order_id"] = int(local_id)
+            _observer_of(session).emit(event_name, kind="intent", level="info",
+                                  order_id=local_id, phase=phase, data=data)
+    details_all: list[dict] = []
+    for key in ("buy_details", "sell_details"):
+        for item in result.get(key) or []:
+            if isinstance(item, dict):
+                details_all.append(item)
+    no_signal_codes: list[str] = []
+    blocked_codes: list[str] = []
+    blocked_counts: dict[str, int] = {}
+    blocked_reason = ""
+    for detail in details_all:
+        code = str(detail.get("code") or "")
+        reason_code = str(detail.get("reason_code") or "")
+        if not reason_code and detail.get("passed") is False:
+            reason_code = "blocked"
+        if reason_code == "no_signal":
+            if code and code not in no_signal_codes:
+                no_signal_codes.append(code)
+            continue
+        if not reason_code:
+            continue
+        if code and code not in blocked_codes:
+            blocked_codes.append(code)
+        blocked_counts[reason_code] = int(blocked_counts.get(reason_code) or 0) + 1
+        if not blocked_reason:
+            blocked_reason = reason_code
+    buy_status = result.get("buy_status")
+    if isinstance(buy_status, dict):
+        reason = str(buy_status.get("block_reason")
+                     or buy_status.get("skipped_reason")
+                     or buy_status.get("reason") or "")
+        if reason:
+            if not blocked_reason:
+                blocked_reason = reason
+            if buy_status.get("allowed") is False or buy_status.get("mode") == "idle":
+                blocked_counts[reason] = int(blocked_counts.get(reason) or 0) + 1
+    if no_signal_codes:
+        _observer_of(session).emit(
+            "strategy.no_signal", kind="intent", level="info", phase=phase,
+            data={"reason_code": "no_signal", "codes": no_signal_codes[:20],
+                  "event_count": len(no_signal_codes),
+                  "evaluated": len(details_all), "status": "no_signal",
+                  "stage": "buy", "persisted": False,
+                  "status_source": "precheck"})
+    if blocked_reason or blocked_counts or blocked_codes:
+        _observer_of(session).emit(
+            "strategy.blocked", kind="intent", level="info", phase=phase,
+            data={"reason_code": blocked_reason or "blocked",
+                  "block_reason": blocked_reason,
+                  "codes": blocked_codes[:20],
+                  "counts": {k: int(v) for k, v in list(
+                      blocked_counts.items())[:20]},
+                  "event_count": int(sum(blocked_counts.values())),
+                  "evaluated": len(details_all), "status": "blocked",
+                  "stage": "buy", "persisted": False,
+                  "status_source": "precheck"})
+
+
+def _emit_reconcile_event(session, result: dict, business: dict) -> None:
+    business = business if isinstance(business, dict) else {}
+    rec = business.get("reconciliation") if isinstance(
+        business.get("reconciliation"), dict) else {}
+    if not rec:
+        return
+    ok = bool(rec.get("ok"))
+    unresolved = int(rec.get("unresolved_count") or 0)
+    block_all = bool(rec.get("block_all"))
+    block_new = bool(rec.get("block_new_buys"))
+    bad = (not ok) or unresolved > 0 or block_all or block_new
+    diffs = result.get("reconciliation") if isinstance(result, dict) else []
+    if not isinstance(diffs, list):
+        diffs = []
+    reason_code = ("ok" if not bad else
+                   "blocked" if (block_all or block_new) else "unresolved")
+    reason_code = f"{reason_code}:{unresolved}"
+    warnings = business.get("warnings") if isinstance(
+        business.get("warnings"), dict) else {}
+    data = {
+        "ok": ok, "block_all": block_all, "block_new_buys": block_new,
+        "unresolved_count": unresolved,
+        "diffs": diffs[:20],
+        "diagnostics": list(warnings.get("anomalies") or [])[:20],
+        "reason_code": reason_code, "status": reason_code,
+        "stage": "reconcile", "persisted": True,
+        "status_source": "local_db",
+    }
+    phase = str(result.get("phase") if isinstance(result, dict) else "")
+    _observer_of(session).emit(
+        "reconcile.result", kind="fact",
+        level="warn" if bad else "info", phase=phase, data=data)
+
+
+def _consume_ledger_result(session, snapshot: Optional[dict]) -> None:
+    if not isinstance(snapshot, dict):
+        return
+    for item in snapshot.get("applied_fills") or []:
+        if not isinstance(item, dict):
+            continue
+        order_id = item.get("local_order_id")
+        fill_id = item.get("fill_id")
+        try:
+            if fill_id is not None and int(fill_id) not in session._run_fill_ids:
+                session._run_fill_ids.add(int(fill_id))
+                session._run_filled_qty = float(session._run_filled_qty) + float(
+                    item.get("qty") or 0)
+                session.progress["fills_applied"] = len(session._run_fill_ids)
+                session.progress["filled_qty"] = session._run_filled_qty
+        except (TypeError, ValueError):
+            pass
+        data = {
+            "fill_id": fill_id,
+            "local_order_id": order_id,
+            "code": item.get("code"), "side": item.get("side"),
+            "leg": item.get("leg"), "qty": item.get("qty"),
+            "price": item.get("price"),
+            "commission": item.get("commission"),
+            "applied_date": item.get("applied_date"),
+            "status": "applied", "status_source": "ledger_tx",
+            "persisted": True, "stage": "ledger",
+        }
+        _observer_of(session).emit(
+            "fill.applied", kind="applied", level="info",
+            order_id=int(order_id) if order_id is not None else None,
+            phase="ledger", data=data)
+    for item in snapshot.get("quarantined_fills") or []:
+        if not isinstance(item, dict):
+            continue
+        order_id = item.get("local_order_id")
+        reason = str(item.get("reason") or "quarantined")
+        data = {
+            "fill_id": item.get("fill_id"),
+            "local_order_id": order_id, "code": item.get("code"),
+            "reason": reason, "reason_code": reason,
+            "permanent": bool(item.get("permanent")),
+            "status_source": "local_db", "persisted": True,
+            "stage": "ledger",
+        }
+        _observer_of(session).emit(
+            "fill.quarantined", kind="fact", level="warn",
+            order_id=int(order_id) if order_id is not None else None,
+            phase="ledger", data=data)
+    for upd in snapshot.get("order_updates") or []:
+        if not isinstance(upd, dict):
+            continue
+        order_id = upd.get("local_order_id")
+        status = str(upd.get("status") or "")
+        prev_status = str(upd.get("prev_status") or "")
+        if (status == prev_status
+                and int(upd.get("filled_qty") or 0)
+                == int(upd.get("prev_filled_qty", upd.get("filled_qty")) or 0)):
+            continue
+        event_name = ("order.rejected" if status == "rejected"
+                      else "order.status_changed")
+        data = {
+            "code": upd.get("code"), "side": upd.get("side"),
+            "status": status, "prev_status": prev_status,
+            "filled_qty": int(upd.get("filled_qty") or 0),
+            "vwap": upd.get("vwap"),
+            "reason_code": status or "status_changed",
+            "status_source": "broker_snapshot", "persisted": True,
+            "stage": "order",
+        }
+        if upd.get("reject_reason"):
+            data["reason_code"] = str(status or "rejected")
+        _observer_of(session).emit(
+            event_name, kind="fact",
+            level="warn" if event_name == "order.rejected" else "info",
+            order_id=int(order_id) if order_id is not None else None,
+            phase="order", data=data)
+
+
+def _emit_run_summary(session, payload: dict, *, started_mono: Optional[float] = None,
+                      mode: str = "loop") -> None:
+    try:
+        stats = _observer_of(session).stats()
+        duration_ms = (int((time.monotonic() - started_mono) * 1000)
+                       if started_mono is not None else 0)
+        if (stats.get("write_failed") or stats.get("rotation_failed")
+                or stats.get("serialize_failed")
+                or stats.get("dropped_queue_full")
+                or stats.get("dropped_cycle_budget")
+                or stats.get("dropped_fields")):
+            _observer_of(session).emit(
+                "log.anomaly", kind="fact", level="warn",
+                data={"write_failed": int(stats.get("write_failed") or 0),
+                      "rotation_failed": int(
+                          stats.get("rotation_failed") or 0),
+                      "serialize_failed": int(
+                          stats.get("serialize_failed") or 0),
+                      "queue_dropped": int(
+                          stats.get("dropped_queue_full") or 0),
+                      "dropped_cycle_budget": int(
+                          stats.get("dropped_cycle_budget") or 0),
+                      "dropped_fields": int(
+                          stats.get("dropped_fields") or 0),
+                      "reason_code": "log_write_or_drop",
+                      "status_source": "local_db"})
+        _observer_of(session).emit(
+            "run.summary", kind="control",
+            level="info" if payload.get("ok", True) else "warn",
+            data={
+                "ok": bool(payload.get("ok", True)),
+                "cycles": int(payload.get("cycles") or 0),
+                "duration_ms": int(duration_ms),
+                "order_status_counts": dict(
+                    payload.get("order_status_counts") or {}),
+                "reconciliation_ok": bool(payload.get("reconciliation_ok")),
+                "unresolved_count": len(payload.get("unresolved") or []),
+                "incomplete_count": len(payload.get("incomplete") or []),
+                "errors_count": len(payload.get("errors") or []),
+                "stopped": bool(payload.get("stopped")),
+                "control_lost": bool(payload.get("control_lost")),
+                "log_stats": {k: stats.get(k) for k in (
+                    "written", "dropped_queue_full", "dropped_cycle_budget",
+                    "serialize_failed", "dropped_fields", "write_failed",
+                    "rotation_failed", "retention_deleted",
+                    "retention_failed")},
+                "stage": mode,
+                "status_source": "local_db",
+                "persisted": bool(
+                    getattr(session, "lifecycle", None) is not None
+                    and not payload.get("lifecycle_finish_failed")),
+            })
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _sleep_interruptible(wait: float, sleep_fn, session, *,
@@ -320,6 +950,7 @@ def _refresh_and_view(session, broker, now_ms: int) -> tuple[Optional[dict], dic
             session.account_id, session.trade_day, broker, now_ms)
         session.last_snapshot = snapshot
         session.refresh_error = None
+        _consume_ledger_result(session, snapshot)
     except BrokerError as exc:
         if exc.code == "sidecar_exit":
             raise
@@ -383,6 +1014,7 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
     if not intents:
         return [], view
     results: list[dict] = []
+    created_ids: set[int] = set()
     day = session.trade_day
     account_id = session.account_id
     for intent in intents:
@@ -397,9 +1029,11 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
         # 先刷新券商/账本，再校验（慢 I/O 后重新取时钟）
         if broker is not None and not session.dry_run:
             try:
-                session.last_snapshot = ledger.refresh_broker_state(
+                snapshot = ledger.refresh_broker_state(
                     account_id, day, broker, int(now.timestamp() * 1000))
+                session.last_snapshot = snapshot
                 session.refresh_error = None
+                _consume_ledger_result(session, snapshot)
             except BrokerError as exc:
                 if exc.code == "sidecar_exit":
                     raise
@@ -433,6 +1067,13 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 "difference_reasons": sorted(set(
                     [skip] + list(intent.get("difference_reasons") or []))),
             })
+            _observer_of(session).emit(
+                "order.skipped", kind="intent", level="warn", phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "skipped", "local_skip_reason": skip,
+                      "block_reason": skip, "reason_code": skip,
+                      "status_source": "precheck", "persisted": False,
+                      "stage": "precheck"})
             continue
         if _stop_requested(session):
             break
@@ -453,6 +1094,7 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
             if existing is not None:
                 results.append(existing)
             continue
+        created_ids.add(int(order_id))
         raw_decision = {
             "decision": intent, "effective_qty": effective_qty,
             "requested_qty": intent.get("qty"),
@@ -469,6 +1111,14 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 order_id, status="skipped", local_skip_reason=skip,
                 raw_json={"decision": raw_decision})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.skipped", kind="fact", level="warn", order_id=order_id,
+                phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "skipped", "prev_status": "pending",
+                      "local_skip_reason": skip, "block_reason": skip,
+                      "reason_code": skip, "status_source": "local_db",
+                      "persisted": True, "stage": "precheck"})
             continue
         if intent.get("capped_by_broker_available"):
             raw_decision["capped_by_broker_available"] = True
@@ -481,6 +1131,16 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 order_id, status="skipped", local_skip_reason="stop_requested",
                 raw_json={"decision": raw_decision})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.skipped", kind="fact", level="warn", order_id=order_id,
+                phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "skipped", "prev_status": "pending",
+                      "local_skip_reason": "stop_requested",
+                      "block_reason": "stop_requested",
+                      "reason_code": "stop_requested",
+                      "status_source": "local_db", "persisted": True,
+                      "stage": "precheck"})
             break
         # 落库后的最后一次新鲜时钟/窗口/账户校验（慢 I/O 后不沿用旧时点）
         final_now = _now(session.clock_obj)
@@ -490,6 +1150,16 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 order_id, status="skipped", local_skip_reason="order_window_closed",
                 raw_json={"decision": raw_decision})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.skipped", kind="fact", level="warn", order_id=order_id,
+                phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "skipped", "prev_status": "pending",
+                      "local_skip_reason": "order_window_closed",
+                      "block_reason": "order_window_closed",
+                      "reason_code": "order_window_closed",
+                      "status_source": "local_db", "persisted": True,
+                      "stage": "precheck"})
             continue
         obs_at = int(intent.get("observed_at") or 0)
         if obs_at <= 0 or obs_at > final_ms + 1000 or (
@@ -498,6 +1168,16 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 order_id, status="skipped", local_skip_reason="stale_quote",
                 raw_json={"decision": raw_decision})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.skipped", kind="fact", level="warn", order_id=order_id,
+                phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "skipped", "prev_status": "pending",
+                      "local_skip_reason": "stale_quote",
+                      "block_reason": "stale_quote",
+                      "reason_code": "stale_quote",
+                      "status_source": "local_db", "persisted": True,
+                      "stage": "precheck"})
             continue
         storage.update_order(
             order_id, submitted_at=_iso_now(final_now), raw_json={"decision": raw_decision})
@@ -507,6 +1187,16 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 order_id, status="skipped", local_skip_reason="stop_requested",
                 raw_json={"decision": raw_decision})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.skipped", kind="fact", level="warn", order_id=order_id,
+                phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "skipped", "prev_status": "pending",
+                      "local_skip_reason": "stop_requested",
+                      "block_reason": "stop_requested",
+                      "reason_code": "stop_requested",
+                      "status_source": "local_db", "persisted": True,
+                      "stage": "precheck"})
             break
         sim_ok, sim_reason, _sim_source = broker_simulation_status(
             broker, account_id)
@@ -517,7 +1207,24 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 order_id, status="skipped", local_skip_reason=sim_reason,
                 raw_json={"decision": raw_decision})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.skipped", kind="fact", level="warn", order_id=order_id,
+                phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "skipped", "prev_status": "pending",
+                      "local_skip_reason": sim_reason,
+                      "block_reason": sim_reason, "reason_code": sim_reason,
+                      "status_source": "local_db", "persisted": True,
+                      "stage": "precheck"})
             continue
+        _observer_of(session).emit(
+            "order.submit_attempt", kind="intent", level="info",
+            order_id=order_id, phase="order",
+            data={"code": code, "side": side, "qty": qty,
+                  "status": "pending", "prev_status": "pending",
+                  "reason_code": "submit_attempt",
+                  "status_source": "local_db", "persisted": True,
+                  "stage": "submit"})
         try:
             sent = broker.order_volume(
                 symbol=symbol, volume=int(effective_qty), side=side,
@@ -542,6 +1249,14 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 detail={"order_id": order_id, "error": err_code,
                         "message": message})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.unknown", kind="fact", level="warn",
+                order_id=order_id, phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "unknown", "prev_status": "pending",
+                      "reason_code": str(err_code),
+                      "status_source": "local_db", "persisted": True,
+                      "stage": "submit"})
             if err_code == "sidecar_exit":
                 raise
             continue
@@ -556,6 +1271,14 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 code=code, permanent=False,
                 detail={"order_id": order_id, "error": "submit_empty_response"})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.unknown", kind="fact", level="warn",
+                order_id=order_id, phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "unknown", "prev_status": "pending",
+                      "reason_code": "empty_response",
+                      "status_source": "local_db", "persisted": True,
+                      "stage": "submit"})
             continue
         raw_receipt = sent[0] if sent else None
         order, problem, _permanent = ledger._normalize_validated_order(
@@ -592,6 +1315,14 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 detail={"order_id": order_id, "mismatch": mismatch,
                         "receipt": raw_receipt})
             results.append(storage.get_order(order_id))
+            _observer_of(session).emit(
+                "order.unknown", kind="fact", level="warn",
+                order_id=order_id, phase="order",
+                data={"code": code, "side": side, "qty": qty,
+                      "status": "unknown", "prev_status": "pending",
+                      "reason_code": str(mismatch or "invalid_receipt"),
+                      "status_source": "local_db", "persisted": True,
+                      "stage": "receipt"})
             continue
         local = storage.get_order(order_id)
         updates = ledger._monotonic_update(
@@ -605,13 +1336,33 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                       "broker_order": order["raw"]})
         if updates:
             storage.update_order(order_id, **updates)
+        receipt_status = str(order["status"])
+        receipt_event = ("order.rejected" if receipt_status == "rejected"
+                         else "order.sent")
+        receipt_data = {
+            "code": code, "side": side, "status": receipt_status,
+            "prev_status": str(local.get("status") or "pending"),
+            "filled_qty": int(order.get("filled_qty") or 0),
+            "vwap": order.get("filled_vwap"),
+            "reason_code": receipt_status,
+            "status_source": "broker_receipt", "persisted": True,
+            "stage": "receipt",
+        }
+        if order.get("reject_reason"):
+            receipt_data["reason_code"] = str(receipt_status or "rejected")
+        _observer_of(session).emit(
+            receipt_event, kind="fact",
+            level="warn" if receipt_event == "order.rejected" else "info",
+            order_id=order_id, phase="order", data=receipt_data)
         # 成交后立即刷新券商/账本（真实成交驱动账本）
         if broker is not None:
             try:
-                session.last_snapshot = ledger.refresh_broker_state(
+                snapshot = ledger.refresh_broker_state(
                     account_id, day, broker,
                     int(_now(session.clock_obj).timestamp() * 1000))
+                session.last_snapshot = snapshot
                 session.refresh_error = None
+                _consume_ledger_result(session, snapshot)
             except BrokerError as exc:
                 if exc.code == "sidecar_exit":
                     raise
@@ -623,6 +1374,15 @@ def _send_batch(session, broker, intents: list[dict], view: dict,
                 explicit_initial_cash=session.explicit_initial_cash)
             session.last_view = view
         results.append(storage.get_order(order_id))
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        oid = item.get("id")
+        if oid is None or int(oid) not in created_ids:
+            continue
+        if str(item.get("status") or "") == "skipped":
+            continue
+        session._run_order_ids.add(int(oid))
     return results, view
 
 
@@ -633,7 +1393,7 @@ class _Session:
                  strategy_cfg, runtime, resolver, data: LiveMarketData,
                  dry_run: bool, clock_obj, services, prep_fn, strategy_params,
                  selection, out, as_json, explicit_initial_cash=None,
-                 lifecycle=None):
+                 lifecycle=None, observer=None):
         self.account_cfg = cfg
         self.account_id = account_id
         self.cfg = strategy_cfg
@@ -679,6 +1439,33 @@ class _Session:
         self.local_strategy_id = ""
         self.strategy_params_hash = ""
         self.runtime_strategy_ref: dict = {}
+        self.observer = observer or observability.NullObserver()
+        self._tick_seq = 0
+        self._cycle_open = False
+        self._cycle_mono_ms: Optional[int] = None
+        self._cycle_wall_ms: Optional[int] = None
+        self._last_tick_error_len = 0
+        self._clock_ref: Optional[tuple[int, int]] = None
+        self._observer_closed = False
+        self._run_order_ids: set[int] = set()
+        self._run_fill_ids: set[int] = set()
+        self._run_filled_qty: float = 0.0
+        self._terminal_failure_recorded = False
+        self.progress: dict = {
+            "schema": 1, "run_id": "", "trade_date": "",
+            "started_at": _iso_now(_now(clock_obj)),
+            "loop_started_at": None, "tick_seq": 0,
+            "cycle_started_at": None, "cycle_started_mono_ms": None,
+            "stage": "starting", "stage_started_at": _iso_now(_now(clock_obj)),
+            "last_loop_at": None, "waiting": None,
+            "last_cycle_duration_ms": None,
+            "last_schedule_delay_ms": None, "last_success_at": None,
+            "last_error_at": None, "consecutive_failures": 0,
+            "error_total": 0, "recovery_count": 0,
+            "last_recovered_at": None, "last_error": None,
+            "by_error_code": {}, "clock_ok": True, "clock_skew_ms": 0,
+            "orders_submitted": 0, "fills_applied": 0, "filled_qty": 0,
+        }
 
 
 def _valid_iso_day(value: object) -> bool:
@@ -974,6 +1761,26 @@ def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
         except Exception as exc:  # noqa: BLE001
             session.degraded.append(f"prep_persist_error: {exc}")
     session.degraded.extend(result.get("degraded") or [])
+    prep_ok = bool(result.get("ok") and result.get("buy_allowed")
+                   and not result.get("cancelled"))
+    reason = str(result.get("reason") or (
+        "cancelled" if result.get("cancelled") else
+        ("ok" if prep_ok else "failed")))
+    _observer_of(session).emit(
+        "prep.done" if prep_ok else "prep.failed", kind="control",
+        level="info" if prep_ok else "warn", phase="prep",
+        data={"ok": bool(result.get("ok")),
+              "buy_allowed": bool(result.get("buy_allowed")),
+              "attempts": int(session.prep_attempts),
+              "auction_required": bool(result.get("auction_required")),
+              "factor_required": bool(result.get("factor_required")),
+              "auction_skipped": bool(result.get("auction_skipped")),
+              "factor_skipped": bool(result.get("factor_skipped")),
+              "degraded": list(result.get("degraded") or [])[:20],
+              "reason_code": reason,
+              "status": "ready" if prep_ok else "failed",
+              "stage": "prep", "status_source": "local_db",
+              "persisted": True})
     return True
 
 
@@ -998,11 +1805,35 @@ def _maybe_prep(session, now: datetime) -> dict:
         }
         session.prep = None
     if time_str < "09:25:00" or time_str >= "15:00:00":
+        _observer_of(session).emit(
+            "prep.waiting", kind="control", level="info", phase="prep",
+            data={"reason_code": "outside_window",
+                  "window": _session_window_label(time_str),
+                  "attempts": int(session.prep_attempts),
+                  "ok": False, "buy_allowed": False,
+                  "stage": "prep", "status_source": "local_db",
+                  "persisted": True})
         return _prep_status(session)
     if session.prep_attempts >= 3:
+        _observer_of(session).emit(
+            "prep.waiting", kind="control", level="info", phase="prep",
+            data={"reason_code": "attempts_exhausted",
+                  "window": _session_window_label(time_str),
+                  "attempts": int(session.prep_attempts),
+                  "ok": False, "buy_allowed": False,
+                  "stage": "prep", "status_source": "local_db",
+                  "persisted": True})
         return _prep_status(session)
     job = session.prep_job
     if job is not None and not job["done"].is_set():
+        _observer_of(session).emit(
+            "prep.waiting", kind="control", level="info", phase="prep",
+            data={"reason_code": "in_progress",
+                  "window": _session_window_label(time_str),
+                  "attempts": int(session.prep_attempts),
+                  "ok": False, "buy_allowed": False,
+                  "stage": "prep", "status_source": "local_db",
+                  "persisted": True})
         return _prep_status(session)
     if job is None and session.trade_day:
         session.prep_attempts += 1
@@ -1016,6 +1847,16 @@ def _maybe_prep(session, now: datetime) -> dict:
         job["thread"] = thread
         session.prep_job = job
         thread.start()
+        _observer_of(session).emit(
+            "prep.start", kind="control", level="info", phase="prep",
+            data={"attempts": int(session.prep_attempts),
+                  "window": _session_window_label(time_str),
+                  "reason_code": "started", "ok": True,
+                  "buy_allowed": False,
+                  "auction_required": None,
+                  "factor_required": None,
+                  "stage": "prep", "status_source": "local_db",
+                  "persisted": True})
     return _prep_status(session)
 
 
@@ -1378,6 +2219,11 @@ def _business_snapshot(session, *, view=None, prep_status=None,
 def _report_lifecycle(session, *, view=None, prep_status=None, calendar=None,
                       stop_requested: bool = False, phase: str = "",
                       time_str: str = "", result: Optional[dict] = None) -> dict:
+    if session._cycle_open and (isinstance(result, dict)
+                                or isinstance(session.last_result, dict)):
+        _session_finalize_cycle(
+            session, result if isinstance(result, dict)
+            else session.last_result)
     business = _business_snapshot(
         session, view=view, prep_status=prep_status, calendar=calendar,
         stop_requested=stop_requested, phase=phase, time_str=time_str,
@@ -1390,6 +2236,10 @@ def _report_lifecycle(session, *, view=None, prep_status=None, calendar=None,
         except Exception:  # noqa: BLE001
             pass
     session.last_business = business
+    if isinstance(result, dict):
+        _emit_market_event(session, result, business)
+        _emit_decision_events(session, result)
+        _emit_reconcile_event(session, result, business)
     lc = session.lifecycle
     if lc is None or session.dry_run:
         return business
@@ -1401,6 +2251,8 @@ def _report_lifecycle(session, *, view=None, prep_status=None, calendar=None,
             sell_allowed=business["sell_allowed"],
             local_strategy_id=session.local_strategy_id,
             strategy_params_hash=session.strategy_params_hash,
+            progress=_progress_snapshot(session),
+            observability=_observer_of(session).stats(),
         )
     except Exception:  # noqa: BLE001
         pass
@@ -1571,8 +2423,10 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
         session.prep_persisted = False
         session.incomplete_reasons = []
         session.tick_errors = []
+        session._last_tick_error_len = 0
     if session.dry_run:
         session.trade_day = day
+    _session_set_stage(session, "calendar", now)
     calendar = resolve_trading_day(session.data, day, broker=broker, now=now)
     session.calendar_status = calendar
     time_str = now.strftime("%H:%M:%S")
@@ -1626,6 +2480,7 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                           result=result)
         return result
     # 1) 前置（后台非阻塞启动/收取；失败不阻断卖出）
+    _session_set_stage(session, "prep", now)
     prep_status = _maybe_prep(session, now)
     result["prep"] = _prep_summary(prep_status)
     if prep_status.get("degraded"):
@@ -1638,6 +2493,7 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
     result["phase"] = session_phase(now)
     # 2) 收盘最终刷新/审计
     if time_str >= "15:00:00":
+        _session_set_stage(session, "final", now)
         final_result = _final_tick_payload(session, broker, now)
         final_result["prep"] = result["prep"]
         final_result["trading_day"] = result.get("trading_day")
@@ -1651,6 +2507,7 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                           result=final_result)
         return final_result
     # 3) 券商刷新/启动恢复
+    _session_set_stage(session, "reconcile", now)
     snapshot, view = _refresh_and_view(session, broker, now_ms)
     account_ok = (not session.refresh_error
                   and bool((view or {}).get("broker_confirmed"))
@@ -1685,23 +2542,64 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
             result["diagnostics"].append(
                 "prior_day_audit_skipped_account_unverified")
     result["recovered"] = list(recovered_now)
+    for item in recovered_now:
+        if not isinstance(item, dict):
+            continue
+        order_id = item.get("id")
+        status = str(item.get("status") or "")
+        _observer_of(session).emit(
+            "recovery.startup", kind="applied", level="info",
+            order_id=int(order_id) if order_id is not None else None,
+            phase="recovery",
+            data={"local_order_id": order_id, "status": status,
+                  "status_before": "pending", "status_after": status,
+                  "action": ("recovered_to_unknown" if status == "unknown"
+                             else "skipped_not_submitted"),
+                  "reason_code": status or "recovered", "source": "startup",
+                  "status_source": "ledger_tx", "persisted": True,
+                  "stage": "recovery"})
+    prior_items = result.get("prior_day_unresolved") or []
+    if prior_items:
+        _observer_of(session).emit(
+            "recovery.audited", kind="fact", level="warn", phase="recovery",
+            data={"event_count": len(prior_items),
+                  "codes": [str(p.get("code") or "")
+                            for p in prior_items[:20]
+                            if isinstance(p, dict)],
+                  "reason_code": "prior_day_unresolved",
+                  "source": "startup_prior_day",
+                  "status_source": "local_db", "persisted": True,
+                  "stage": "recovery"})
     now = _now(session.clock_obj)
     time_str = now.strftime("%H:%M:%S")
     now_ms = int(now.timestamp() * 1000)
     result["time"] = time_str
     result["as_of"] = now_ms
     if time_str >= "15:00:00":
+        _session_set_stage(session, "final", now)
         final_result = _final_tick_payload(session, broker, now)
         final_result["prep"] = result["prep"]
+        final_result["trading_day"] = result.get("trading_day")
         final_result["diagnostics"] = sorted(set(
             (final_result.get("diagnostics") or [])
             + (result.get("diagnostics") or [])))
+        _report_lifecycle(session, view=session.last_view,
+                          prep_status=prep_status, calendar=calendar,
+                          stop_requested=_stop_requested(session),
+                          phase="closed",
+                          time_str=final_result.get("time") or "",
+                          result=final_result)
         return final_result
     # 4) 每分钟卖出（独立于买入/前置）
     if _stop_requested(session):
         result["stopped"] = True
         session.last_result = result
+        _report_lifecycle(session, view=view, prep_status=prep_status,
+                          calendar=calendar, stop_requested=True,
+                          phase=result.get("phase") or "",
+                          time_str=result.get("time") or "", result=result)
         return result
+    _session_set_stage(session, "sell", now)
     sell_intents: list[dict] = []
     has_sell_intent = False
     if _can_eval_sell(time_str):
@@ -1775,6 +2673,7 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
             result["diagnostics"].append(
                 f"post_1457_peak_track_error: {type(exc).__name__}: {exc}")
     # 5) 买入阶段（后台 prep 结果收取 + 有效窗口内新鲜重验 + 实际发送）
+    _session_set_stage(session, "buy", now)
     _poll_prep_job(session, wait_timeout=0.05)
     if _stop_requested(session):
         result["stopped"] = True
@@ -1912,6 +2811,7 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
             if result.get("buy_status") is not None:
                 result["buy_status"]["block_reason"] = buy_reason
     # 6) 最终对账/输出状态（从数据库重读真实委托/成交）
+    _session_set_stage(session, "reconcile", now)
     if session.last_view is not None:
         view = session.last_view
     result["reconciliation"] = list((view.get("reconciliation") or {}).get("diffs") or [])
@@ -2174,7 +3074,8 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                   clock_obj=None,
                   max_iterations: int | None = None,
                   data=None, prep_fn=None, broker_factory=None,
-                  lifecycle=None, account_config=None) -> dict:
+                  lifecycle=None, account_config=None,
+                  observer=None, observer_factory=None) -> dict:
     """sim-trade 用例入口（run / --once / dry-run 共用同一 tick 策略门禁）。"""
     if int(poll_seconds) < 5:
         raise ValueError("--poll-seconds 不能小于 5")
@@ -2204,7 +3105,7 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
         clock_obj=clock_obj, services=services, prep_fn=prep_fn,
         strategy_params=strategy_params, selection=selection, out=out,
         as_json=as_json, explicit_initial_cash=explicit_initial_cash,
-        lifecycle=lifecycle)
+        lifecycle=lifecycle, observer=observer if not dry_run else None)
     errors: list[dict] = []
     session.once = bool(once)
     session_identity = strategy_identity(selection, strategy_params)
@@ -2231,6 +3132,32 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
             raise ValueError(
                 f"{day} 交易日历尚未确认（等待交易日确认），未下单")
         session.calendar_status = cal
+        started_mono = time.monotonic()
+        if not dry_run and not getattr(_observer_of(session), "enabled", False):
+            run_id = "once-" + secrets.token_hex(6)
+            obs = None
+            if observer_factory is not None:
+                try:
+                    obs = observer_factory(
+                        account_id=account_id, run_id=run_id,
+                        trade_date=day, source="once")
+                except Exception:  # noqa: BLE001
+                    obs = None
+            if obs is None:
+                token = str(getattr(cfg_acc, "token", "") or "")
+                obs = observability.open_observer(
+                    account_id=account_id, run_id=run_id, trade_date=day,
+                    source="once", secret_values=[token] if token else (),
+                    clock_obj=clock_obj,
+                    lease_probe=lambda rid: lifecycle.lease_busy(account_id, rid),
+                    current_run_id=run_id)
+            _attach_session_observer(session, obs, run_id=run_id,
+                                     trade_date=day)
+        if not dry_run:
+            _observer_of(session).emit(
+                "run.starting", kind="control", level="info",
+                data={"stage": "once", "owner_kind": "once",
+                      "persisted": False, "status_source": "local"})
         broker = None
         lock = _lock_for(account_id) if not dry_run else _NullLock()
         try:
@@ -2238,6 +3165,17 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                 if not dry_run:
                     broker = broker_factory()
                     broker.connect()
+                    _observer_of(session).emit(
+                        "run.ready", kind="control", level="info",
+                        data={"stage": "starting", "owner_kind": "once",
+                              "ok": True, "persisted": False,
+                              "status_source": "local"})
+                slot = now.replace(second=0, microsecond=0)
+                slot_ms = int(slot.timestamp() * 1000)
+                now_ms = int(now.timestamp() * 1000)
+                _session_begin_cycle(
+                    session, now, slot_ts_ms=slot_ms,
+                    schedule_delay_ms=max(0, now_ms - slot_ms))
                 try:
                     result = _execute_tick(session, broker, now,
                                            final=time_str >= "15:00:00")
@@ -2250,28 +3188,43 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                         broker.close()
                     if callable(close_resolver):
                         close_resolver()
+            payload = {**final_summary, "tick": result,
+                       "bar_ts": result.get("as_of")}
+            if result.get("final"):
+                payload["final"] = True
+                payload["positions"] = result.get("positions")
+                payload["cash"] = result.get("cash")
+                payload["unresolved"] = result.get("unresolved") or payload.get("unresolved")
+                payload["closed_unresolved"] = result.get("closed_unresolved") or payload.get(
+                    "closed_unresolved")
+            payload["observability"] = _observer_of(session).stats()
+            _emit_run_summary(session, payload, started_mono=started_mono,
+                              mode="once")
+            if as_json:
+                out(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            else:
+                if dry_run:
+                    out("  [dry-run] 隔离预演：不连接券商/不发单/不写信号或交易数据")
+                _print_cycle(result, session, out)
+                counts = payload.get("order_status_counts") or {}
+                detail = "、".join(
+                    f"{_STATUS_LABEL.get(k, k)}={v}" for k, v in counts.items()) or "无"
+                out(f"【模拟交易摘要 · {day}】委托 {payload.get('order_count', 0)}"
+                    f"（{detail}）｜对账{'通过' if payload.get('reconciliation_ok') else '存在未解决项'}")
+            return payload
+        except BaseException as exc:
+            _observer_of(session).emit(
+                "run.exit", kind="control", level="error",
+                data={"outcome": "failed", "error_code": "once_error",
+                      "message": _safe_observer_text(
+                          session, f"{type(exc).__name__}: {exc}"),
+                      "stage": "once", "persisted": False,
+                      "status_source": "local"})
+            raise
         finally:
             _close_prep_job(session)
-        payload = {**final_summary, "tick": result, "bar_ts": result.get("as_of")}
-        if result.get("final"):
-            payload["final"] = True
-            payload["positions"] = result.get("positions")
-            payload["cash"] = result.get("cash")
-            payload["unresolved"] = result.get("unresolved") or payload.get("unresolved")
-            payload["closed_unresolved"] = result.get("closed_unresolved") or payload.get(
-                "closed_unresolved")
-        if as_json:
-            out(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-        else:
-            if dry_run:
-                out("  [dry-run] 隔离预演：不连接券商/不发单/不写信号或交易数据")
-            _print_cycle(result, session, out)
-            counts = payload.get("order_status_counts") or {}
-            detail = "、".join(
-                f"{_STATUS_LABEL.get(k, k)}={v}" for k, v in counts.items()) or "无"
-            out(f"【模拟交易摘要 · {day}】委托 {payload.get('order_count', 0)}"
-                f"（{detail}）｜对账{'通过' if payload.get('reconciliation_ok') else '存在未解决项'}")
-        return payload
+            _observer_of(session).flush(0.2)
+            _observer_of(session).close(0.3)
 
     # 常驻循环
     sleep_fn_used = sleep_fn
@@ -2294,11 +3247,20 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
     lifecycle_finish_failed = False
     lifecycle_finish_error = ""
     run_exc = None
+    loop_start_mono: Optional[float] = None
+    stop_event_emitted = False
 
     def _observe_stop() -> bool:
-        nonlocal stopped_by_user, control_lost
+        nonlocal stopped_by_user, control_lost, stop_event_emitted
         if _stop_requested(session):
             stopped_by_user = True
+            if not stop_event_emitted:
+                stop_event_emitted = True
+                _observer_of(session).emit(
+                    "stop.requested", kind="control", level="info",
+                    data={"reason_code": "stop_requested",
+                          "stage": str(session.progress.get("stage") or ""),
+                          "status_source": "local_db", "persisted": True})
             if lifecycle_obj is not None and getattr(
                     lifecycle_obj, "control_lost_reason", ""):
                 control_lost = True
@@ -2322,6 +3284,43 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                         secret_token=str(getattr(cfg_acc, "token", "") or ""),
                         account_config=cfg_acc)
                     session.lifecycle = lifecycle_obj
+                if not dry_run and not getattr(_observer_of(session), "enabled", False):
+                    if lifecycle_obj is not None:
+                        run_id = str(lifecycle_obj.run_id)
+                        owner_kind = str(getattr(
+                            lifecycle_obj, "owner_kind", "foreground"))
+                        source = ("worker" if owner_kind == "managed"
+                                  else "foreground")
+                        obs = None
+                        if observer_factory is not None:
+                            try:
+                                obs = observer_factory(
+                                    account_id=account_id, run_id=run_id,
+                                    trade_date=start_day, source=source)
+                            except Exception:  # noqa: BLE001
+                                obs = None
+                        if obs is None:
+                            token = str(getattr(cfg_acc, "token", "") or "")
+                            obs = observability.open_observer(
+                                account_id=account_id, run_id=run_id,
+                                trade_date=start_day, source=source,
+                                secret_values=[token] if token else (),
+                                clock_obj=clock_obj,
+                                lease_probe=lambda rid: lifecycle.lease_busy(
+                                    account_id, rid),
+                                current_run_id=run_id)
+                        _attach_session_observer(
+                            session, obs, run_id=run_id,
+                            trade_date=start_day)
+                if not dry_run:
+                    _observer_of(session).emit(
+                        "run.starting", kind="control", level="info",
+                        data={"stage": "starting",
+                              "owner_kind": str(getattr(
+                                  lifecycle_obj, "owner_kind", "once")),
+                              "persisted": bool(lifecycle_obj is not None),
+                              "status_source": ("local_db" if lifecycle_obj
+                                               else "local")})
                 if lifecycle_obj is not None and _observe_stop():
                     pass
                 elif not dry_run:
@@ -2334,6 +3333,8 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                             session.last_snapshot = ledger.refresh_broker_state(
                                 account_id, start_day, broker,
                                 int(start_now.timestamp() * 1000))
+                            _consume_ledger_result(
+                                session, session.last_snapshot)
                         except BrokerError as exc:
                             if exc.code == "sidecar_exit":
                                 raise
@@ -2375,6 +3376,18 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                                                and not session.refresh_error),
                                     strategy_id=session.local_strategy_id,
                                     runtime_strategy_ref=session.runtime_strategy_ref)
+                                if marked:
+                                    _observer_of(session).emit(
+                                        "run.ready", kind="control",
+                                        level="info" if identity_ok and simulation_ok
+                                        else "warn",
+                                        data={"stage": "starting",
+                                              "owner_kind": str(getattr(
+                                                  lifecycle_obj, "owner_kind",
+                                                  "managed")),
+                                              "ok": bool(identity_ok and simulation_ok),
+                                              "persisted": True,
+                                              "status_source": "local_db"})
                                 if not marked:
                                     if _observe_stop():
                                         pass
@@ -2390,6 +3403,7 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                                 int(start_now.timestamp() * 1000),
                                 broker_error=session.refresh_error,
                                 explicit_initial_cash=session.explicit_initial_cash)
+                        session.progress["loop_started_at"] = _iso_now(start_now)
                         _report_lifecycle(
                             session, view=session.last_view,
                             calendar=calendar_now,
@@ -2397,6 +3411,13 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                             phase=session_phase(start_now),
                             time_str=start_now.strftime("%H:%M:%S"))
                 if not stopped_by_user and not control_lost:
+                    loop_start_mono = time.monotonic()
+                    _observer_of(session).emit(
+                        "loop.start", kind="control", level="info",
+                        data={"stage": "loop",
+                              "started_at": _iso_now(start_now),
+                              "status_source": "local_db",
+                              "persisted": bool(lifecycle_obj is not None)})
                     iterations = 0
                     while True:
                         if _observe_stop():
@@ -2408,8 +3429,22 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                         time_str = now.strftime("%H:%M:%S")
                         if time_str >= "15:06:00":
                             if not session.final_done and not dry_run:
+                                slot_dt = now.replace(second=0, microsecond=0)
+                                slot_ms = int(slot_dt.timestamp() * 1000)
+                                _session_begin_cycle(
+                                    session, now, slot_ts_ms=slot_ms,
+                                    schedule_delay_ms=max(
+                                        0, int(now.timestamp() * 1000) - slot_ms))
+                                _session_set_stage(session, "final", now)
                                 final_res = _final_tick_payload(
                                     session, broker, now, force=True)
+                                _report_lifecycle(
+                                    session, view=session.last_view,
+                                    calendar=session.calendar_status,
+                                    stop_requested=_stop_requested(session),
+                                    phase="closed",
+                                    time_str=final_res.get("time") or "",
+                                    result=final_res)
                                 if as_json:
                                     _emit_json_line(out, {"type": "cycle", **final_res})
                                 else:
@@ -2422,31 +3457,54 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                             if poll_seconds:
                                 wait = min(wait, float(poll_seconds))
                             before = _now(clock_obj)
+                            wait_start_mono = time.monotonic()
                             _sleep_interruptible(
                                 wait, sleep_fn_used, session,
                                 custom_sleep=custom_sleep)
-                            if _observe_stop():
+                            wait_ms = max(0, int(
+                                (time.monotonic() - wait_start_mono) * 1000))
+                            stopped_wait = _observe_stop()
+                            _observer_of(session).emit(
+                                "schedule.wait", kind="control", level="info",
+                                data={"wait_ms": wait_ms,
+                                      "stop_interrupted": stopped_wait,
+                                      "reason_code": "slot_sleep",
+                                      "stage": "sleep"})
+                            if stopped_wait:
                                 break
                             after = _now(clock_obj)
                             if after <= before:
+                                _record_clock_backwards(session, before, after)
                                 break
                             continue
                         final = time_str >= "15:00:00"
+                        slot_ms = int(slot.timestamp() * 1000)
+                        now_ms = int(now.timestamp() * 1000)
+                        _session_begin_cycle(
+                            session, now, slot_ts_ms=slot_ms,
+                            schedule_delay_ms=max(0, now_ms - slot_ms))
                         try:
                             result = _execute_tick(session, broker, now, final=final)
                         except BrokerError as exc:
                             if exc.code == "sidecar_exit":
                                 raise
+                            safe_error = _safe_runtime_error(exc, session)
                             errors.append({"time": time_str,
-                                           "error": _safe_runtime_error(exc, session)})
+                                           "code": str(getattr(exc, "code", "")),
+                                           "error": safe_error})
                             result = {"type": "tick", "time": time_str,
                                       "trade_date": day, "as_of": int(
                                           now.timestamp() * 1000),
                                       "phase": session_phase(now),
-                                      "diagnostics": [_safe_runtime_error(exc, session)],
-                                      "errors": [{"error": _safe_runtime_error(exc, session)}],
+                                      "diagnostics": [safe_error],
+                                      "errors": [{
+                                          "code": str(getattr(exc, "code", "")),
+                                          "error": safe_error}],
                                       "orders": [], "planned_orders": [],
                                       "buys": [], "sells": [], "reconciliation": []}
+                            session.last_result = result
+                            _session_finalize_cycle(session, result)
+                            _persist_progress_only(session)
                         iterations += 1
                         last_slot = slot
                         if as_json:
@@ -2476,13 +3534,24 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                         if poll_seconds and wait > float(poll_seconds):
                             wait = float(poll_seconds)
                         before = fresh
+                        wait_start_mono = time.monotonic()
                         _sleep_interruptible(
                             wait, sleep_fn_used, session,
                             custom_sleep=custom_sleep)
-                        if _observe_stop():
+                        wait_ms = max(0, int(
+                            (time.monotonic() - wait_start_mono) * 1000))
+                        stopped_wait = _observe_stop()
+                        _observer_of(session).emit(
+                            "schedule.wait", kind="control", level="info",
+                            data={"wait_ms": wait_ms,
+                                  "stop_interrupted": stopped_wait,
+                                  "reason_code": "slot_sleep",
+                                  "stage": "sleep"})
+                        if stopped_wait:
                             break
                         after = _now(clock_obj)
                         if after <= before:
+                            _record_clock_backwards(session, before, after)
                             break
                 if lifecycle_obj is not None and getattr(
                         lifecycle_obj, "control_lost_reason", ""):
@@ -2527,6 +3596,18 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
             except BaseException as exc:  # noqa: BLE001
                 run_exc = exc
 
+            failure_counted = False
+            if session._cycle_open:
+                failure_code = (type(run_exc).__name__
+                                if run_exc is not None else "cleanup_error")
+                try:
+                    _session_finalize_cycle(
+                        session, {"errors": [{"code": failure_code}],
+                                  "phase": session.progress.get("stage") or "exit"})
+                except Exception:  # noqa: BLE001
+                    pass
+                failure_counted = True
+
             # 先关闭所有资源，再发布终态；整个清理与终态发布均在账户锁内
             cleanup_errors: list[Exception] = []
             try:
@@ -2552,10 +3633,25 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                 if run_exc is None:
                     run_exc = cleanup_errors[0]
 
+            if lifecycle_obj is not None and lifecycle_obj.control_lost_reason:
+                control_lost = True
+            terminal_failure_code = ""
+            if not failure_counted:
+                if run_exc is not None:
+                    terminal_failure_code = type(run_exc).__name__
+                elif cleanup_errors:
+                    terminal_failure_code = "cleanup_error"
+                elif control_lost:
+                    terminal_failure_code = "lifecycle_control_lost"
+            if terminal_failure_code and not session._terminal_failure_recorded:
+                _record_terminal_failure(session, terminal_failure_code,
+                                         phase="exit")
+                _persist_progress_only(session)
             if lifecycle_obj is not None:
+                final_state = "completed"
+                final_error = ""
+                finish_ok = False
                 try:
-                    if lifecycle_obj.control_lost_reason:
-                        control_lost = True
                     if run_exc is not None:
                         final_state = "failed"
                         final_error = _safe_runtime_error(run_exc, session)
@@ -2573,6 +3669,8 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                     else:
                         final_state = "completed"
                         final_error = ""
+                    # 确保清理失败/终态前的 progress 已持久化（不改变控制语义）
+                    _persist_progress_only(session)
                     finish_ok = lifecycle_obj.finish(final_state, final_error)
                 except Exception as exc:  # noqa: BLE001
                     finish_ok = False
@@ -2587,6 +3685,60 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                             "time": _now(clock_obj).strftime("%H:%M:%S"),
                             "error": f"lease_release_error: {_safe_runtime_error(exc, session)}",
                         })
+                loop_duration_ms = (max(0, int((time.monotonic() - loop_start_mono)
+                                              * 1000))
+                                    if loop_start_mono is not None else 0)
+                outcome = final_state if finish_ok else "finalize_failed"
+                _observer_of(session).emit(
+                    "loop.end", kind="control",
+                    level="error" if (final_state == "failed" or not finish_ok)
+                    else "info",
+                    data={"duration_ms": loop_duration_ms,
+                          "outcome": outcome,
+                          "cleanup_ok": not cleanup_errors,
+                          "control_lost": bool(control_lost),
+                          "error_code": ("run_failed" if final_state == "failed"
+                                         and finish_ok else
+                                         ("" if finish_ok
+                                          else "lifecycle_finish_failed")),
+                          "stage": "cleanup", "status_source": "local_db",
+                          "persisted": bool(finish_ok)})
+                if finish_ok and final_state == "failed":
+                    _observer_of(session).emit(
+                        "run.exit", kind="control", level="error",
+                        data={"outcome": "failed", "error_code": "run_failed",
+                              "message": "run_failed",
+                              "cleanup_ok": not cleanup_errors,
+                              "control_lost": bool(control_lost),
+                              "stage": "exit", "status_source": "local_db",
+                              "persisted": True})
+                    session._terminal_exit_emitted = True
+                elif finish_ok and final_state == "stopped":
+                    _observer_of(session).emit(
+                        "run.stopped", kind="control", level="info",
+                        data={"outcome": "stopped", "cleanup_ok": not cleanup_errors,
+                              "control_lost": False, "stage": "exit",
+                              "status_source": "local_db", "persisted": True})
+                    session._terminal_exit_emitted = True
+                elif finish_ok:
+                    _observer_of(session).emit(
+                        "run.completed", kind="control", level="info",
+                        data={"outcome": "completed",
+                              "cleanup_ok": not cleanup_errors,
+                              "control_lost": False, "stage": "exit",
+                              "status_source": "local_db", "persisted": True})
+                    session._terminal_exit_emitted = True
+                else:
+                    _observer_of(session).emit(
+                        "run.exit", kind="control", level="error",
+                        data={"outcome": "finalize_failed",
+                              "error_code": "lifecycle_finish_failed",
+                              "message": "lifecycle_finish_failed",
+                              "cleanup_ok": not cleanup_errors,
+                              "control_lost": bool(control_lost),
+                              "stage": "exit", "status_source": "local_db",
+                              "persisted": False})
+                    session._terminal_exit_emitted = True
                 if not finish_ok:
                     lifecycle_finish_failed = True
                     if not lifecycle_finish_error:
@@ -2597,9 +3749,29 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                         "time": _now(clock_obj).strftime("%H:%M:%S"),
                         "error": f"lifecycle_finish_failed: {lifecycle_finish_error}",
                     })
+                    if not session._terminal_failure_recorded:
+                        _record_terminal_failure(
+                            session, "lifecycle_finish_failed", phase="exit")
+                        _persist_progress_only(session)
             if run_exc is not None:
                 raise run_exc
-    except BaseException:
+    except BaseException as exc:
+        if not getattr(session, "_observer_closed", False):
+            try:
+                if not getattr(session, "_terminal_exit_emitted", False):
+                    _observer_of(session).emit(
+                        "run.exit", kind="control", level="error",
+                        data={"outcome": "failed",
+                              "error_code": "run_exception",
+                              "message": "run_exception",
+                              "stage": "exit", "status_source": "local_db",
+                              "persisted": False})
+                _observer_of(session).flush(0.2)
+                _observer_of(session).close(0.3)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                session._observer_closed = True
         raise
     payload = _summary_payload(session, start_day, "loop", errors=errors)
     if stopped_by_user and not control_lost:
@@ -2609,6 +3781,9 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
     if lifecycle_finish_failed:
         payload["lifecycle_finish_failed"] = True
         payload["ok"] = False
+    payload["observability"] = _observer_of(session).stats()
+    _emit_run_summary(session, payload, started_mono=loop_start_mono,
+                      mode="loop")
     if as_json:
         _emit_json_line(out, {"type": "summary", **payload})
     else:
@@ -2634,6 +3809,9 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
             out(f"  ⛔ 未解决 {item.get('code')}: {item.get('reason')}")
         for err in payload.get("errors") or []:
             out(f"  ❌ 错误 {err}")
+    _observer_of(session).flush(0.2)
+    _observer_of(session).close(0.3)
+    session._observer_closed = True
     return payload
 
 

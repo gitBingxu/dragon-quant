@@ -572,20 +572,31 @@ class TestTdxFiveMinuteForHistoricalWindow(unittest.TestCase):
 
     def test_historical_count_scales_with_age_but_stays_bounded(self):
         provider = self._provider(_FakeMacClient(_FakeDataFrame([])))
+        tz = timezone(timedelta(hours=8))
+        now = datetime(2026, 12, 27, 12, 0, tzinfo=tz)
+        half_year = datetime(2026, 6, 23, 9, 30, tzinfo=tz)
+        old_target = datetime(2025, 1, 10, 9, 30, tzinfo=tz)
         with patch("dragon_quant.infra.provider.tdx._import_easytdx",
                    return_value=_fake_et()), \
-                patch.object(TdxProvider, "_get_client",
-                             return_value=provider._client):
+                patch("dragon_quant.infra.provider.tdx.clock.now", return_value=now):
             provider.get_5min_kline_for("600000", self.TARGET)
-        recent = provider._client.calls[-1]["count"]
-        old_target = int(datetime(2025, 1, 10, 9, 30,
-                                  tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
-        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
-                   return_value=_fake_et()):
-            provider.get_5min_kline_for("600000", old_target)
-        old = provider._client.calls[-1]["count"]
-        self.assertGreater(old, recent)          # 目标越老请求越多
-        self.assertLessEqual(old, 4800)          # 但有界，绝不无界分页
+            recent = provider._client.calls[-1]["count"]
+            provider.get_5min_kline_for("600000", int(half_year.timestamp() * 1000))
+            half_year_count = provider._client.calls[-1]["count"]
+            provider.get_5min_kline_for("600000", int(old_target.timestamp() * 1000))
+            old = provider._client.calls[-1]["count"]
+
+            # 命名账户缓存使用全量历史接口，普通行情使用时点窗口接口。
+            history = provider.get_5min_history("600000", earliest_day="2026-06-23")
+            deep_history = provider.get_5min_history("600000", earliest_day="2025-01-10")
+
+        self.assertLess(recent, 4800)
+        self.assertGreater(half_year_count, 4800)
+        self.assertLess(half_year_count, 12000)
+        self.assertEqual(old, 12000)  # 仍然有界
+        self.assertEqual(history.requested_count, half_year_count)
+        self.assertEqual(deep_history.requested_count, 12000)
+        self.assertEqual(history.status, "empty")  # 缺失响应仍诚实标记
 
     def test_missing_target_day_returns_empty_instead_of_recent_bars(self):
         """历史深度不足时必须诚实返回 []：绝不用最近 bar 重贴时间戳冒充。"""

@@ -68,6 +68,30 @@ def _to_fixed(value: float, digits: int = 2) -> str:
     return f"{value:.{digits}f}"
 
 
+def run_quality_warning(run_meta: Any) -> Optional[str]:
+    """Explain degraded execution quality using only recorded coverage counts."""
+    meta = _dict(run_meta)
+    quality = meta.get("data_quality")
+    if not quality or quality in ("ok", "strict_5min"):
+        return None
+    fallback_days = meta.get("fallback_days")
+    total_days = meta.get("total_days")
+    has_count = type(fallback_days) is int and fallback_days > 0
+    if quality == "mixed":
+        detail = "部分交易日使用日 K 兜底撮合"
+        if has_count:
+            detail = f"{fallback_days} 个交易日使用日 K 兜底撮合"
+            if type(total_days) is int and total_days >= fallback_days:
+                detail += f"（占统计天数 {fallback_days / total_days:.1%}）"
+        return detail + "，回测收益可能受影响"
+    if quality == "daily_fallback":
+        detail = "行情采用日 K 兜底撮合"
+        if has_count:
+            detail += f"（{fallback_days} 个交易日）"
+        return detail + "，回测收益为近似结果"
+    return f"run_meta.data_quality={quality}；收益口径可能降级"
+
+
 # ─── 月度收益 / 回撤 / 基准 ────────────────────────────────────────────────
 
 
@@ -1494,6 +1518,9 @@ def build_account_analysis_bundle(
     if corrupt_count:
         warning_list.append(
             f"corrupt_json_fields={corrupt_count}：损坏字段按默认值降级，结果不宣称完整")
+    quality_warning = run_quality_warning(run_out.get("run_meta"))
+    if quality_warning:
+        warning_list.append(quality_warning)
     metrics_run = dict(run_out)
     metrics_run["id"] = run_out.get("id")
     summary = evaluation.metrics_from_rows(
@@ -1650,7 +1677,6 @@ def build_account_analysis_bundle(
                     or events_public)
     degraded = bool(
         warning_list or corrupt_count or max_rows_exceeded
-        or (run_data_quality and run_data_quality != "ok")
         or compare_incomplete or compare_corrupt_count or compare_truncated
     )
     data_quality = "degraded" if degraded else ("ok" if has_rows else "empty")

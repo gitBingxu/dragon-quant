@@ -74,6 +74,7 @@ def _run_not_found(run_id: int, reason: str | None = None) -> dict:
 
 def account_summary(run_id: int) -> dict:
     from dragon_quant.review_account import evaluation, research_reads
+    from .account_analysis import run_quality_warning
 
     run, reason, read_warnings = _load_run(run_id)
     if run is None:
@@ -91,9 +92,9 @@ def account_summary(run_id: int) -> dict:
         warnings.append(
             "corrupt_json_fields=" + ",".join(run["_corrupt"])
             + "：相关字段按默认值展示，账户摘要不宣称完整")
-    quality = (run.get("run_meta") or {}).get("data_quality")
-    if quality and quality != "ok":
-        warnings.append(f"run_meta.data_quality={quality}；收益口径可能降级")
+    quality_warning = run_quality_warning(run.get("run_meta"))
+    if quality_warning:
+        warnings.append(quality_warning)
     if not run.get("start_state_recorded") and run.get("base_run_id"):
         warnings.append("增量批次缺少可验证期初状态记录；不可复现性由原始批次承担")
     if ledger_truncated:
@@ -128,7 +129,7 @@ def account_summary(run_id: int) -> dict:
         warnings=warnings,
         meta={
             "data_quality": ("degraded" if (read_warnings or run.get("_corrupt")
-                                            or ledger_truncated)
+                                            or ledger_truncated or quality_warning)
                              else ("ok" if snapshots or trades or positions
                                    else "empty")),
             "ledger_truncated": ledger_truncated,
@@ -351,9 +352,6 @@ def account_analysis(
             "corrupt_json_fields=" + ",".join(
                 str(item) for item in (run_raw.get("_corrupt") or []))
             + "：相关字段按默认值展示，分析不宣称完整")
-    quality = (run_raw.get("run_meta") or {}).get("data_quality")
-    if quality and quality != "ok":
-        warnings.append(f"run_meta.data_quality={quality}；收益口径可能降级")
     data = build_account_analysis_bundle(
         run=run_raw,
         snapshots=current.get("snapshots") or [],

@@ -135,8 +135,9 @@ _FQ_BY_TYPE = {"normal": "NONE", "before": "QFQ", "after": "HFQ"}
 # 5 分钟 bar 的毫秒跨度（bar 时间对齐与窗口计算共用）
 _BAR_5MIN_MS = 300_000
 
-# 5 分钟历史单次最多请求根数：约 100 个交易日，防止无界分页/无界回溯
-_MAX_5MIN_BARS = 4800
+# 5 分钟历史单次最多请求根数：约 250 个交易日，防止无界分页/无界回溯。
+# 2026-12-27 实测 TDX 返回 12000 根完整历史；仍按目标日期计算实际请求量。
+_MAX_5MIN_BARS = 12000
 
 # 板块维度 → easy_tdx.BoardType 属性名（运行时从 et.BoardType 取，避免导入期依赖）
 _BOARD_TYPE_BY_CATEGORY = {"hy": "HY", "gn": "GN", "dq": "DQ"}

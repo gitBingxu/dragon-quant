@@ -474,6 +474,47 @@ def _seed_account_two_runs(tmp_path: Path):
     return dragon, assets
 
 
+@pytest.mark.parametrize("run_meta, expected_warning", [
+    ({"data_quality": "strict_5min", "fallback_days": 0, "total_days": 3}, None),
+    ({"data_quality": "ok"}, None),
+    ({}, None),
+    ({"data_quality": "mixed", "fallback_days": 1, "total_days": 3},
+     "1 个交易日使用日 K 兜底撮合（占统计天数 33.3%），回测收益可能受影响"),
+    ({"data_quality": "mixed"}, "部分交易日使用日 K 兜底撮合，回测收益可能受影响"),
+    ({"data_quality": "mixed", "fallback_days": 1, "total_days": 0},
+     "1 个交易日使用日 K 兜底撮合，回测收益可能受影响"),
+    ({"data_quality": "daily_fallback", "fallback_days": 3, "total_days": 3},
+     "行情采用日 K 兜底撮合（3 个交易日），回测收益为近似结果"),
+    ({"data_quality": "unknown"}, "run_meta.data_quality=unknown；收益口径可能降级"),
+])
+def test_account_run_quality_warning_parity(tmp_path, run_meta, expected_warning):
+    dragon, assets = _seed_account_two_runs(tmp_path)
+    conn = sqlite3.connect(str(dragon))
+    conn.execute("UPDATE review_account_runs SET run_meta_json = ? WHERE id = 1",
+                 (json.dumps(run_meta),))
+    conn.commit()
+    conn.close()
+
+    app = create_app(DashboardSettings(dist_dir=tmp_path))
+    with patch("dragon_quant.infra.storage.paths.DB_PATH", dragon), \
+            patch("dragon_quant.infra.assets.db.ASSETS_DB_PATH", assets), \
+            TestClient(app, base_url="http://localhost") as client:
+        summary = research.account(run_id=1, view="summary")
+        analysis = research.account(run_id=1, view="analysis")
+        response = client.get("/api/research/account-analysis?run_id=1")
+        assert response.status_code == 200
+        assert response.json() == analysis
+
+    expected_warnings = [expected_warning] if expected_warning else []
+    expected_quality = "degraded" if expected_warning else "ok"
+    assert summary["warnings"] == expected_warnings
+    assert analysis["warnings"] == analysis["data"]["warnings"] == expected_warnings
+    assert summary["meta"]["data_quality"] == expected_quality
+    assert analysis["meta"]["data_quality"] == expected_quality
+    assert analysis["data"]["meta"]["data_quality"] == expected_quality
+    assert analysis["data"]["meta"]["run_data_quality"] == run_meta.get("data_quality")
+
+
 def test_account_analysis_cli_http_parity_and_tdx_explicit(tmp_path):
     dragon, assets = _seed_account_two_runs(tmp_path)
     app = create_app(DashboardSettings(dist_dir=Path(tempfile.mkdtemp())))

@@ -86,8 +86,8 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 
 | 页面 | 看什么 |
 |------|--------|
-| `/` 选股策略 | 近 60 天扫描候选诊断（1/3/5 日窗口与分组对照）、最终入榜严格/宽松榜单、周/月趋势与明细 |
-| `/account` 操盘策略 | 批次策略表现、四指标与同起点基准/回撤图、盈亏诊断下钻、交易明细、历史对比与实验 |
+| `/` 选股策略 | 近 60 天扫描候选诊断（1/3/5 日窗口与分组对照）、最终入榜严格/宽松榜单、周/月趋势与明细（趋势/窗口差值来自共享 Python 分析） |
+| `/account` 操盘策略 | 批次策略表现、四指标与同起点基准/回撤图、盈亏诊断下钻、交易明细、历史对比与实验（共享 Python 分析；CLI/API 基准默认 local 离线，Web 默认 TDX 且显式 `benchmark_source=local` 可离线） |
 | `/strategies` `/bs` | 操盘策略配置（含所选策略历史结果）；买卖点回放（假想信号研究） |
 | `/scans` `/research` | 扫描记录；筛选诊断完整页 |
 | `/prep` `/auction` `/factors` | 复盘与竞价日历/准确率；因子检索（收进顶栏「研究工具」） |
@@ -231,6 +231,22 @@ dragon-quant review-account --from 20260622 --to 20261218 --market-cache bs-dece
 Web `/account`「生成回测记录」默认勾选「使用个股 K 线缓存」（每次弹窗打开初始化为 true，提交中禁用）：优先命中本地日K/5分钟K，缺失时经 TDX 校验自动补采，并按上海自然日与 15:05 收盘门限自动命名 `webui-YYYYMMDD-preclose` / `webui-YYYYMMDD-postclose`（同自然日同阶段跨策略、日期范围、初始资金共用；跨自然日或 15:05 后换新名称，不复用用户 CLI 自定义名称；不同名称的缓存文件相互隔离）；自动模式允许 calendar 将晚于已验证 `anchor_date` 的请求结束日收敛到该最近已收盘交易日（落库与显示名同普通 Web 按实际最后快照，保留 `requested_date_to`/`date_to_clamped`），无交易日明确报错；取消勾选则退回普通 `MarketData`（原有按日期 `DataCache` 行为）。该自动缓存仅覆盖「生成回测记录」全量入口，增量回测保持既有行为，其历史 `run_meta.market_cache` 只对应首次全量生成。
 
 缓存文件为 `$DQ_DATA_DIR/cache/account-market/<NAME>.sqlite3`（首次真实访问惰性创建，可被现有缓存清理命令删除），固定创建时最新完整收盘交易日为研究截止日 `anchor_date`；显式命名晚于截止日的请求明确报错（重新采集用新名称），同一名称不无声覆盖已验证行情（数值/成员/观测状态冲突或陈旧截短响应会显式报错并保留旧视图；日K 已观测请求窗口按冻结视图分档，后续扩大补采不会改变此前窗口切片/首根口径），`--market-cache ""` 按非法名称拒绝而不静默走普通模式。`--market-cache-only` 只读、不联网/不写缓存，未知覆盖缺口与未验证边界外缺日K明确失败（不会当作停牌）。缓存不消费 `stock_daily` / 旧雪球/旧换手率数据，不改变普通账户回测、CLI 默认路径或 `buy`/`sell`（CLI 原有 opt-in 语义不变）。语义与统计字段见 [trading](docs/agent/trading.md)。
+
+### 共享策略分析（Dashboard 与 Agent 同源）
+
+Dashboard 两中心的业务统计与 Agent 读回共用同一 Python 分析实现，前端只做展示、筛选与交互：
+
+```bash
+dragon-quant research scan-quality --from 20261101 --to 20261231 --json   # 原始候选 1/3/5 日窗口差值
+dragon-quant research selection --from 20261101 --to 20261231 --caliber strict --json
+dragon-quant research account --run-id N --view analysis --compare-run-id M --json
+dragon-quant research account --run-id N --view analysis --benchmark-source tdx --json
+```
+
+- 选股：`scan-quality`/`selection` 与 Web `/api/research/selection`、`/api/dragons?include_analysis=1` 同源；最终榜单趋势严格/宽松各自成熟分母，状态筛选只影响明细，不裁剪趋势分母；与原始候选研究分母不同。
+- 操盘：`account --view analysis` 与 Web `GET /api/research/account-analysis` 返回同一 `research_v1` envelope（核心指标、月度收益、最大回撤区间、基准比较与覆盖、贡献质量/排名、四维分组与证据索引、可选历史批次比较和原始快照/交割/持仓）。CLI/API 默认 `benchmark_source=local` 只读离线，当前无本地可信指数资产时明确 `local_index_source_unavailable`；Web Dashboard 无 URL 参数默认 TDX（核心分析先由 local 主事务呈现，再以 `benchmark_source=tdx` 补充真实指数基准），显式 `?benchmark_source=local` 深链可离线查看。TDX 历史读取使用 `get_kline_history(end_date=实际末日, days=覆盖快照真实日距)` 与显式状态、校验正数实际收盘；缺日不向前填充、缺首/尾不输出差值。
+- 单位与对比：每项字段单位在 `data.units` 以真实路径声明（`1.0 = 1%`；`benchmark.comparison.diffPctPoints` 与分组字段分维度），历史 `comparison.differences` 同时含可机读 `currentValue/otherValue/differenceValue/valueUnit/differenceUnit`（不可比时 `differenceValue=null`）。账本截断或关键字段损坏会禁止宣称同口径批次差值并降级 `meta.data_quality`；对比自身 `run_id` 按输入校验拒绝；`include_raw=false` 省略原始数组、索引型 `groupDrilldowns` 与 `summary.ledger_rows`。缺失/截断/损坏字段显式降级，不用 0 冒充，也不输出精确排名。历史比较只有在区间、快照日期覆盖、期初状态、冻结版本/费用假设与行情质量可核实同口径时才计算差值；实验报告仍用 `research experiments list/show` 只读查看。
+- 实现细节与字段/单位以 [scan 模块文档](docs/agent/scan.md)、[trading 模块文档](docs/agent/trading.md) 和 `research schema` / `-h` 为准。
 
 ### 数据与存储
 

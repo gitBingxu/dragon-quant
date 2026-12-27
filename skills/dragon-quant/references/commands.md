@@ -36,8 +36,9 @@
 | 研究数据集 | dragon-quant research datasets | --json | T0 | human/json | 只读元信息；列可用性与缺口 |
 | 研究字段契约 | dragon-quant research schema | --dataset --json | T0 | human/json | 字段/单位/过滤/排序契约；不输出 DDL |
 | 研究查询 | dragon-quant research query | --dataset --from --to --code --scan-id --run-id --fields --limit --cursor --json | T0 | human/json | 只查注册表过滤器；cursor 绑定过滤器 |
-| 扫描质量 | dragon-quant research scan-quality | --from --to --include-samples --sample-limit --sample-cursor --json | T0 | human/json | 与 Web 同一算法；分母/成熟度/版本可见 |
-| 账户读回 | dragon-quant research account | --run-id --view --limit --cursor --json | T0 | human/json | 只读；不触发回测；缺 run 是空态 |
+| 扫描质量 | dragon-quant research scan-quality | --from --to --include-samples --sample-limit --sample-cursor --json | T0 | human/json | 与 Web 同一算法；含 1/3/5 日 horizon_views；分母/成熟度/版本可见 |
+| 最终榜单趋势 | dragon-quant research selection | --from --to --caliber --code --name --score-min --score-max --return-min --return-max --drawdown-min --drawdown-max --version-min --version-max --json | T0 | human/json | 只读；严格/宽松成熟分母；状态筛选不裁剪趋势；与 Web 同源 |
+| 账户读回 | dragon-quant research account | --run-id --view --compare-run-id --benchmark-source --limit --cursor --json | T0 | human/json | 只读不触发回测；summary/analysis/原始表；CLI/API analysis 默认 local 离线，显式 tdx 才联网（Web 默认 TDX）；缺 run 是空态 |
 | 信号读回 | dragon-quant research signals | --from --to --code --status --limit --cursor --json | T0 | human/json | 不是券商成交；未存诊断标 unavailable |
 | 快照读回 | dragon-quant research snapshots | --kind --date --from --to --code --limit --cursor --json | T0 | human/json | 不采集、不重算；大 payload 需显式字段 |
 | 规则元信息 | dragon-quant research strategy | --kind --run-id --json | T0 | human/json | current 与 historical 分清；不补历史 |
@@ -66,6 +67,6 @@
 - **复合意图“回测并打开面板”** 默认按 CLI 正常行为尝试打开浏览器；只有用户明确只要 URL/不要浏览器，或宿主无浏览器能力时才加 `--no-browser`。
 - **`review-account --json` 是执行回执**：含 `run_id`、汇总与 `strategy_ref`（冻结身份/参数/必要因子版本）；详细结果用 `research account --run-id N --view ...` 读回；不要把终端摘要当机器契约；`--config` 不接受用户自定义参数。生命周期胜率与本段权益贡献不可混读；旧批次精确归因缺失时显示 unknown/legacy。
 - **workspace / strategy**：`workspace init` 写 workspace 文件并登记活动选择；`check` 与 `strategy validate` 会导入用户策略（只读）；`strategy list/current` 只读 descriptor。`strategy use` 是持久切换，`--strategy` 只覆盖单次命令。用户因子构建必须用 `factor list --workspace` 给出的精确注册名 `ws_<id>.<local>` 配 `--only`；完整流程见 [workspace.md](workspace.md)。
-- **`research` 参数纪律**：只用注册表声明的 dataset/filter/field；未知项 exit 2。`--json` stdout 只有一个 `research_v1` envelope；缺库/缺表/空集 exit 0 且有 `empty_reason`，只读不可用等真实故障才非零。
+- **`research` 参数纪律**：`research selection` 与 `research account --view analysis` 输出同源共享分析（`analysis_version` 标注版本、`data_version` 事务快照；`units` 以真实路径声明 `1.0=1%` 与百分点差，`comparison.differences` 带可机读原始值与单位，不可比为 null）；`--benchmark-source tdx` 是唯一联网例外（只有显式指定才读取真实不复权指数，历史批次用 end_date 与状态、只收正数 close，缺日不向前填充；CLI/API 默认 local，Web 默认 TDX、显式 `benchmark_source=local` 离线深链）。只用注册表声明的 dataset/filter/field；未知项 exit 2。`--json` stdout 只有一个 `research_v1` envelope；缺库/缺表/空集 exit 0 且有 `empty_reason`，只读不可用等真实故障才非零。
 - **实验纪律**：`research experiments run` 需要真实 `--run-id` 与 `--confirm`；先冻结期初与上游，再运行；与 Web 同一单飞；`no_change` / `insufficient_evidence` 不能当改进。
 - **自动模拟交易**：只开放 `sim-trade start/status/stop/check/logs/config show/config set --token-stdin`；纯仿真账户，不提供实盘/手工下单/清配置/恢复路由。`start` 只在 `state=running && ready=true` 报已运行；`status` 只读且无需完整配置；`stop` 仅在 `ok=true && verified_stopped=true` 报已停止，否则按 `stopping` pending 继续核对；不因回测/复盘隐式启动，不跨日自动重启。详见 [sim-trade.md](sim-trade.md)。

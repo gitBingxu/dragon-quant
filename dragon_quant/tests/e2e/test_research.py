@@ -37,8 +37,8 @@ def test_research_help_lists_every_action():
     with sandbox("research-help") as box:
         result = runner().run_cli(["research", "-h"], sandbox=box)
         assert result.returncode == 0, result.stderr
-        for action in ("datasets", "schema", "query", "scan-quality", "account",
-                       "signals", "snapshots", "strategy", "experiments"):
+        for action in ("datasets", "schema", "query", "scan-quality", "selection",
+                       "account", "signals", "snapshots", "strategy", "experiments"):
             assert action in result.stdout
 
 
@@ -100,6 +100,7 @@ def test_research_read_only_commands_degrade_without_writing():
         commands = (
             ["research", "account", "--run-id", "1", "--json"],
             ["research", "account", "--run-id", "1", "--view", "trades", "--json"],
+            ["research", "account", "--run-id", "1", "--view", "analysis", "--json"],
             ["research", "signals", "--json"],
             ["research", "snapshots", "--kind", "prep", "--json"],
             ["research", "snapshots", "--kind", "auction", "--json"],
@@ -117,6 +118,45 @@ def test_research_read_only_commands_degrade_without_writing():
             if args[1] not in ("strategy",):
                 assert payload["meta"].get("empty_reason"), args
         assert not (box.data_dir / "locks").exists()
+
+
+def test_research_selection_and_account_analysis_empty_are_explainable():
+    with sandbox("research-analysis-empty") as box:
+        selection = runner().run_cli(
+            ["research", "selection", "--from", "20261101", "--to", "20261106",
+             "--caliber", "loose", "--json"], sandbox=box)
+        assert selection.returncode == 0, selection.stderr
+        payload = _json(selection)
+        assert payload["ok"] is True
+        assert payload["data"]["analysis_version"] == "selection_analysis_v1"
+        assert payload["data"]["available"] is False
+        assert payload["data"]["caliber"] == "loose"
+        assert payload["data"]["trends"] == {"week": [], "month": []}
+        assert payload["meta"]["empty_reason"] == "database_missing"
+
+        analysis = runner().run_cli(
+            ["research", "account", "--run-id", "1", "--view", "analysis",
+             "--compare-run-id", "2", "--benchmark-source", "local", "--json"],
+            sandbox=box)
+        assert analysis.returncode == 0, analysis.stderr
+        body = _json(analysis)
+        assert body["ok"] is True
+        assert body["data"]["analysis_version"] == "account_analysis_v1"
+        assert body["data"]["available"] is False
+        assert body["meta"]["empty_reason"] == "database_missing"
+        assert body["data"]["benchmark"]["source"] == "local"
+        assert not any((box.data_dir / name).exists()
+                       for name in ("dragon.db", "assets.db"))
+        assert not (box.data_dir / "locks").exists()
+
+        bad_source = runner().run_cli(
+            ["research", "account", "--run-id", "1", "--view", "analysis",
+             "--benchmark-source", "bogus", "--json"], sandbox=box)
+        assert bad_source.returncode == 2
+        invalid_date = runner().run_cli(
+            ["research", "selection", "--from", "2026-02-30",
+             "--to", "2026-03-01", "--json"], sandbox=box)
+        assert invalid_date.returncode == 2
 
 
 def test_research_experiments_run_requires_real_run_and_confirm():

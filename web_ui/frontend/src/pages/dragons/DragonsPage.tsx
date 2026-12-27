@@ -25,10 +25,10 @@ import {
 } from "../../lib/caliber";
 import { formatDateInput } from "../../lib/format";
 import {
-  computeSelectionTrend,
   filterByTrendPeriod,
   periodFilterLabel,
   type Horizon,
+  type SelectionTrendPoint,
 } from "../../lib/scanCompute";
 import { Link, navigate, useSearchParams } from "../../router";
 import { SummaryCards } from "./SummaryCards";
@@ -206,6 +206,10 @@ export function DragonsPage() {
   );
   const [rangeOpen, setRangeOpen] = useState(false);
   const [rawData, setRawData] = useState<Dragon[]>([]);
+  const [trends, setTrends] = useState<{
+    week: SelectionTrendPoint[];
+    month: SelectionTrendPoint[];
+  }>({ week: [], month: [] });
   const [queryLoadingMode, setQueryLoadingMode] = useState<QueryLoadingMode>("skeleton");
   const [sort, setSort] = useState<SortState>({ by: "trade_date", dir: "desc" });
   const [responseCaliber, setResponseCaliber] = useState<ReviewCaliber>("strict");
@@ -267,6 +271,11 @@ export function DragonsPage() {
       setRawData(resp.data || []);
       setSummary(resp.summary);
       setCoverage(resp.coverage ?? null);
+      const analysisTrends = resp.analysis?.trends;
+      setTrends({
+        week: analysisTrends?.week ?? [],
+        month: analysisTrends?.month ?? [],
+      });
       setResponseCaliber(nextCaliber);
       setAppliedStatus(nextStatus);
       setSort({ by: normalizedNext.sort_by, dir: normalizedNext.sort_dir as "asc" | "desc" });
@@ -564,8 +573,8 @@ export function DragonsPage() {
   }, [rawData, sort, responseCaliber]);
 
   const trendPoints = useMemo(
-    () => computeSelectionTrend(sortedData, responseCaliber, trendGranularity),
-    [sortedData, responseCaliber, trendGranularity]
+    () => trends[trendGranularity] ?? [],
+    [trends, trendGranularity]
   );
 
   const statusFilteredData = useMemo(

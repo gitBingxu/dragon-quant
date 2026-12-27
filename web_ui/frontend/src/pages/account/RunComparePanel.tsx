@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  fetchAccountSnapshots,
-  fetchAccountSummary,
+  fetchAccountAnalysis,
   type AccountRun,
-  type AccountSnapshot,
-  type AccountSummary,
+  type ComparisonSide,
+  type RunComparison,
 } from "../../api/account";
 import { IconAlert } from "../../components/icons-extra";
-import { compareAccountRuns } from "../../lib/accountCompute";
 import { fmtDataQuality, fmtMoney, fmtPct } from "../../lib/format";
 
 function runLabel(run: AccountRun): string {
@@ -42,23 +40,24 @@ function displayFeeAssumption(raw: string | null): string {
   }
 }
 
+function sideRange(side: ComparisonSide): string {
+  return side.dateFrom && side.dateTo
+    ? `${side.dateFrom} ~ ${side.dateTo}`
+    : "—";
+}
+
 export function RunComparePanel({
   currentRun,
-  currentSummary,
-  currentSnapshots,
   runs,
   compareId,
   onChangeCompare,
 }: {
   currentRun: AccountRun | null;
-  currentSummary: AccountSummary | null;
-  currentSnapshots: AccountSnapshot[];
   runs: AccountRun[];
   compareId: number | null;
   onChangeCompare: (id: number | null) => void;
 }) {
-  const [otherSummary, setOtherSummary] = useState<AccountSummary | null>(null);
-  const [otherSnapshots, setOtherSnapshots] = useState<AccountSnapshot[]>([]);
+  const [comparison, setComparison] = useState<RunComparison | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
@@ -68,64 +67,43 @@ export function RunComparePanel({
     () => runs.filter((run) => run.id !== currentRun?.id),
     [runs, currentRun]
   );
-  const otherRun = useMemo(
-    () => runs.find((run) => run.id === compareId) ?? null,
-    [runs, compareId]
-  );
   const stale =
     compareId != null &&
     (compareId === currentRun?.id || !runs.some((run) => run.id === compareId));
 
   useEffect(() => {
-    setOtherSummary(null);
-    setOtherSnapshots([]);
+    setComparison(null);
     setError(null);
-    if (compareId == null || !otherRun) {
+    if (compareId == null || stale || currentRun == null) {
       setLoading(false);
       return;
     }
     const requestId = ++seq.current;
     setLoading(true);
-    Promise.allSettled([
-      fetchAccountSummary(compareId),
-      fetchAccountSnapshots(compareId),
-    ])
-      .then(([summaryResult, snapshotResult]) => {
+    fetchAccountAnalysis(currentRun.id, {
+      compareRunId: compareId,
+      includeRaw: false,
+    })
+      .then((envelope) => {
         if (seq.current !== requestId) return;
-        const failures: string[] = [];
-        if (summaryResult.status === "fulfilled") {
-          setOtherSummary(summaryResult.value.data || null);
-        } else {
-          failures.push("收益摘要");
-          setOtherSummary(null);
+        if (!envelope.data.comparison) {
+          setComparison(null);
+          setError("对比接口未返回可比较结果");
+          return;
         }
-        if (snapshotResult.status === "fulfilled") {
-          setOtherSnapshots(snapshotResult.value.data || []);
-        } else {
-          failures.push("权益快照");
-          setOtherSnapshots([]);
-        }
-        setError(failures.length ? `对比批次读取失败：${failures.join("、")}` : null);
+        setComparison(envelope.data.comparison);
+      })
+      .catch((exc: unknown) => {
+        if (seq.current !== requestId) return;
+        setComparison(null);
+        setError(exc instanceof Error ? exc.message : String(exc));
       })
       .finally(() => {
         if (seq.current === requestId) setLoading(false);
       });
-  }, [compareId, otherRun, reloadToken]);
+  }, [compareId, currentRun, stale, reloadToken]);
 
   const loadRetry = useCallback(() => setReloadToken((n) => n + 1), []);
-  const comparison = useMemo(
-    () =>
-      compareAccountRuns(
-        currentRun,
-        currentSummary,
-        currentSnapshots,
-        otherRun,
-        otherSummary,
-        otherSnapshots
-      ),
-    [currentRun, currentSummary, currentSnapshots, otherRun, otherSummary, otherSnapshots]
-  );
-
 
   return (
     <section className="panel" aria-label="历史批次对比">
@@ -195,24 +173,12 @@ export function RunComparePanel({
               重试
             </button>
           </div>
-        ) : otherRun ? (
+        ) : comparison ? (
           <>
             <div className="grid gap-3 lg:grid-cols-2">
               {[
-                {
-                  title: "当前批次",
-                  run: currentRun,
-                  summary: currentSummary,
-                  snapshots: currentSnapshots,
-                  side: comparison.current,
-                },
-                {
-                  title: "对比批次",
-                  run: otherRun,
-                  summary: otherSummary,
-                  snapshots: otherSnapshots,
-                  side: comparison.other,
-                },
+                { title: "当前批次", side: comparison.current },
+                { title: "对比批次", side: comparison.other },
               ].map((item) => (
                 <div
                   key={item.title}
@@ -221,18 +187,11 @@ export function RunComparePanel({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-body font-semibold text-ink">{item.title}</span>
                     <span className="num text-caption text-ink-3">
-                      #{item.run?.id ?? "—"}
+                      #{item.side.runId ?? "—"}
                     </span>
                   </div>
                   <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 text-caption">
-                    <CompareField
-                      label="区间"
-                      value={
-                        item.run
-                          ? `${item.run.date_from} ~ ${item.run.date_to}`
-                          : "—"
-                      }
-                    />
+                    <CompareField label="区间" value={sideRange(item.side)} />
                     <CompareField
                       label="日期覆盖 / 快照"
                       value={
@@ -256,8 +215,8 @@ export function RunComparePanel({
                     <CompareField
                       label="费用（实际）"
                       value={
-                        item.summary?.fees != null
-                          ? fmtMoney(item.summary.fees)
+                        item.side.fees != null
+                          ? fmtMoney(item.side.fees)
                           : "未提供"
                       }
                     />
@@ -335,8 +294,10 @@ export function RunComparePanel({
                   <tr>
                     <td>参数差异键</td>
                     <td colSpan={3} className="text-caption text-ink-2">
-                      {comparison.warnings.find((line) => line.startsWith("参数差异键"))
-                        ?.replace("参数差异键：", "") ?? "未发现参数键差异（仍需核对版本）"}
+                      {comparison.warnings
+                        .find((line) => line.startsWith("参数差异键"))
+                        ?.replace("参数差异键：", "") ??
+                        "未发现参数键差异（仍需核对版本）"}
                     </td>
                   </tr>
                 </tbody>

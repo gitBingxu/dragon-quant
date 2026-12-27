@@ -15,6 +15,7 @@ from .envelope import (
 )
 from .query import datasets_payload, run_query, schema_payload
 from .scan_quality import SCAN_QUALITY_VERSION, run_scan_quality
+from .selection import selection as _selection
 from .snapshots import snapshots as _snapshots
 from .strategy import strategy as _strategy
 
@@ -25,6 +26,7 @@ __all__ = [
     "query",
     "scan_quality",
     "schema",
+    "selection",
     "signals",
     "snapshots",
     "strategy",
@@ -164,9 +166,31 @@ def scan_quality(*, date_from: str, date_to: str, include_samples: bool = False,
 
 
 def account(*, run_id: int, view: str = "summary", limit: Optional[int] = None,
-            cursor: Optional[str] = None) -> dict:
+            cursor: Optional[str] = None,
+            compare_run_id: Optional[int] = None,
+            benchmark_source: str = "local",
+            provider_factory=None, reader=None) -> dict:
     value = validate_run_id(run_id)
-    return account_view(value, view, limit=limit, cursor=cursor)
+    return account_view(
+        value, view, limit=limit, cursor=cursor,
+        compare_run_id=compare_run_id, benchmark_source=benchmark_source,
+        provider_factory=provider_factory, reader=reader)
+
+
+def selection(*, date_from: str, date_to: str, caliber: str = "strict",
+              code: Optional[str] = None, name: Optional[str] = None,
+              score_min=None, score_max=None, return_min=None, return_max=None,
+              drawdown_min=None, drawdown_max=None,
+              version_min: Optional[str] = None,
+              version_max: Optional[str] = None,
+              clock=None, load_calendar=None) -> dict:
+    return _selection(
+        date_from=date_from, date_to=date_to, caliber=caliber, code=code,
+        name=name, score_min=score_min, score_max=score_max,
+        return_min=return_min, return_max=return_max,
+        drawdown_min=drawdown_min, drawdown_max=drawdown_max,
+        version_min=version_min, version_max=version_max,
+        clock=clock, load_calendar=load_calendar)
 
 
 def signals(*, date_from: Optional[str] = None, date_to: Optional[str] = None,

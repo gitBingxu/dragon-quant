@@ -89,6 +89,23 @@ def benchmark_provider():
     return TdxProvider()
 
 
+def benchmark_provider_factory():
+    """Lazy TDX benchmark provider factory (default local must not construct)."""
+    def factory():
+        from dragon_quant.infra.provider.tdx import TdxProvider
+
+        return TdxProvider()
+
+    return factory
+
+
+def research_account_reader():
+    """Shared read-only account repository seam for account analysis."""
+    from dragon_quant.review_account import research_reads
+
+    return research_reads
+
+
 def kline_provider():
     """``/api/dragons/.../performance`` 的日 K provider（与账户基准解耦）。"""
     from dragon_quant.infra.provider.tdx import TdxProvider

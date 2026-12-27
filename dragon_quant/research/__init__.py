@@ -15,6 +15,7 @@ __all__ = [
     "query",
     "scan_quality",
     "schema",
+    "selection",
     "signals",
     "snapshots",
     "strategy",

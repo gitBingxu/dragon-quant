@@ -632,6 +632,118 @@ def resolve_caliber(value: Optional[str], source: str = "v2") -> str:
     return "strict"
 
 
+def _query_dragons_with_conn(conn, filters: Optional[dict],
+                             sort_by: str, sort_dir: str,
+                             source: str, caliber: Optional[str] = None) -> list[dict]:
+    """Execute the shared dragons query on an already-open connection."""
+    if filters is None:
+        filters = {}
+    source = _normalize_source(source)
+    caliber = resolve_caliber(caliber, source)
+    t = _tables(source)
+
+    base = _query_base_sql(t["dragons"], source, caliber)
+    params: list = []
+    conditions: list[str] = []
+
+    if filters.get("code_like"):
+        conditions.append("code LIKE ?")
+        params.append(f"%{filters['code_like']}%")
+    if filters.get("name_like"):
+        conditions.append("name LIKE ?")
+        params.append(f"%{filters['name_like']}%")
+    if filters.get("date_from"):
+        conditions.append("trade_date >= ?")
+        params.append(filters["date_from"])
+    if filters.get("date_to"):
+        conditions.append("trade_date <= ?")
+        params.append(filters["date_to"])
+    if "score_min" in filters:
+        conditions.append("composite_score >= ?")
+        params.append(filters["score_min"])
+    if "score_max" in filters:
+        conditions.append("composite_score <= ?")
+        params.append(filters["score_max"])
+
+    return_col = _CALIBER_METRIC_COLUMNS[caliber]["return"]
+    drawdown_col = _CALIBER_METRIC_COLUMNS[caliber]["drawdown"]
+    if "return_min" in filters:
+        conditions.append(f"COALESCE({return_col}, -9999) >= ?")
+        params.append(filters["return_min"])
+    if "return_max" in filters:
+        conditions.append(f"COALESCE({return_col}, 9999) <= ?")
+        params.append(filters["return_max"])
+    if "drawdown_min" in filters:
+        conditions.append(f"COALESCE({drawdown_col}, -9999) >= ?")
+        params.append(filters["drawdown_min"])
+    if "drawdown_max" in filters:
+        conditions.append(f"COALESCE({drawdown_col}, 9999) <= ?")
+        params.append(filters["drawdown_max"])
+    if filters.get("status"):
+        placeholders = ",".join("?" * len(filters["status"]))
+        conditions.append(f"derived_status IN ({placeholders})")
+        params.extend(filters["status"])
+
+    sql = f"SELECT * FROM ({base}) q"
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
+
+    order_col = _SORT_COLUMNS[caliber].get(sort_by, "composite_score")
+    order_dir = "DESC" if sort_dir.lower() == "desc" else "ASC"
+    sql += f" ORDER BY {order_col} {order_dir} NULLS LAST"
+
+    rows = conn.execute(sql, params).fetchall()
+    result = []
+    for raw in rows:
+        r = dict(zip(_RESULT_COLUMNS, raw))
+        concepts_raw = r["concepts_json"]
+        result.append({
+            "trade_date": r["trade_date"], "code": r["code"],
+            "name": r["name"], "scan_id": r["scan_id"], "rank": r["rank"],
+            "composite_score": r["composite_score"],
+            "board_count": r["board_count"],
+            "open_px": r["open_px"], "close_px": r["close_px"],
+            "high_px": r["high_px"], "low_px": r["low_px"], "pct": r["pct"],
+            "turnover_rate": r["turnover_rate"], "amount": r["amount"],
+            "market_cap": r["market_cap"],
+            "concepts": json.loads(concepts_raw) if concepts_raw else [],
+            "report_text": r["report_text"] or "",
+            "buy_date": r["buy_date"], "buy_price": r["buy_price"],
+            "max_return_5d": r["max_return_5d"],
+            "max_drawdown_5d": r["max_drawdown_5d"],
+            "max_return_hold_days": r["max_return_hold_days"],
+            "review_status": r["review_status"],
+            "version": r["version"] or "",
+            "is_true_dragon": (bool(r["is_true_dragon"])
+                               if r["is_true_dragon"] is not None else None),
+            "source": source,
+            "strict_buy_date": r["strict_buy_date"],
+            "strict_buy_price": r["strict_buy_price"],
+            "strict_max_return_5d": r["strict_max_return_5d"],
+            "strict_max_drawdown_5d": r["strict_max_drawdown_5d"],
+            "strict_max_return_hold_days": r["strict_max_return_hold_days"],
+            "strict_review_status": r["strict_review_status"],
+            "strict_review_reason": r["strict_review_reason"],
+            "strict_tradable_open": (
+                json.loads(r["strict_tradable_open_json"])
+                if r["strict_tradable_open_json"] else None),
+            "strict_reviewed": r["strict_review_status"] is not None,
+            # 派生状态：completed / pending / pending_recompute /
+            # cannot_evaluate / error（v1 等于旧 review_status）。
+            "derived_status": r["derived_status"],
+        })
+
+    # 版本号范围过滤（语义化比较，需在 Python 端处理）
+    vmin = filters.get("version_min")
+    vmax = filters.get("version_max")
+    if vmin or vmax:
+        result = [
+            d for d in result
+            if _version_in_range(d["version"], vmin, vmax)
+        ]
+    return result
+
+
 def query_dragons(filters: Optional[dict] = None,
                   sort_by: str = "composite_score",
                   sort_dir: str = "desc",
@@ -643,129 +755,50 @@ def query_dragons(filters: Optional[dict] = None,
     v2 额外 LEFT JOIN ``dragon_review_strict``；``caliber`` 决定收益 / 回撤
     范围筛选、状态筛选与排序使用哪一套口径（缺省 ``strict``，与历史行为逐值
     一致；v1 强制 ``loose``）。行内始终返回宽松字段与 ``strict_*`` 全套。
-
-    Args:
-        filters 支持的 key:
-            code_like, name_like: LIKE 模糊匹配
-            date_from, date_to: trade_date 范围
-            score_min, score_max: composite_score 范围
-            return_min, return_max: 所选口径的收益列
-            drawdown_min, drawdown_max: 所选口径的回撤列
-            status: list[str] 过滤派生状态
-        sort_by: 排序字段（逻辑键经 ``_SORT_COLUMNS[caliber]`` 映射到物理列）
-        sort_dir: asc / desc
-        caliber: ``strict`` / ``loose``；非法值由 :func:`resolve_caliber` 归一
     """
-    if filters is None:
-        filters = {}
-
     conn = _connect()
     try:
         _ensure_schema(conn)
-        source = _normalize_source(source)
-        caliber = resolve_caliber(caliber, source)
-        t = _tables(source)
+        return _query_dragons_with_conn(
+            conn, filters, sort_by, sort_dir, source, caliber)
+    finally:
+        conn.close()
 
-        base = _query_base_sql(t["dragons"], source, caliber)
-        params: list = []
-        conditions: list[str] = []
 
-        if filters.get("code_like"):
-            conditions.append("code LIKE ?")
-            params.append(f"%{filters['code_like']}%")
-        if filters.get("name_like"):
-            conditions.append("name LIKE ?")
-            params.append(f"%{filters['name_like']}%")
-        if filters.get("date_from"):
-            conditions.append("trade_date >= ?")
-            params.append(filters["date_from"])
-        if filters.get("date_to"):
-            conditions.append("trade_date <= ?")
-            params.append(filters["date_to"])
-        if "score_min" in filters:
-            conditions.append("composite_score >= ?")
-            params.append(filters["score_min"])
-        if "score_max" in filters:
-            conditions.append("composite_score <= ?")
-            params.append(filters["score_max"])
+def query_dragons_readonly(filters: Optional[dict] = None,
+                           sort_by: str = "composite_score",
+                           sort_dir: str = "desc",
+                           source: str = "v2",
+                           *,
+                           caliber: Optional[str] = None) -> dict:
+    """Read-only counterpart used by ``research selection``.
 
-        return_col = _CALIBER_METRIC_COLUMNS[caliber]["return"]
-        drawdown_col = _CALIBER_METRIC_COLUMNS[caliber]["drawdown"]
-        if "return_min" in filters:
-            conditions.append(f"COALESCE({return_col}, -9999) >= ?")
-            params.append(filters["return_min"])
-        if "return_max" in filters:
-            conditions.append(f"COALESCE({return_col}, 9999) <= ?")
-            params.append(filters["return_max"])
-        if "drawdown_min" in filters:
-            conditions.append(f"COALESCE({drawdown_col}, -9999) >= ?")
-            params.append(filters["drawdown_min"])
-        if "drawdown_max" in filters:
-            conditions.append(f"COALESCE({drawdown_col}, 9999) <= ?")
-            params.append(filters["drawdown_max"])
-        if filters.get("status"):
-            placeholders = ",".join("?" * len(filters["status"]))
-            conditions.append(f"derived_status IN ({placeholders})")
-            params.extend(filters["status"])
+    Returns ``{"rows": list|None, "reason": str|None}`` and never creates a
+    database, schema, WAL/SHM or any write side effect.
+    """
+    import sqlite3
 
-        sql = f"SELECT * FROM ({base}) q"
-        if conditions:
-            sql += " WHERE " + " AND ".join(conditions)
+    from dragon_quant.infra.storage import paths
+    from dragon_quant.infra.storage.readonly import open_readonly
 
-        order_col = _SORT_COLUMNS[caliber].get(sort_by, "composite_score")
-        order_dir = "DESC" if sort_dir.lower() == "desc" else "ASC"
-        sql += f" ORDER BY {order_col} {order_dir} NULLS LAST"
-
-        rows = conn.execute(sql, params).fetchall()
-        result = []
-        for raw in rows:
-            r = dict(zip(_RESULT_COLUMNS, raw))
-            concepts_raw = r["concepts_json"]
-            result.append({
-                "trade_date": r["trade_date"], "code": r["code"],
-                "name": r["name"], "scan_id": r["scan_id"], "rank": r["rank"],
-                "composite_score": r["composite_score"],
-                "board_count": r["board_count"],
-                "open_px": r["open_px"], "close_px": r["close_px"],
-                "high_px": r["high_px"], "low_px": r["low_px"], "pct": r["pct"],
-                "turnover_rate": r["turnover_rate"], "amount": r["amount"],
-                "market_cap": r["market_cap"],
-                "concepts": json.loads(concepts_raw) if concepts_raw else [],
-                "report_text": r["report_text"] or "",
-                "buy_date": r["buy_date"], "buy_price": r["buy_price"],
-                "max_return_5d": r["max_return_5d"],
-                "max_drawdown_5d": r["max_drawdown_5d"],
-                "max_return_hold_days": r["max_return_hold_days"],
-                "review_status": r["review_status"],
-                "version": r["version"] or "",
-                "is_true_dragon": (bool(r["is_true_dragon"])
-                                   if r["is_true_dragon"] is not None else None),
-                "source": source,
-                "strict_buy_date": r["strict_buy_date"],
-                "strict_buy_price": r["strict_buy_price"],
-                "strict_max_return_5d": r["strict_max_return_5d"],
-                "strict_max_drawdown_5d": r["strict_max_drawdown_5d"],
-                "strict_max_return_hold_days": r["strict_max_return_hold_days"],
-                "strict_review_status": r["strict_review_status"],
-                "strict_review_reason": r["strict_review_reason"],
-                "strict_tradable_open": (
-                    json.loads(r["strict_tradable_open_json"])
-                    if r["strict_tradable_open_json"] else None),
-                "strict_reviewed": r["strict_review_status"] is not None,
-                # 派生状态：completed / pending / pending_recompute /
-                # cannot_evaluate / error（v1 等于旧 review_status）。
-                "derived_status": r["derived_status"],
-            })
-
-        # 版本号范围过滤（语义化比较，需在 Python 端处理）
-        vmin = filters.get("version_min")
-        vmax = filters.get("version_max")
-        if vmin or vmax:
-            result = [
-                d for d in result
-                if _version_in_range(d["version"], vmin, vmax)
-            ]
-        return result
+    try:
+        conn = open_readonly(paths.DB_PATH)
+    except Exception as exc:  # noqa: BLE001 - mapped to structured degradation
+        return {"rows": None, "reason": "readonly_unavailable",
+                "detail": f"{type(exc).__name__}: {exc}"}
+    if conn is None:
+        return {"rows": None, "reason": "database_missing"}
+    try:
+        return {
+            "rows": _query_dragons_with_conn(
+                conn, filters, sort_by, sort_dir, source, caliber),
+            "reason": None,
+        }
+    except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        reason = ("table_missing" if "no such table" in message
+                  else "schema_mismatch")
+        return {"rows": None, "reason": reason, "detail": str(exc)}
     finally:
         conn.close()
 

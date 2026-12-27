@@ -37,7 +37,7 @@
 | factor | export --from --to --name --out --workspace | T1 | 写用户明确 --out 路径与 sidecar meta |
 | factor | eval --from --to --name --json --workspace | T1 | 可能触网并写本地数据缓存；不宣称纯离线 |
 | factor | decision-review --source --from --to --json | T1 | 只读冻结快照但可能触网/写缓存 |
-| research | datasets/schema/query/scan-quality/account/signals/snapshots/strategy --json | T0 | 本地只读、固定 v2、不构造 provider |
+| research | datasets/schema/query/scan-quality/selection/account/signals/snapshots/strategy --json | T0 | 本地只读、固定 v2、CLI/API 默认不构造 provider；仅 `account --view analysis --benchmark-source tdx` 显式读取指数真实收盘（只读不写；Web 无 URL 参数默认 TDX，显式 `benchmark_source=local` 离线） |
 | research | experiments list/show --run-id/--experiment-id | T0 | 只读已存报告，不重算、不建锁 |
 | research | experiments run --run-id --confirm --strategy-param | T1 | 冻结期初与上游、本地行情、单飞；必须真实 run_id 与 --confirm |
 | sim-trade | status --account-id --json / logs --account-id --run-id --date --level --event --order-id --tail --follow --json / config show --json / check --json | T0 | 全部只读：status 零 mkdir/零写入、无需 token（只解析 account_id，不校验/输出 token 值）；check 只读登录与原始字段校验、可能较慢、不下单不写账本；config show 仅掩码；logs 只读事件 JSONL、零写入零清理，日志不驱动重试/不改许可 |

@@ -420,3 +420,274 @@ export async function createAccountExperiment(
   }
   return res.json();
 }
+
+// ─── 共享 Python 分析结果（research account --view analysis）──────────────
+
+export interface MonthlyReturnRow {
+  month: string;
+  from: string;
+  to: string;
+  baseEquity: number | null;
+  endEquity: number | null;
+  returnPct: number | null;
+  boundary: boolean;
+}
+
+export interface DrawdownEpisode {
+  hasData: boolean;
+  hasDrawdown: boolean;
+  amountPct: number | null;
+  peakDate: string | null;
+  peakEquity: number | null;
+  troughDate: string | null;
+  troughEquity: number | null;
+  recoveryDate: string | null;
+  recovered: boolean;
+  endDate: string | null;
+  durationPeakToTroughDays: number | null;
+  durationToRecoveryDays: number | null;
+  peakDateUnknown: boolean;
+  ongoing: boolean;
+}
+
+export interface BenchmarkComparison {
+  available: boolean;
+  reason: "missing_data" | "missing_first" | "missing_last" | "invalid" | null;
+  firstDate: string | null;
+  lastDate: string | null;
+  accountReturnPct: number | null;
+  benchmarkReturnPct: number | null;
+  diffPctPoints: number | null;
+  startClose: number | null;
+  endClose: number | null;
+  forwardFillSuspected: boolean;
+  disclosure: string;
+}
+
+export interface SameStartBenchmark {
+  available: boolean;
+  reason: "missing_data" | "missing_first" | "missing_last" | "invalid" | null;
+  firstDate: string | null;
+  lastDate: string | null;
+  firstEquity: number | null;
+  firstClose: number | null;
+  lastClose: number | null;
+  points: AccountBenchmarkPoint[];
+  forwardFillSuspected: boolean;
+  disclosure: string;
+}
+
+export type GroupDimension = "buy" | "sell" | "hold" | "stock";
+
+export interface DiagnosticGroupRow {
+  dimension: GroupDimension;
+  key: string;
+  label: string;
+  count: number;
+  wins: number;
+  losses: number;
+  flats: number;
+  winRatePct: number | null;
+  avgReturnPct: number | null;
+  netPnlAmount: number | null;
+  avgPnlAmount: number | null;
+  amountKnown: number;
+  amountCoverage: "realized_pnl" | "partial" | "none";
+  profitLossRatio: number | null;
+  smallSample: boolean;
+  flags: string[];
+}
+
+export type ContributionPrecision =
+  | "precise"
+  | "approximate"
+  | "unknown"
+  | "unavailable";
+
+export interface EntryContribution {
+  reasonCode: string;
+  label: string;
+  periodPnl: number;
+  trades: number;
+  hasOpen: boolean;
+}
+
+export interface ContributionHighlights {
+  precision: ContributionPrecision;
+  note: string;
+  topPositive: EntryContribution | null;
+  topNegative: EntryContribution | null;
+  concentrationPct: number | null;
+  concentrationLabel: string | null;
+  reconcilable: boolean;
+}
+
+export interface ContributionRankingRow extends EntryContribution {
+  rank: number;
+  positiveSharePct: number | null;
+}
+
+export interface GroupDrilldown {
+  dimension: GroupDimension;
+  key: string;
+  label: string;
+  positionIndexes: number[];
+  match: {
+    tradeIndexes: number[];
+    ambiguous: boolean;
+    reason: string | null;
+    matchedPositions: number;
+  };
+}
+
+export interface ComparisonSide {
+  runId: number | null;
+  label: string;
+  dateFrom: string | null;
+  dateTo: string | null;
+  startEquity: number | null;
+  initialCash: number | null;
+  totalReturn: number | null;
+  maxDrawdown: number | null;
+  sharpe: number | null;
+  fees: number | null;
+  closedCount: number | null;
+  dataQuality: string | null;
+  runType: string;
+  baseRunId: number | null;
+  version: string | null;
+  frozenIdentity: string | null;
+  params: Record<string, unknown>;
+  snapshotDays: number;
+  snapshotDates: string[];
+  startPositionsKnown: boolean;
+  startPositions: string | null;
+  startPositionsCount: number | null;
+  startStateLabel: string;
+  feeAssumption: string | null;
+  incomplete?: boolean;
+}
+
+export interface RunComparison {
+  comparable: boolean;
+  reasons: string[];
+  current: ComparisonSide;
+  other: ComparisonSide;
+  differences: Array<{
+    field: string;
+    current: string;
+    other: string;
+    difference: string | null;
+    currentValue?: number | null;
+    otherValue?: number | null;
+    differenceValue?: number | null;
+    valueUnit?: string;
+    differenceUnit?: string;
+  }>;
+  warnings: string[];
+}
+
+export interface SameStartDisplayRow {
+  trade_date: string;
+  sameStartAccountPct: number | null;
+  benchmarkCumulativeReturn: number | null;
+  relativePct: number | null;
+}
+
+export interface BenchmarkAnalysis {
+  source: "local" | "tdx";
+  code: string;
+  name: string;
+  available: boolean;
+  reason: string | null;
+  detail?: string | null;
+  coverage: Record<string, unknown>;
+  points: AccountBenchmarkPoint[];
+  comparison: BenchmarkComparison;
+  same_start: SameStartBenchmark;
+  same_start_display?: SameStartDisplayRow[];
+}
+
+export interface AccountAnalysisData {
+  analysis_version: string;
+  data_version?: string | null;
+  run_id: number | null;
+  available: boolean;
+  empty_reason: string | null;
+  run?: AccountRun | null;
+  summary?: AccountSummary | null;
+  positionStats?: AccountPositionStats | null;
+  snapshots?: AccountSnapshot[];
+  trades?: AccountTrade[];
+  positions?: AccountPosition[];
+  events?: AccountTimelineEvent[];
+  monthlyReturns: MonthlyReturnRow[];
+  drawdownEpisode: DrawdownEpisode;
+  benchmark: BenchmarkAnalysis;
+  benchmarkSource?: "local" | "tdx";
+  contribution: {
+    highlights: ContributionHighlights;
+    ranking: ContributionRankingRow[];
+    reconciliation?: AccountPositionStats["reconciliation"];
+    contributionBasis?: string | null;
+    periodComplete?: boolean;
+    unknownRows?: number;
+  };
+  groups: Record<GroupDimension, DiagnosticGroupRow[]>;
+  groupDrilldowns: Record<string, GroupDrilldown>;
+  diagnosis: {
+    topNegativeBuyGroup: DiagnosticGroupRow | null;
+  };
+  comparison: RunComparison | null;
+  comparisonMeta: {
+    compareRunId: number | null;
+    available: boolean;
+    reason: string | null;
+  } | null;
+  coverage: Record<string, unknown>;
+  units: Record<string, string>;
+  warnings: string[];
+  meta: Record<string, unknown>;
+}
+
+export interface AccountAnalysisEnvelope {
+  schema_version: string;
+  ok: boolean;
+  command: string;
+  request: Record<string, unknown>;
+  data: AccountAnalysisData;
+  meta: Record<string, unknown>;
+  warnings: string[];
+  error: Record<string, unknown> | null;
+}
+
+export async function fetchAccountAnalysis(
+  runId: number,
+  options: {
+    compareRunId?: number | null;
+    benchmarkSource?: "local" | "tdx";
+    includeRaw?: boolean;
+  } = {}
+): Promise<AccountAnalysisEnvelope> {
+  const params = new URLSearchParams({
+    run_id: String(runId),
+    benchmark_source: options.benchmarkSource ?? "local",
+  });
+  if (options.compareRunId != null) {
+    params.set("compare_run_id", String(options.compareRunId));
+  }
+  if (options.includeRaw === false) params.set("include_raw", "false");
+  const res = await fetch("/api/research/account-analysis?" + params.toString());
+  if (!res.ok) {
+    let message = `account analysis ${res.status}`;
+    try {
+      const body = await res.json();
+      const detail = body?.detail ?? body?.error;
+      if (detail) message = String(detail);
+    } catch {
+      // keep status fallback
+    }
+    throw new Error(message);
+  }
+  return res.json();
+}

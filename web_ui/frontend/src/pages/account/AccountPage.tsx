@@ -3,14 +3,11 @@ import type { ReactNode } from "react";
 import {
   createIncrementalAccountRun,
   deleteAccountRun,
-  fetchAccountBenchmark,
+  fetchAccountAnalysis,
   fetchAccountEvents,
-  fetchAccountPositions,
   fetchAllAccountRuns,
-  fetchAccountSnapshots,
   fetchAccountSummary,
-  fetchAccountTrades,
-  type AccountBenchmarkPoint,
+  type AccountAnalysisData,
   type AccountPosition,
   type AccountPositionStats,
   type AccountRun,
@@ -18,6 +15,11 @@ import {
   type AccountSummary,
   type AccountTimelineEvent,
   type AccountTrade,
+  type BenchmarkAnalysis,
+  type BenchmarkComparison,
+  type ContributionHighlights,
+  type DrawdownEpisode,
+  type SameStartBenchmark,
 } from "../../api/account";
 import { PageHeader } from "../../components/PageHeader";
 import { HintIcon } from "../../components/HintIcon";
@@ -50,14 +52,9 @@ import {
 } from "./AccountDiagnosis";
 import { Link, navigate, useSearchParams } from "../../router";
 import {
-  computeBenchmarkComparison,
-  computeDrawdownEpisode,
-  computeMonthlyReturns,
-  computeSharpe,
   filterEvents,
   filterPositions,
   filterTrades,
-  getContributionHighlights,
 } from "../../lib/accountCompute";
 import {
   fmtDataQuality,
@@ -103,6 +100,60 @@ const EMPTY_FILTERS: DetailFilters = {
   origin: "",
 };
 
+const EMPTY_DRAWDOWN_EPISODE: DrawdownEpisode = {
+  hasData: false,
+  hasDrawdown: false,
+  amountPct: null,
+  peakDate: null,
+  peakEquity: null,
+  troughDate: null,
+  troughEquity: null,
+  recoveryDate: null,
+  recovered: false,
+  endDate: null,
+  durationPeakToTroughDays: null,
+  durationToRecoveryDays: null,
+  peakDateUnknown: false,
+  ongoing: false,
+};
+
+const EMPTY_BENCHMARK_COMPARISON: BenchmarkComparison = {
+  available: false,
+  reason: "missing_data",
+  firstDate: null,
+  lastDate: null,
+  accountReturnPct: null,
+  benchmarkReturnPct: null,
+  diffPctPoints: null,
+  startClose: null,
+  endClose: null,
+  forwardFillSuspected: false,
+  disclosure: "基准数据暂不可用。",
+};
+
+const EMPTY_SAME_START: SameStartBenchmark = {
+  available: false,
+  reason: "missing_data",
+  firstDate: null,
+  lastDate: null,
+  firstEquity: null,
+  firstClose: null,
+  lastClose: null,
+  points: [],
+  forwardFillSuspected: false,
+  disclosure: "基准数据暂不可用。",
+};
+
+const EMPTY_HIGHLIGHTS: ContributionHighlights = {
+  precision: "unavailable",
+  note: "未提供本段归因统计",
+  topPositive: null,
+  topNegative: null,
+  concentrationPct: null,
+  concentrationLabel: null,
+  reconcilable: false,
+};
+
 interface StoredAccountState {
   runId?: number | null;
   view?: AccountView;
@@ -120,6 +171,16 @@ function parsePositiveInt(raw: string | null): number | null {
   if (!raw || !/^\d+$/.test(raw)) return null;
   const value = Number(raw);
   return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function parseBenchmarkSource(params: URLSearchParams): "local" | "tdx" {
+  return params.get("benchmark_source") === "local" ? "local" : "tdx";
+}
+
+interface TdxBenchmarkCache {
+  runId: number;
+  dataVersion: string | null;
+  benchmark: BenchmarkAnalysis;
 }
 
 function readStoredState(): StoredAccountState | null {
@@ -185,7 +246,6 @@ function buildAccountUrl(
 
 function clearDetail(
   setSnapshots: (value: AccountSnapshot[]) => void,
-  setBenchmark: (value: AccountBenchmarkPoint[]) => void,
   setTrades: (value: AccountTrade[]) => void,
   setPositions: (value: AccountPosition[]) => void,
   setPositionStats: (value: AccountPositionStats | null) => void,
@@ -193,7 +253,6 @@ function clearDetail(
   setSummary: (value: AccountSummary | null) => void
 ) {
   setSnapshots([]);
-  setBenchmark([]);
   setTrades([]);
   setPositions([]);
   setPositionStats(null);
@@ -537,15 +596,31 @@ export function AccountPage() {
   const [runsLoaded, setRunsLoaded] = useState(false);
   const [lookupTriedRunId, setLookupTriedRunId] = useState<number | null>(null);
   const [snapshots, setSnapshots] = useState<AccountSnapshot[]>([]);
-  const [benchmark, setBenchmark] = useState<AccountBenchmarkPoint[]>([]);
   const [trades, setTrades] = useState<AccountTrade[]>([]);
   const [positions, setPositions] = useState<AccountPosition[]>([]);
   const [positionStats, setPositionStats] = useState<AccountPositionStats | null>(null);
   const [events, setEvents] = useState<AccountTimelineEvent[]>([]);
   const [summary, setSummary] = useState<AccountSummary | null>(null);
+  const [analysis, setAnalysis] = useState<AccountAnalysisData | null>(null);
+  const analysisRef = useRef<AccountAnalysisData | null>(null);
+  const analysisLoadingRef = useRef(false);
+  const initialBenchmarkSource = parseBenchmarkSource(search);
+  const [benchmarkSource, setBenchmarkSource] = useState<"local" | "tdx">(
+    initialBenchmarkSource
+  );
+  const benchmarkSourceRef = useRef<"local" | "tdx">(
+    initialBenchmarkSource
+  );
+  const [tdxBenchmark, setTdxBenchmark] = useState<TdxBenchmarkCache | null>(
+    null
+  );
+  const benchmarkSeq = useRef(0);
+  const [benchmarkLoading, setBenchmarkLoading] = useState(false);
+  const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [auxLoading, setAuxLoading] = useState(false);
-  const [auxError, setAuxError] = useState<string | null>(null);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  const auxError = [eventsError, benchmarkError].filter(Boolean).join("；");
   const [partialError, setPartialError] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -578,7 +653,6 @@ export function AccountPage() {
     [runs, runId]
   );
   const detailMatchesRun = runId != null && detailRunId === runId;
-  const benchmarkPending = auxLoading && benchmark.length === 0;
   const eventsPending = auxLoading && events.length === 0;
   const activeSummary = detailMatchesRun ? summary : null;
   const latest = detailMatchesRun
@@ -697,112 +771,219 @@ export function AccountPage() {
     };
   }, [actionsOpen]);
 
+  // URL（含浏览器前进/后退）是基准来源唯一真源：无参数默认 TDX，显式 local 离线。
+  useEffect(() => {
+    const next = parseBenchmarkSource(new URLSearchParams(searchString));
+    if (benchmarkSourceRef.current !== next) {
+      benchmarkSourceRef.current = next;
+      setBenchmarkSource(next);
+      if (next === "local") {
+        benchmarkSeq.current += 1;
+        setBenchmarkLoading(false);
+        setBenchmarkError(null);
+      } else {
+        setBenchmarkError(null);
+      }
+    }
+  }, [searchString]);
+
   useEffect(() => {
     const requestId = ++requestSeq.current;
     const sameRunRefresh = loadedRunIdRef.current === runId && runId != null;
     setDetailError(null);
-    setAuxError(null);
+    setEventsError(null);
     setPartialError(null);
     if (!sameRunRefresh) {
+      setBenchmarkError(null);
       loadedRunIdRef.current = null;
       setDetailRunId(null);
       // 切换 run 立即清空旧详情并进入明确加载态，绝不混用新旧批次。
       clearDetail(
         setSnapshots,
-        setBenchmark,
         setTrades,
         setPositions,
         setPositionStats,
         setEvents,
         setSummary
       );
+      analysisRef.current = null;
+      setAnalysis(null);
+      setTdxBenchmark(null);
+      benchmarkSeq.current += 1;
+      setBenchmarkLoading(false);
     }
     if (!runId) {
       setDetailLoading(false);
       setAuxLoading(false);
+      setBenchmarkLoading(false);
+      analysisLoadingRef.current = false;
       return;
     }
     setDetailLoading(true);
     setAuxLoading(true);
+    analysisLoadingRef.current = true;
     const isCurrent = () => requestSeq.current === requestId;
-    // 局部失败/重试：同批次刷新时保留已成功内容，只覆盖成功返回的端点。
-    Promise.allSettled([
-      fetchAccountSnapshots(runId),
-      fetchAccountTrades(runId),
-      fetchAccountPositions(runId),
-      fetchAccountSummary(runId),
-    ])
-      .then(([snapshotResult, tradeResult, positionResult, summaryResult]) => {
+    // 主事务固定 local：核心数据先呈现，不被慢/失败 TDX 阻塞；
+    // 决策时间线独立请求，两者任一失败都不清空另一侧已成功内容。
+    fetchAccountAnalysis(runId, {
+      benchmarkSource: "local",
+      includeRaw: true,
+    })
+      .then((envelope) => {
         if (!isCurrent()) return;
-        const failures: string[] = [];
-        if (snapshotResult.status === "fulfilled") {
-          setSnapshots(snapshotResult.value.data || []);
-        } else {
-          if (!sameRunRefresh) setSnapshots([]);
-          failures.push("权益快照");
+        analysisLoadingRef.current = false;
+        const data = envelope.data;
+        const previousVersion = analysisRef.current?.data_version ?? null;
+        analysisRef.current = data;
+        setAnalysis(data);
+        setTdxBenchmark(null);
+        benchmarkSeq.current += 1;
+        setBenchmarkLoading(false);
+        if ((data.data_version ?? null) !== previousVersion) {
+          setBenchmarkError(null);
         }
-        if (tradeResult.status === "fulfilled") {
-          setTrades(tradeResult.value.data || []);
-        } else {
-          if (!sameRunRefresh) setTrades([]);
-          failures.push("交割单");
-        }
-        if (positionResult.status === "fulfilled") {
-          setPositions(positionResult.value.data || []);
-          setPositionStats(positionResult.value.stats || null);
-        } else {
-          if (!sameRunRefresh) {
-            setPositions([]);
-            setPositionStats(null);
-          }
-          failures.push("持仓与买点统计");
-        }
-        if (summaryResult.status === "fulfilled") {
-          setSummary(summaryResult.value.data || null);
-        } else {
-          if (!sameRunRefresh) setSummary(null);
-          failures.push("收益统计");
+        setSnapshots(data.snapshots || []);
+        setTrades(data.trades || []);
+        setPositions(data.positions || []);
+        setPositionStats(data.positionStats || null);
+        setSummary(data.summary || null);
+        const warnings = data.warnings || [];
+        if (warnings.length) {
+          setPartialError(`部分数据已降级：${warnings.join("；")}`);
         }
         loadedRunIdRef.current = runId;
         setDetailRunId(runId);
-        if (failures.length === 4) {
-          setDetailError(`批次详情读取失败：${failures.join("、")}`);
-        } else if (failures.length) {
-          setPartialError(
-            `部分数据暂不可用：${failures.join("、")}（其余结果仍可用）`
+        setDetailLoading(false);
+      })
+      .catch((exc: unknown) => {
+        if (!isCurrent()) return;
+        analysisLoadingRef.current = false;
+        if (!sameRunRefresh) {
+          clearDetail(
+            setSnapshots,
+            setTrades,
+            setPositions,
+            setPositionStats,
+            setEvents,
+            setSummary
           );
+          analysisRef.current = null;
+          setAnalysis(null);
+          setTdxBenchmark(null);
         }
-        // 辅助数据独立降级：失败不清核心详情（D3）。
-        Promise.allSettled([
-          fetchAccountBenchmark(runId),
-          fetchAccountEvents(runId),
-        ]).then(([benchmarkResult, eventResult]) => {
-          if (!isCurrent()) return;
-          const auxFailures: string[] = [];
-          if (benchmarkResult.status === "fulfilled") {
-            setBenchmark(benchmarkResult.value.data || []);
-          } else {
-            if (!sameRunRefresh) setBenchmark([]);
-            auxFailures.push("基准对比");
-          }
-          if (eventResult.status === "fulfilled") {
-            setEvents(eventResult.value.data || []);
-          } else {
-            if (!sameRunRefresh) setEvents([]);
-            auxFailures.push("决策时间线");
-          }
-          setAuxError(
-            auxFailures.length
-              ? `辅助数据暂不可用：${auxFailures.join("、")}`
-              : null
-          );
-          setAuxLoading(false);
-        });
+        setDetailError(
+          `批次详情读取失败：批次分析（${
+            exc instanceof Error ? exc.message : String(exc)
+          }）`
+        );
+        setDetailLoading(false);
+      });
+    fetchAccountEvents(runId)
+      .then((eventResult) => {
+        if (!isCurrent()) return;
+        setEvents(eventResult.data || []);
+        setEventsError(null);
+      })
+      .catch((exc: unknown) => {
+        if (!isCurrent()) return;
+        if (!sameRunRefresh) setEvents([]);
+        setEventsError(
+          `辅助数据暂不可用：决策时间线（${
+            exc instanceof Error ? exc.message : String(exc)
+          }）`
+        );
       })
       .finally(() => {
-        if (isCurrent()) setDetailLoading(false);
+        if (isCurrent()) setAuxLoading(false);
       });
   }, [runId, detailRefresh]);
+
+  // TDX 仅作补充：本地主事务已呈现后，再用 compact（include_raw=false）取基准；
+  // 仅在 data_version 与当前主分析完全一致且 run/来源仍为当前时才合并基准字段。
+  useEffect(() => {
+    if (analysisLoadingRef.current) return;
+    if (
+      !runId ||
+      !analysis ||
+      analysis.run_id !== runId ||
+      analysis.available !== true
+    ) {
+      if (benchmarkSourceRef.current !== "tdx") {
+        benchmarkSeq.current += 1;
+        setBenchmarkLoading(false);
+      }
+      return;
+    }
+    if (benchmarkSource !== "tdx") {
+      benchmarkSeq.current += 1;
+      setBenchmarkLoading(false);
+      setBenchmarkError(null);
+      return;
+    }
+    const dataVersion = analysis.data_version ?? null;
+    if (
+      tdxBenchmark &&
+      tdxBenchmark.runId === runId &&
+      tdxBenchmark.dataVersion === dataVersion
+    ) {
+      setBenchmarkLoading(false);
+      return;
+    }
+    const requestId = ++benchmarkSeq.current;
+    setBenchmarkLoading(true);
+    fetchAccountAnalysis(runId, {
+      benchmarkSource: "tdx",
+      includeRaw: false,
+    })
+      .then((envelope) => {
+        if (benchmarkSeq.current !== requestId) return;
+        if (benchmarkSourceRef.current !== "tdx") return;
+        if (loadedRunIdRef.current !== runId) return;
+        const current = analysisRef.current;
+        if (
+          !current ||
+          current.run_id !== runId ||
+          current.analysis_version !== envelope.data.analysis_version ||
+          (current.data_version ?? null) !== dataVersion ||
+          (envelope.data.data_version ?? null) !== dataVersion
+        ) {
+          setBenchmarkLoading(false);
+          setBenchmarkError(
+            "辅助数据暂不可用：基准数据版本已变化，未合并旧快照（已保留当前主分析）"
+          );
+          return;
+        }
+        const bench = envelope.data.benchmark;
+        if (!bench) {
+          setBenchmarkLoading(false);
+          setBenchmarkError("辅助数据暂不可用：基准数据缺失");
+          return;
+        }
+        setTdxBenchmark({ runId, dataVersion, benchmark: bench });
+        if (!bench.available && bench.reason === "provider_error") {
+          setBenchmarkError(
+            `辅助数据暂不可用：基准数据（${
+              bench.detail ?? "TDX 读取失败"
+            }）`
+          );
+        } else {
+          setBenchmarkError(null);
+        }
+      })
+      .catch((exc: unknown) => {
+        if (benchmarkSeq.current !== requestId) return;
+        if (benchmarkSourceRef.current !== "tdx") return;
+        if (loadedRunIdRef.current !== runId) return;
+        setBenchmarkError(
+          `辅助数据暂不可用：基准数据（${
+            exc instanceof Error ? exc.message : String(exc)
+          }）`
+        );
+      })
+      .finally(() => {
+        if (benchmarkSeq.current === requestId) setBenchmarkLoading(false);
+      });
+  }, [runId, analysis, benchmarkSource, tdxBenchmark, detailRefresh]);
 
   const selectRun = useCallback(
     (id: number) => {
@@ -814,6 +995,8 @@ export function AccountPage() {
       for (const [key, value] of current.entries()) {
         if (key === "from" || key.startsWith("sel_")) next.set(key, value);
       }
+      const sourceParam = current.get("benchmark_source");
+      if (sourceParam) next.set("benchmark_source", sourceParam);
       navigate(`/account?${next.toString()}`);
     },
     [activeView, searchString]
@@ -894,51 +1077,87 @@ export function AccountPage() {
     }
   }, [deleteTarget, loadRuns, searchString]);
 
-  const detailStartEquity =
-    activeSummary?.start_equity ??
-    selectedRun?.start_equity ??
-    selectedRun?.base_equity ??
-    selectedRun?.initial_cash ??
-    null;
-  const monthly = useMemo(
-    () => computeMonthlyReturns(detailMatchesRun ? snapshots : [], detailStartEquity),
-    [detailMatchesRun, snapshots, detailStartEquity]
-  );
-  const drawdownEpisode = useMemo(
-    () =>
-      computeDrawdownEpisode(
-        detailMatchesRun ? snapshots : [],
-        detailStartEquity,
-        {
-          startPeakEquity: selectedRun?.start_peak_equity ?? null,
-          maxDrawdown: detailMatchesRun ? maxDrawdown : null,
-        }
-      ),
-    [detailMatchesRun, snapshots, detailStartEquity, selectedRun?.start_peak_equity, maxDrawdown]
-  );
-  const benchmarkComparison = useMemo(
-    () =>
-      computeBenchmarkComparison(
-        detailMatchesRun ? snapshots : [],
-        detailMatchesRun ? benchmark : []
-      ),
-    [detailMatchesRun, snapshots, benchmark]
-  );
-  const sharpeFallback = useMemo(() => {
-    if (!detailMatchesRun) return null;
-    return computeSharpe(snapshots.map((row) => row.total_equity));
-  }, [detailMatchesRun, snapshots]);
-  // summary 明确给出 sharpe:null 时必须显示不可算，不能回退到本地重算覆盖 null。
-  const sharpe = activeSummary
-    ? activeSummary.sharpe === undefined
-      ? sharpeFallback
-      : activeSummary.sharpe
-    : detailMatchesRun
-      ? sharpeFallback
-      : null;
-  const contributionHighlights = useMemo(
-    () => getContributionHighlights(detailMatchesRun ? positionStats : null),
-    [detailMatchesRun, positionStats]
+  const analysisUnavailable =
+    detailMatchesRun && analysis != null && analysis.available === false;
+  const analysisUnavailableReason =
+    analysis?.empty_reason || "analysis_unavailable";
+  const monthly = analysis?.monthlyReturns ?? [];
+  const drawdownEpisode = analysis?.drawdownEpisode ?? EMPTY_DRAWDOWN_EPISODE;
+  const tdxCacheMatches =
+    benchmarkSource === "tdx" &&
+    tdxBenchmark != null &&
+    analysis != null &&
+    tdxBenchmark.runId === analysis.run_id &&
+    (analysis.data_version ?? null) === tdxBenchmark.dataVersion;
+  const tdxFailureBenchmark = useMemo<BenchmarkAnalysis | null>(() => {
+    if (benchmarkSource !== "tdx" || !benchmarkError || !analysis) return null;
+    return {
+      source: "tdx",
+      code: analysis.benchmark?.code ?? "SH000001",
+      name: analysis.benchmark?.name ?? "上证指数",
+      available: false,
+      reason: "provider_error",
+      detail: benchmarkError,
+      coverage: analysis.benchmark?.coverage ?? {},
+      points: [],
+      comparison: {
+        ...EMPTY_BENCHMARK_COMPARISON,
+        disclosure: benchmarkError,
+      },
+      same_start: {
+        ...EMPTY_SAME_START,
+        disclosure: benchmarkError,
+      },
+      same_start_display: [],
+    };
+  }, [analysis, benchmarkError, benchmarkSource]);
+  const activeBenchmark: BenchmarkAnalysis | null =
+    tdxCacheMatches && tdxBenchmark
+      ? tdxBenchmark.benchmark
+      : benchmarkSource === "tdx" && tdxFailureBenchmark
+        ? tdxFailureBenchmark
+        : analysis?.benchmark ?? null;
+  const benchmarkComparison =
+    activeBenchmark?.comparison ?? EMPTY_BENCHMARK_COMPARISON;
+  const sameStartBenchmark =
+    activeBenchmark?.same_start ?? EMPTY_SAME_START;
+  const sameStartDisplay = activeBenchmark?.same_start_display ?? [];
+  const contributionHighlights =
+    analysis?.contribution?.highlights ?? EMPTY_HIGHLIGHTS;
+  const groupsByDimension =
+    analysis?.groups ?? { buy: [], sell: [], hold: [], stock: [] };
+  const groupDrilldowns = analysis?.groupDrilldowns ?? {};
+  const topNegativeBuyGroup =
+    analysis?.diagnosis?.topNegativeBuyGroup ?? null;
+  const sharpe = activeSummary ? activeSummary.sharpe : null;
+  const benchmarkPending =
+    benchmarkSource === "tdx" &&
+    (benchmarkLoading ||
+      (detailMatchesRun &&
+        analysis != null &&
+        analysis.available === true &&
+        !tdxCacheMatches &&
+        !benchmarkError));
+  const refetchBenchmarkSource = useCallback(
+    (next: "local" | "tdx") => {
+      if (next === benchmarkSourceRef.current) return;
+      benchmarkSourceRef.current = next;
+      setBenchmarkSource(next);
+      if (next === "local") {
+        benchmarkSeq.current += 1;
+        setBenchmarkLoading(false);
+        setBenchmarkError(null);
+      } else {
+        setBenchmarkError(null);
+      }
+      navigate(
+        buildAccountUrl(searchString, {
+          benchmark_source: next === "local" ? "local" : null,
+        }),
+        { replace: false }
+      );
+    },
+    [searchString]
   );
 
   const filteredTrades = useMemo(
@@ -1386,6 +1605,24 @@ export function AccountPage() {
         </div>
       ) : selectedRun ? (
         <div className="grid gap-3" aria-busy={detailLoading && detailMatchesRun}>
+          {analysisUnavailable ? (
+            <div className="panel p-0" data-testid="analysis-unavailable">
+              <EmptyState
+                title="批次分析不可用"
+                description={`批次 #${selectedRun.id} 的分析结果不可用（原因：${analysisUnavailableReason}）；不会以 0 或普通空账户展示。`}
+                action={
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setDetailRefresh((n) => n + 1)}
+                  >
+                    重试分析
+                  </button>
+                }
+              />
+            </div>
+          ) : (
+            <>
           {detailLoading && detailMatchesRun ? (
             <span className="sr-only" role="status">
               正在更新批次详情…
@@ -1535,9 +1772,13 @@ export function AccountPage() {
                 <div className="min-w-0">
                   <EquityCurve
                     data={detailMatchesRun ? snapshots : []}
-                    benchmark={detailMatchesRun ? benchmark : []}
+                    sameStart={sameStartBenchmark}
+                    sameStartDisplay={sameStartDisplay}
+                    benchmarkMeta={activeBenchmark}
                     trades={detailMatchesRun ? trades : []}
                     benchmarkLoading={benchmarkPending}
+                    benchmarkSource={benchmarkSource}
+                    onBenchmarkSourceChange={refetchBenchmarkSource}
                   />
                   <p className="mt-2 text-caption text-ink-3">
                     {benchmarkPending ? "正在读取同起点基准…" : benchmarkComparison.disclosure}
@@ -1654,8 +1895,12 @@ export function AccountPage() {
                 trades={detailMatchesRun ? trades : []}
                 stats={detailMatchesRun ? positionStats : null}
                 ledgerRows={activeSummary?.ledger_rows ?? null}
+                highlights={contributionHighlights}
                 episode={drawdownEpisode}
                 monthly={monthly}
+                groupsByDimension={groupsByDimension}
+                groupDrilldowns={groupDrilldowns}
+                topNegativeGroup={topNegativeBuyGroup}
                 onSelectMonth={(row) =>
                   openDetailsForRange(
                     row.from,
@@ -1700,8 +1945,6 @@ export function AccountPage() {
             <div className="grid gap-3">
               <RunComparePanel
                 currentRun={selectedRun}
-                currentSummary={activeSummary}
-                currentSnapshots={detailMatchesRun ? snapshots : []}
                 runs={runs}
                 compareId={compareId}
                 onChangeCompare={updateCompare}
@@ -1709,6 +1952,8 @@ export function AccountPage() {
               <ExperimentPanel runId={selectedRun.id} isUserStrategy={selectedIsUser} />
             </div>
           ) : null}
+            </>
+          )}
         </div>
       ) : runs.length > 0 ? (
         <AccountViewSkeleton view={activeView} includeChrome />

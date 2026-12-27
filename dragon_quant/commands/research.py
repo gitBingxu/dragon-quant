@@ -75,6 +75,30 @@ def _human_scan_quality(payload: dict) -> None:
         print(f"warning: {error}")
 
 
+def _human_selection(payload: dict) -> None:
+    data = payload.get("data") or {}
+    print(f"analysis_version={data.get('analysis_version')} "
+          f"caliber={data.get('caliber')} available={data.get('available')} "
+          f"rows={(data.get('coverage') or {}).get('rows')}")
+    summary = data.get("summary") or {}
+    if summary:
+        print(f"summary total={summary.get('total')} "
+              f"completed={summary.get('completed')} "
+              f"win_rate_strict={summary.get('win_rate_strict')} "
+              f"win_rate_loose={summary.get('win_rate_loose')}")
+    trends = data.get("trends") or {}
+    for name in ("week", "month"):
+        rows = trends.get(name) or []
+        print(f"- {name} ({len(rows)} periods)")
+        for row in rows:
+            print(f"  {row.get('key')} {row.get('range')} "
+                  f"mature={row.get('matureCount')}/{row.get('totalRows')} "
+                  f"win={row.get('winRatePct')} avg={row.get('avgReturnPct')} "
+                  f"dd={row.get('avgDrawdownPct')}")
+    for warning in payload.get("warnings") or []:
+        print(f"warning: {warning}")
+
+
 def _human_account(payload: dict) -> None:
     data = payload.get("data") or {}
     if isinstance(data, list):
@@ -85,6 +109,25 @@ def _human_account(payload: dict) -> None:
     run_id = data.get("run_id") or run.get("run_id")
     print(f"run_id={run_id} available={data.get('available', True)} "
           f"ledger_truncated={data.get('ledger_truncated', False)}")
+    if data.get("analysis_version"):
+        print(f"analysis_version={data.get('analysis_version')} "
+              f"benchmark_source={(data.get('benchmark') or {}).get('source')} "
+              f"benchmark_available={(data.get('benchmark') or {}).get('available')}")
+        drawdown = data.get("drawdownEpisode") or {}
+        print(f"drawdown amountPct={drawdown.get('amountPct')} "
+              f"recovered={drawdown.get('recovered')} "
+              f"peak={drawdown.get('peakDate')} trough={drawdown.get('troughDate')}")
+        comparison = (data.get("benchmark") or {}).get("comparison") or {}
+        print(f"benchmark diffPctPoints={comparison.get('diffPctPoints')} "
+              f"reason={comparison.get('reason')}")
+        hist = data.get("comparison") or {}
+        if hist:
+            print(f"compare comparable={hist.get('comparable')} "
+                  f"reasons={hist.get('reasons')}")
+        contribution = data.get("contribution") or {}
+        highlights = contribution.get("highlights") or {}
+        print(f"contribution precision={highlights.get('precision')} "
+              f"ranking={len(contribution.get('ranking') or [])}")
     if summary:
         for key in ("start_equity", "final_equity", "total_return", "max_drawdown",
                     "sharpe", "trade_count", "win_rate", "fees", "period_pnl_amount",
@@ -127,6 +170,8 @@ def _print_human(payload: dict) -> None:
         _human_rows(payload)
     elif command == "research scan-quality":
         _human_scan_quality(payload)
+    elif command == "research selection":
+        _human_selection(payload)
     elif command == "research account":
         _human_account(payload)
     elif command == "research strategy":
@@ -145,6 +190,9 @@ def _request(args) -> dict:
         return {"dataset": args.dataset}
     if action == "scan-quality":
         return {"date_from": args.from_date, "date_to": args.to_date}
+    if action == "selection":
+        return {"date_from": args.from_date, "date_to": args.to_date,
+                "caliber": args.caliber}
     if action == "account":
         return {"run_id": args.run_id, "view": args.view}
     if action == "signals":
@@ -185,9 +233,21 @@ def _dispatch(args) -> dict:
             include_samples=bool(getattr(args, "include_samples", False)),
             sample_limit=getattr(args, "sample_limit", None),
             sample_cursor=getattr(args, "sample_cursor", None))
+    if action == "selection":
+        return research.selection(
+            date_from=args.from_date, date_to=args.to_date,
+            caliber=args.caliber, code=args.code, name=args.name,
+            score_min=args.score_min, score_max=args.score_max,
+            return_min=args.return_min, return_max=args.return_max,
+            drawdown_min=args.drawdown_min,
+            drawdown_max=args.drawdown_max,
+            version_min=args.version_min, version_max=args.version_max)
     if action == "account":
-        return research.account(run_id=args.run_id, view=args.view,
-                                limit=args.limit, cursor=args.cursor)
+        return research.account(
+            run_id=args.run_id, view=args.view,
+            limit=args.limit, cursor=args.cursor,
+            compare_run_id=getattr(args, "compare_run_id", None),
+            benchmark_source=getattr(args, "benchmark_source", "local"))
     if action == "signals":
         return research.signals(date_from=args.from_date, date_to=args.to_date,
                                 code=args.code, status=args.status,

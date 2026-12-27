@@ -1232,13 +1232,43 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                                   default=None, help="样本账本上一页游标")
     research_quality.add_argument("--json", dest="json", action="store_true")
 
+    research_selection = research_subs.add_parser(
+        "selection",
+        help="最终入榜周/月趋势与汇总（只读；状态筛选不裁剪趋势）",
+        usage=("dragon-quant research selection --from D --to D "
+               "[--caliber strict|loose] [filters] [--json]"))
+    research_selection.add_argument("--from", dest="from_date", required=True)
+    research_selection.add_argument("--to", dest="to_date", required=True)
+    research_selection.add_argument("--caliber", default="strict",
+                                    choices=("strict", "loose"))
+    research_selection.add_argument("--code", default=None,
+                                    help="股票代码包含匹配（与页面筛选同口径）")
+    research_selection.add_argument("--name", default=None,
+                                    help="股票名称包含匹配")
+    research_selection.add_argument("--score-min", dest="score_min", default=None)
+    research_selection.add_argument("--score-max", dest="score_max", default=None)
+    research_selection.add_argument("--return-min", dest="return_min", default=None)
+    research_selection.add_argument("--return-max", dest="return_max", default=None)
+    research_selection.add_argument("--drawdown-min", dest="drawdown_min", default=None)
+    research_selection.add_argument("--drawdown-max", dest="drawdown_max", default=None)
+    research_selection.add_argument("--version-min", dest="version_min", default=None)
+    research_selection.add_argument("--version-max", dest="version_max", default=None)
+    research_selection.add_argument("--json", dest="json", action="store_true")
+
     research_account = research_subs.add_parser(
         "account", help="账户结果读回（不触发回测）",
-        usage="dragon-quant research account --run-id N [--view VIEW] [--json]")
+        usage=("dragon-quant research account --run-id N "
+               "[--view summary|analysis|snapshots|trades|positions|events] "
+               "[--compare-run-id M] [--benchmark-source local|tdx] [--json]"))
     research_account.add_argument("--run-id", dest="run_id", type=int, required=True)
     research_account.add_argument(
         "--view", default="summary",
-        choices=("summary", "snapshots", "trades", "positions", "events"))
+        choices=("summary", "analysis", "snapshots", "trades", "positions",
+                 "events"))
+    research_account.add_argument("--compare-run-id", dest="compare_run_id",
+                                  type=int, default=None)
+    research_account.add_argument("--benchmark-source", dest="benchmark_source",
+                                  choices=("local", "tdx"), default="local")
     research_account.add_argument("--limit", type=int, default=100)
     research_account.add_argument("--cursor", default=None)
     research_account.add_argument("--json", dest="json", action="store_true")

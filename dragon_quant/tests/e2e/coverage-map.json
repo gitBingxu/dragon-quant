@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "description": "M1F2 machine-checkable coverage map: every parser node (90), hidden alias, invocation fact, and independent entry maps to real tests under dragon_quant/tests/e2e.",
+  "description": "M1F2 machine-checkable coverage map: every parser node (91), hidden alias, invocation fact, and independent entry maps to real tests under dragon_quant/tests/e2e.",
   "parser_snapshot": {
     "source": "/tmp/dragon-quant-architecture-research/parser_dump.json",
     "sha256": "e94d05c64c1e97111b0c209ac695d3e3792b8a46dd7e5620a200fa709e034d49",
-    "node_count": 90,
+    "node_count": 91,
     "top_level_count": 22,
     "nodes": [
       {
@@ -674,15 +674,38 @@
         ]
       },
       {
+        "command": "research selection",
+        "flags": [
+          "--caliber",
+          "--code",
+          "--drawdown-max",
+          "--drawdown-min",
+          "--from",
+          "--help",
+          "--json",
+          "--name",
+          "--return-max",
+          "--return-min",
+          "--score-max",
+          "--score-min",
+          "--to",
+          "--version-max",
+          "--version-min",
+          "-h"
+        ]
+      },
+      {
         "command": "research account",
         "flags": [
-          "-h",
+          "--benchmark-source",
+          "--compare-run-id",
+          "--cursor",
           "--help",
+          "--json",
+          "--limit",
           "--run-id",
           "--view",
-          "--limit",
-          "--cursor",
-          "--json"
+          "-h"
         ]
       },
       {
@@ -1519,9 +1542,10 @@
       },
       "research account": {
         "tests": [
-          "dragon_quant/tests/e2e/test_research.py::test_research_read_only_commands_degrade_without_writing"
+          "dragon_quant/tests/e2e/test_research.py::test_research_read_only_commands_degrade_without_writing",
+          "dragon_quant/tests/e2e/test_research.py::test_research_selection_and_account_analysis_empty_are_explainable"
         ],
-        "notes": "Missing run/DB is explainable empty state."
+        "notes": "summary/analysis readback; analysis default local offline and missing run/DB degrades with empty_reason."
       },
       "research signals": {
         "tests": [
@@ -1700,6 +1724,12 @@
           "dragon_quant/tests/e2e/test_sim_trade.py::test_st11_logs_help_readonly_query_and_invalid_params"
         ],
         "notes": "只读事件日志查询：叶子帮助/无数据零写入/非法参数拒绝。"
+      },
+      "research selection": {
+        "tests": [
+          "dragon_quant/tests/e2e/test_research.py::test_research_selection_and_account_analysis_empty_are_explainable"
+        ],
+        "notes": "CLI read-only selection analysis; trend uses unfiltered-by-status rows; missing DB degrades without writes."
       }
     },
     "hidden_aliases": {

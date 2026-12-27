@@ -22,6 +22,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from dragon_quant.review.strict_metrics import is_valid_bar
 
 from .bars_loader import BarsTruncated, load_bars_resilient
+from .scan_analysis import attach_horizon_views
 
 from .stats import (
     BOOTSTRAP_MIN_SAMPLES,
@@ -330,7 +331,7 @@ def build_scan_quality(*,
 
     status = ("ok" if baseline["valid"] > 0
               else "insufficient_data")
-    return {
+    payload = {
         "status": status,
         "reason": None if baseline["valid"] else "no_mature_samples",
         "evaluation_version": SCAN_QUALITY_VERSION,
@@ -395,6 +396,7 @@ def build_scan_quality(*,
         ],
         **({"samples": records} if include_samples else {}),
     }
+    return attach_horizon_views(payload)
 
 
 def _base_record(row: Mapping[str, Any], day: str,
@@ -424,7 +426,7 @@ def _base_record(row: Mapping[str, Any], day: str,
 def _empty(date_from: str, date_to: str, horizons: list[int],
            cost_bps: float, *, reason: str, calendar: Sequence[str],
            read_errors: Optional[list[str]] = None) -> dict:
-    return {
+    payload = {
         "status": "insufficient_data",
         "reason": reason,
         "evaluation_version": SCAN_QUALITY_VERSION,
@@ -449,6 +451,7 @@ def _empty(date_from: str, date_to: str, horizons: list[int],
         "warnings": [],
         "caveats": [],
     }
+    return attach_horizon_views(payload)
 
 
 # ─── 共享用例：读取编排（CLI 与 Web 相同 fixture 必须同结果）───────────────

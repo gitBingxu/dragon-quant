@@ -28,7 +28,7 @@ export function Section({
               <p className={`panel-desc ${descriptionClassName}`}>{description}</p>
             ) : null}
           </div>
-          {right ? <div className="flex shrink-0 items-center gap-2">{right}</div> : null}
+          {right ? <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">{right}</div> : null}
         </header>
       ) : null}
       <div className={bodyClassName}>{children}</div>

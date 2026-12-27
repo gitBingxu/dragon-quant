@@ -9,12 +9,6 @@ interface Row {
   relativePct: number | null;
 }
 
-function finite(value: unknown): number | null {
-  if (value == null || value === "") return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
-
 function fmtSignedPoints(value: number | null): string {
   if (value == null) return "—";
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}`;
@@ -95,28 +89,29 @@ const COLUMNS: Column<Row>[] = [
 export function EquityDataTable({
   data,
   benchmark,
+  sameStartDisplay = [],
 }: {
   data: AccountSnapshot[];
   benchmark: AccountBenchmarkPoint[];
+  sameStartDisplay?: Array<{
+    trade_date: string;
+    sameStartAccountPct: number | null;
+    benchmarkCumulativeReturn: number | null;
+    relativePct: number | null;
+  }>;
 }) {
   const byDate = new Map(benchmark.map((point) => [point.trade_date, point]));
-  const firstEquity = finite(data[0]?.total_equity);
+  const displayByDate = new Map(
+    sameStartDisplay.map((row) => [row.trade_date, row])
+  );
   const rows: Row[] = data.map((snapshot) => {
-    const equity = finite(snapshot.total_equity);
     const benchmarkPoint = byDate.get(snapshot.trade_date) ?? null;
-    const sameStartAccountPct =
-      firstEquity != null && firstEquity > 0 && equity != null
-        ? (equity / firstEquity - 1) * 100
-        : null;
-    const benchCum = finite(benchmarkPoint?.cumulative_return);
+    const display = displayByDate.get(snapshot.trade_date);
     return {
       snapshot,
       benchmark: benchmarkPoint,
-      sameStartAccountPct,
-      relativePct:
-        sameStartAccountPct != null && benchCum != null
-          ? sameStartAccountPct - benchCum
-          : null,
+      sameStartAccountPct: display?.sameStartAccountPct ?? null,
+      relativePct: display?.relativePct ?? null,
     };
   });
   return (

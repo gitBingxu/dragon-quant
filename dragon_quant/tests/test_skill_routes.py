@@ -28,8 +28,8 @@ ALLOWED_TOP = {
 ALLOWED_DATA = {"quote", "kline", "minute", "batch-quote"}
 ALLOWED_FACTOR = {"build", "list", "status", "query", "export", "eval",
                   "decision-review"}
-ALLOWED_RESEARCH = {"datasets", "schema", "query", "scan-quality", "account",
-                    "signals", "snapshots", "strategy", "experiments"}
+ALLOWED_RESEARCH = {"datasets", "schema", "query", "scan-quality", "selection",
+                    "account", "signals", "snapshots", "strategy", "experiments"}
 ALLOWED_WORKSPACE = {"init", "check"}
 ALLOWED_STRATEGY = {"list", "current", "validate", "use"}
 ALLOWED_SIM_TRADE = {"start", "status", "stop", "check", "logs", "config"}

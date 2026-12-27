@@ -226,9 +226,11 @@ export interface DragonFilters {
 export async function fetchDragons(
   filters: DragonFilters
 ): Promise<{ data: Dragon[]; count: number; summary: Summary;
-  coverage?: Summary }> {
+  coverage?: Summary;
+  analysis?: import("./research").SelectionAnalysis }> {
   const params = new URLSearchParams();
   params.set("source", DRAGON_SOURCE);
+  params.set("include_analysis", "1");
   const keys: (keyof DragonFilters)[] = [
     "review_caliber",
     "code",

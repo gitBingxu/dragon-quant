@@ -60,7 +60,7 @@ metadata:
 7. **账户回测**：先引导区间/资金，再回测，再用 `dashboard` 打开账户页（URL `/account`）。
 8. **因子入库**：内建三组固定名单 + 显式 workspace 用户因子的 `factor build --only`，以及代表因子 `factor query` 读回。
 9. **可视化面板**：`dashboard`（T0 长驻，**启动本身不回测、不写业务记录，默认不生成 BS 派生数据**；本机 CLI 默认允许用户显式保存策略选择与执行 workspace 用户策略，`--no-workspace-writes`/`DQ_DASHBOARD_WORKSPACE_WRITES=0` 可关闭；显式 `--bs-autogen`/`DQ_BS_AUTOGEN=1` 才开启 BS 生成，此时按 T1 确认）；缺 `[web]` 时只给手动安装指令，禁止 `--yes` 自动安装。
-10. **研究读回与对照实验**：`research datasets/schema/query/scan-quality/account/signals/snapshots/strategy` 与 `research experiments list/show` 为 T0 只读；`research experiments run` 是 T1，必须 `--run-id N --confirm`。用于扫描诊断、识别质量归因、历史证据读回与策略消融；不构造 provider、不自动推广结论。详细问题→覆盖→样本→基线→实验流程见 `references/research.md`，数据集导航见 `references/datasets.md`。
+10. **研究读回与对照实验**：`research datasets/schema/query/scan-quality/selection/account/signals/snapshots/strategy` 与 `research experiments list/show` 为 T0 只读；`research account --view analysis` 聚合核心指标/回撤/基准/贡献/分组下钻/历史比较，`research selection` 输出最终榜单周/月趋势与汇总。默认全部离线不构造 provider、不写库；**唯一联网例外**是显式 `research account --view analysis --benchmark-source tdx`（读取不复权指数真实收盘，缺日不向前填充、缺首尾不输出差值；CLI/API 默认 `benchmark_source=local` 离线，Web Dashboard 无 URL 参数默认 TDX，显式 `?benchmark_source=local` 深链离线）。`research experiments run` 是 T1，必须真实 `--run-id N --confirm`。用于扫描诊断、识别质量归因、历史证据读回与策略消融；不自动推广结论。详细命令/真实 run_id/严格宽松/字段单位/缺样本与实验读回见 `references/research.md`，数据集导航见 `references/datasets.md`。
 11. **自定义策略与用户因子**：`workspace init/check`、`strategy list/current/validate/use`、workspace 用户因子的 `factor build/list/query/eval/export`，以及 `review-account` 的 `--workspace/--strategy`。完整渐进流程、FactorSpec/Strategy 契约与最小示例见 `references/workspace.md`；workspace 源码编辑属于用户已授权的开发任务，不逐文件重复确认。
 12. **自动模拟交易管理**：仅仿真账户的 `sim-trade start/status/stop/check/logs/config show/config set --token-stdin`（完整路由、意图选择、凭证安全与状态机话术见 `references/sim-trade.md`）。用户明确指定仿真账户后说“开启/关闭/配置”即构成该动作 T1 授权，不反复确认；不开放实盘、手工下单、清配置或恢复路由，不跨日自动重启，也不因研究/复盘/回测隐式启动；`logs` 仅只读查询，health 为诊断提示不改变业务权限语义。
 
@@ -75,9 +75,12 @@ metadata:
   （成熟且有效的严格口径）与原始扫描候选对照（`research scan-quality`）；说明分子/分母、
   成熟度、排除原因与基准差。事后机会只能称「机会质量/错失机会描述」。
 - **账户策略质量是否改善**：需要同一区间、资金、成本、上游候选母集与策略版本的
-  `review-account --json` 批次（取得真实 `run_id`）；再用 `research experiments run --run-id N --confirm`
-  显式生成消融结果，比较权益/回撤/交易数/盈利率与基线差；样本不足、版本不一致或
-  `status=insufficient_evidence` 时明确「不可比/证据不足」，`no_change` 不能当改进。
+  `review-account --json` 批次（取得真实 `run_id`，不用“最新批次”猜）；用
+  `research account --run-id N --view analysis [--compare-run-id M]` 读共享指标/回撤/基准/贡献/分组证据，
+  再用 `research experiments list/show --run-id N` 读已存实验报告（查看不重算）；
+  只有 `research experiments run --run-id N --confirm` 才显式生成消融，比较权益/回撤/交易数/盈利率与基线差。
+  样本不足、版本不一致、区间/快照覆盖/期初状态/费用假设/行情质量不可核实或 `status=insufficient_evidence`
+  时明确「不可比/证据不足」，历史比较只描述差异，`no_change` 不能当改进；缺失用 null/empty_reason，不填 0。
 - 两者都不能由单次结果推广默认策略；不自动改权重、阈值或参数。
 
 ## 自定义策略与用户因子（workspace）

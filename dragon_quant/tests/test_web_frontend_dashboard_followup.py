@@ -146,10 +146,21 @@ def test_accuracy_board_separates_ratio_and_percentage_points():
 
 def test_account_core_calls_degrade_independently():
     page = _read(ACCOUNT_PAGE)
-    assert "Promise.allSettled([" in page
-    assert "failures.length === 4" in page
+    # 核心分析与辅助请求独立完成：慢事件/基准不能阻塞核心数据。
+    core_start = page.index("fetchAccountAnalysis(runId, {")
+    events_start = page.index("fetchAccountEvents(runId)", core_start)
+    core_request = page[core_start:events_start]
+    assert 'benchmarkSource: "local"' in core_request
+    assert "setDetailLoading(false)" in core_request
+    assert "setDetailError(" in core_request
+    assert "setEventsError(" in page[events_start:]
     assert "partialError" in page
+    assert "benchmarkError" in page
+    assert "fetchAccountAnalysis(" in page
+    assert "fetchAccountEvents(" in page
     assert "requestSeq.current === requestId" in page
+    assert "computeMonthlyReturns" not in page
+    assert "computeDrawdownEpisode" not in page
 
 
 def test_research_page_has_ordered_requests_and_chinese_copy():

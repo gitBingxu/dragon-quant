@@ -122,6 +122,13 @@ python -m dragon_quant data cookie-fetch    # 不启浏览器、不访问网络�
 - 最终入榜默认严格口径，严格/宽松各自成熟分母独立：命中条件与后端一致（五日最大潜在涨幅 > 0 且峰值前不利波动 > −5，NULL 不算命中）；严格已审 completed 排除 `PARTIAL_REASONS`，宽松命中分母是宽松 completed 与严格成熟交集。周/月趋势同时展示命中率与分母、平均最大潜在涨幅、峰值前不利波动，部分样本与待重算分列，并可下钻到榜单筛选。1/3/5 日窗口固定可切，非主窗口只展示该窗口指标；整体 3 日不足时 1 日有效样本仍可查看。缺否决候选保留 `coverage_gap`，不推断漏选率。
 - 选股区间可一键查看日期重叠的历史回测（列出实际覆盖期供选择），日期重叠仅定位复查方向，不证明交易来源于扫描，也不计算机会转化率/漏买损失。
 
+## 共享选股分析（2026-12-27）
+
+- 业务计算集中在 `dragon_quant/research/scan_analysis.py`（纯函数，无 I/O）：`compute_horizon_view` 把 scan-quality 的 1/3/5 日分组换算为页面使用的有效样本/均值/正收益率/相对全候选均值差/mainWindowExtra，`compute_selection_trend` 计算最终入榜周/月趋势与严格/宽松成熟分母、部分/待重算分列；`build_selection_analysis` 统一组装带版本的分析对象。
+- `scan_quality.build_scan_quality` 触发时附带 `horizon_options=[1,3,5]`、`primary_horizon=3`、`horizon_views`（每个窗口均为同一 TS 字段形状 camelCase）；Web `/api/research/scan-quality` 直接复用，前端不再计算窗口差值。主窗口额外指标只在 3 日窗口返回。
+- CLI `research selection --from D --to D [--caliber strict|loose] [filters] [--json]` 从只读库用与 `/api/dragons` 相同的筛选/去重/成熟度/规范化口径（owner `query_dragons_readonly`，零 DDL/零 sidecar）生成周/月趋势与 summary；HTTP `/api/research/selection` 返回同一 envelope；`/api/dragons?include_analysis=1` 显式 opt-in 在同一响应追加 `analysis`，默认冻结响应键集不变。若请求带 `status`，趋势仍使用同一已应用筛选但未按状态截断的行集（状态只影响明细）。
+- 字段/单位：`analysis_version=selection_analysis_v1`，`trends.{week,month}[]` 使用 TS 字段形状（`totalRows/matureCount/winCount/avgReturnCount/drawdownCount/pendingCount/pendingRecomputeCount/partialCount/otherCount/winRatePct/avgReturnPct/avgDrawdownPct`），胜率是 0–100 百分数、收益/回撤/差值为百分点；严格口径成熟=严格已审 completed 且排除 `PARTIAL_REASONS`，宽松成熟=宽松 completed ∩ 严格成熟；命中条件=收益 > 0 且峰值前不利波动 > -5（缺失不计命中）。`filters` 回显有效过滤（不含 status），`coverage.rows` 为最终行数；与 scan-quality 原始候选分母不同，不得相减推算。
+
 ## research 读回（2026-11-06）
 
 - `scan/storage/research_reads.py` 是 owner 侧严格只读适配（`mode=ro`）：`scan_runs` / `scan_candidates` / `dragons` / `review_strict` / `scan_dates` / `contributions_by_date`。字段与既有 `scans.py` 投影一致，不建表、不写 WAL。

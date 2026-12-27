@@ -69,6 +69,9 @@ def list_dragons(request: Request, dragons=Depends(dragon_repository),
     return compat.dragons_payload(
         dragons, request.query_params, request.app.state.settings.default_source,
         maturity_cutoff=_pending_maturity_cutoff(load_calendar, clock),
+        include_analysis=str(
+            request.query_params.get("include_analysis", "")).strip().lower()
+        in ("1", "true", "yes", "on"),
     )
 
 

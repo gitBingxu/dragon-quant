@@ -232,6 +232,9 @@ def execute(*, env: Mapping[str, str] | None = None,
 
         from dragon_quant.sim_trade.config import load_config, validate_for_run
         from dragon_quant.sim_trade.main import run_sim_trade
+        from dragon_quant.sim_trade.trust import (
+            normalize_authorization_identity, simulation_authorization_identity,
+        )
         from dragon_quant.sim_trade.loop import SHANGHAI
         from dragon_quant.infra import clock as runtime_clock
 
@@ -271,6 +274,11 @@ def execute(*, env: Mapping[str, str] | None = None,
             mismatches.append("endpoint")
         if str(cfg.sidecar_cmd or "") != str(frozen_cfg.get("sidecar_cmd") or ""):
             mismatches.append("sidecar_cmd")
+        frozen_authorization = normalize_authorization_identity(
+            frozen.get("simulation_authorization"))
+        current_authorization = simulation_authorization_identity(cfg)
+        if frozen_authorization != current_authorization:
+            mismatches.append("simulation_authorization")
         if mismatches:
             message = ("配置在启动过程中已变化，冻结账户/策略/终端不一致："
                        + ", ".join(mismatches))

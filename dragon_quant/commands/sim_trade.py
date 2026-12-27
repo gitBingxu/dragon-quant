@@ -740,6 +740,7 @@ def _config_set(args, sim_main) -> dict:
         "endpoint": getattr(args, "endpoint", None),
         "sidecar_cmd": getattr(args, "sidecar_cmd", None),
     }
+    confirm = bool(getattr(args, "confirm_simulation_account", False))
     token = getattr(args, "token", None)
     token_stdin = bool(getattr(args, "token_stdin", False))
     if token is not None:
@@ -762,13 +763,15 @@ def _config_set(args, sim_main) -> dict:
     if token is not None:
         updates["token"] = token
     effective = {k: v for k, v in updates.items() if v is not None}
-    if not effective:
+    if not effective and not confirm:
         raise ValueError("没有提供任何配置字段（可用: --account-id/--token-stdin/"
-                         "--strategy-id/--endpoint/--sidecar-cmd）")
+                         "--strategy-id/--endpoint/--sidecar-cmd/"
+                         "--confirm-simulation-account）")
     existing = sim_main.load_config(env={})
     if not updates.get("token") and not existing.token:
         raise ValueError("缺少 token：请用 --token-stdin（或交互终端无回显输入）")
-    path, _saved = sim_main.save_config(updates)
+    path, _saved = sim_main.save_config(
+        updates, confirm_simulation_account=confirm)
     return sim_main.show_config(env={}, path=path)
 
 
@@ -785,6 +788,8 @@ def _print_config_lines(payload: dict) -> None:
     print(f"  endpoint: {payload.get('endpoint') or '—'}{src('endpoint')}")
     print(f"  sidecar_cmd: {payload.get('sidecar_cmd') or '（默认）'}{src('sidecar_cmd')}")
     print(f"  token: {token}{src('token')}")
+    confirmed = bool(payload.get("simulation_account_confirmed"))
+    print("  仿真账户确认: " + ("已确认（confirmed_config）" if confirmed else "未确认"))
 
 
 def _resolve_selection(workspace, strategy_name):

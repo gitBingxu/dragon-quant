@@ -1026,6 +1026,9 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                          help="掘金终端服务地址 HOST:PORT")
     cfg_set.add_argument("--sidecar-cmd", default=None,
                          help="sidecar 启动命令（如 Docker 命令）")
+    cfg_set.add_argument(
+        "--confirm-simulation-account", action="store_true",
+        help="显式确认当前本地配置的账户/终端策略/终端地址为仿真账户绑定")
     cfg_set.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
     cfg_show = sim_cfg_subs.add_parser(
         "show", help="查看生效配置（token 掩码）",

@@ -15,8 +15,13 @@ import os
 import sys
 import time
 
-STATE = {"orders": [], "exec_reports": [], "seq": 0}
+STATE = {"orders": [], "exec_reports": [], "seq": 0,
+         "account_id": "", "binding": {}}
 MODE = os.environ.get("DQ_FAKE_SIDECAR_MODE", "normal")
+CAPABILITIES = ["simulation_evidence_v1", "trading_dates_v1",
+                "execution_reports_v1", "configured_simulation_account_v1"]
+BINDING_KEYS = ("account_id", "strategy_id", "endpoint")
+KNOWN_REASON = "sdk_no_trusted_channel_type_api"
 
 
 def _log(method: str, params: dict, ok: bool, id_):
@@ -92,10 +97,34 @@ def _simulation_evidence(account_id: str) -> dict:
                 "source": "gm_account_channel", "account_type": "simulate",
                 "channel_type": "Type_Simulate", "channel_id": "chan-sim-1",
                 "reason": ""}
+    if mode in ("known_unverified", "sdk_no_trusted_channel_type_api"):
+        return {"schema": 1, "account_id": account_id,
+                "source": "unverified", "account_type": "unverified",
+                "channel_type": "unknown", "channel_id": "",
+                "reason": KNOWN_REASON}
     return {"schema": 1, "account_id": account_id,
             "source": "unverified", "account_type": "unverified",
             "channel_type": "unknown", "channel_id": "",
             "reason": "fake_unverified"}
+
+
+def _binding_valid(binding, *, account_id: str, strategy_id: str,
+                   endpoint: str) -> bool:
+    if not isinstance(binding, dict) or set(binding.keys()) != set(BINDING_KEYS):
+        return False
+    if not all(isinstance(binding.get(key), str)
+               and binding.get(key).strip() for key in BINDING_KEYS):
+        return False
+    return (binding["account_id"].strip() == str(account_id)
+            and binding["strategy_id"].strip() == str(strategy_id)
+            and binding["endpoint"].strip() == str(endpoint))
+
+
+def _maybe_fail_method(method: str) -> None:
+    raw = os.environ.get("DQ_FAKE_SIDECAR_FAIL_METHOD", "")
+    names = {item.strip() for item in raw.split(",") if item.strip()}
+    if method in names:
+        raise FakeError("broker_error", f"fake {method} failure")
 
 
 def _handle(request_id, method, params, account_id, logged_in):
@@ -104,9 +133,14 @@ def _handle(request_id, method, params, account_id, logged_in):
             return {"protocol": 1, "sdk_available": False, "detail": "fake sdk missing"}
         if MODE == "old_sidecar":
             return {"protocol": 1, "sdk_available": True, "gm_version": "fake-3.0.194"}
+        if MODE == "old_no_configured":
+            return {"protocol": 1, "sdk_available": True,
+                    "gm_version": "fake-3.0.194",
+                    "capabilities": ["simulation_evidence_v1",
+                                     "trading_dates_v1",
+                                     "execution_reports_v1"]}
         return {"protocol": 1, "sdk_available": True, "gm_version": "fake-3.0.194",
-                "capabilities": ["simulation_evidence_v1", "trading_dates_v1",
-                                 "execution_reports_v1"]}
+                "capabilities": list(CAPABILITIES)}
     if method == "login":
         if MODE == "bad_login":
             raise FakeError("login_failed", "模拟账户登录失败")
@@ -116,15 +150,29 @@ def _handle(request_id, method, params, account_id, logged_in):
                 and params.get("strategy_id") and params.get("endpoint")):
             raise FakeError("bad_request", "缺少登录参数")
         account_id = str(params["account_id"])
+        binding = params.get("simulation_binding")
+        if binding is not None and not _binding_valid(
+                binding, account_id=account_id,
+                strategy_id=str(params["strategy_id"]),
+                endpoint=str(params["endpoint"])):
+            raise FakeError("simulation_binding_invalid", "绑定与登录输入不一致")
+        STATE["account_id"] = account_id
+        STATE["strategy_id"] = str(params.get("strategy_id") or "")
+        STATE["endpoint"] = str(params.get("endpoint") or "")
+        STATE["binding"] = dict(binding) if isinstance(binding, dict) else {}
+        cash = _cash(account_id)
+        if binding is not None and str(cash.get("account_id") or "") != account_id:
+            raise FakeError("simulation_binding_account_mismatch",
+                            "登录返回资金账户与绑定不一致")
         return {"account_id": account_id, "accounts": [account_id],
-                "cash": _cash(account_id),
+                "cash": cash,
                 "simulation_evidence": _simulation_evidence(account_id),
-                "capabilities": ["simulation_evidence_v1", "trading_dates_v1",
-                                 "execution_reports_v1"]}
+                "capabilities": list(CAPABILITIES)}
     if method == "shutdown":
         return {"stopped": True}
     if not logged_in:
         raise FakeError("not_logged_in", "尚未登录")
+    _maybe_fail_method(method)
     if method == "get_cash":
         return {"cash": _cash(account_id)}
     if method == "get_positions":
@@ -146,8 +194,29 @@ def _handle(request_id, method, params, account_id, logged_in):
         return {"dates": []}
     if method == "order_volume":
         evidence = _simulation_evidence(account_id)
-        if evidence.get("account_type") != "simulate":
-            raise FakeError("simulation_unverified", "账户仿真证据未验证，拒绝发送委托")
+        binding = STATE.get("binding") or {}
+        evidence_ok = (evidence.get("account_type") == "simulate"
+                       and evidence.get("source") == "gm_account_channel")
+        binding_ok = bool(
+            evidence.get("source") == "unverified"
+            and evidence.get("account_type") == "unverified"
+            and evidence.get("channel_type") == "unknown"
+            and not str(evidence.get("channel_id") or "").strip()
+            and evidence.get("reason") == KNOWN_REASON
+            and _binding_valid(binding, account_id=account_id,
+                               strategy_id=str(STATE.get("strategy_id") or ""),
+                               endpoint=str(STATE.get("endpoint") or "")))
+        if not (evidence_ok or binding_ok):
+            raise FakeError("simulation_unverified",
+                            "账户仿真证据未验证且无有效绑定，拒绝发送委托")
+        cash_now = _cash(account_id)
+        if str(cash_now.get("account_id") or "") != account_id:
+            raise FakeError("simulation_account_mismatch",
+                            "下单前复核资金账户不一致")
+        if binding_ok and str(cash_now.get("account_id") or "") != str(
+                binding.get("account_id") or ""):
+            raise FakeError("simulation_account_mismatch",
+                            "下单前复核账户与绑定不一致")
         if MODE == "empty":
             return {"orders": []}
         STATE["seq"] += 1

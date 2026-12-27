@@ -346,11 +346,15 @@ def _optional_broker_snapshot(account_id: str, *, services=None,
         broker.connect()
         try:
             from dragon_quant.sim_trade.trust import (
-                check_broker_simulation,
+                check_broker_simulation, config_simulation_authorization,
             )
+            authorization = config_simulation_authorization(cfg)
             sim_ok, sim_reason, sim_public = check_broker_simulation(
-                broker, account_id)
-            cash = normalize_cash(broker.get_cash())
+                broker, account_id, authorization=authorization)
+            raw_cash = broker.get_cash()
+            if not isinstance(raw_cash, dict):
+                raise ValueError("invalid_cash_payload")
+            cash = normalize_cash(raw_cash)
             broker_account = str(cash.get("account_id") or "").strip()
             if not broker_account or broker_account != account_id:
                 return {
@@ -359,6 +363,8 @@ def _optional_broker_snapshot(account_id: str, *, services=None,
                     "simulation_ok": bool(sim_ok),
                     "simulation_error": sim_reason or None,
                     "simulation_evidence": sim_public,
+                    "simulation_authorization": sim_public.get(
+                        "authorization_source") or "",
                     "identity_error": "account_identity_mismatch",
                 }, [
                     "account_identity_mismatch: 券商资金账户身份未验证"
@@ -370,13 +376,20 @@ def _optional_broker_snapshot(account_id: str, *, services=None,
                     "simulation_ok": False,
                     "simulation_error": sim_reason,
                     "simulation_evidence": sim_public,
+                    "simulation_authorization": "",
                 }, [
                     f"{sim_reason or 'simulation_evidence_unverified'}: "
                     "券商仿真证据未验证"]
             from dragon_quant.sim_trade.ledger import _normalize_validated_position
+            raw_positions = broker.get_positions()
+            raw_orders = broker.get_orders()
+            if not isinstance(raw_positions, list):
+                raise ValueError("invalid_position_payload")
+            if not isinstance(raw_orders, list):
+                raise ValueError("invalid_order_payload")
             positions = []
             snap_diag = []
-            for raw_pos in broker.get_positions() or []:
+            for raw_pos in raw_positions:
                 norm, problem, _permanent = _normalize_validated_position(
                     raw_pos, account_id)
                 if problem:
@@ -387,11 +400,13 @@ def _optional_broker_snapshot(account_id: str, *, services=None,
             snapshot = {
                 "cash": cash,
                 "positions": positions,
-                "orders": [normalize_order(o) for o in broker.get_orders()],
+                "orders": [normalize_order(o) for o in raw_orders],
                 "identity_ok": True,
                 "simulation_ok": True,
                 "simulation_error": None,
                 "simulation_evidence": sim_public,
+                "simulation_authorization": sim_public.get(
+                    "authorization_source") or "",
                 "diagnostics": snap_diag,
             }
         finally:

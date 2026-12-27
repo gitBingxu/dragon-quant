@@ -497,12 +497,12 @@ def test_kr1_simulation_evidence_gate_blocks_both_sides_and_check():
                                "available": 1000, "vwap": 10.0,
                                "price": 10.0}])
         data = FakeLiveData(opening=10.0, minute_path=lambda i, ts: 9.5)
-        payload = _run_cli_like(
-            clock=_StepClock([f"{DAY}T09:32:30+08:00"]),
-            data=data, broker=broker, prep_fn=_prep_ok, once=True)
+        with pytest.raises(sim_main.AccountSnapshotError):
+            _run_cli_like(
+                clock=_StepClock([f"{DAY}T09:32:30+08:00"]),
+                data=data, broker=broker, prep_fn=_prep_ok, once=True)
         assert broker.calls == [], (mode, broker.calls)
         assert sim_storage.list_orders(account_id="acct-test") == [], mode
-        assert payload["ok"] is False
         snap = ledger.refresh_broker_state(
             "acct-test", DAY, broker, market_mod.at(DAY, "09:33"))
         assert snap["identity_ok"] is True

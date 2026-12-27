@@ -35,6 +35,9 @@ from dragon_quant.sim_trade import observability
 from dragon_quant.sim_trade.strategy_identity import (
     strategy_identity, strategy_source_identity, verify_user_source_snapshot,
 )
+from dragon_quant.sim_trade.trust import (
+    normalize_authorization_identity, simulation_authorization_identity,
+)
 
 SHANGHAI = timezone(timedelta(hours=8))
 SCHEMA = 1
@@ -1438,6 +1441,7 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
     time_str = now.strftime("%H:%M:%S")
     if time_str >= "15:00:00":
         raise LifecycleError("当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
+    current_authorization = simulation_authorization_identity(cfg)
     frozen = {
         "poll_seconds": poll,
         "workspace": workspace,
@@ -1450,6 +1454,7 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
             "endpoint": str(getattr(cfg, "endpoint", "") or ""),
             "sidecar_cmd": str(getattr(cfg, "sidecar_cmd", "") or ""),
         },
+        "simulation_authorization": current_authorization,
         "trade_date": now.strftime("%Y-%m-%d"),
     }
     token = str(getattr(cfg, "token", "") or "")
@@ -1506,6 +1511,9 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                 config_same = all(
                     str(existing_cfg.get(key) or "") == str(current_cfg[key])
                     for key in config_keys)
+                existing_auth = normalize_authorization_identity(
+                    existing_frozen.get("simulation_authorization"))
+                auth_same = existing_auth == current_authorization
                 source_ok = True
                 source_mismatch = False
                 source_unverified = False
@@ -1554,11 +1562,12 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                             source_ok = False
                             source_unverified = True
                             source_reason = verify_reason or "snapshot_unverifiable"
-                if not same_strategy or not config_same or not source_ok:
+                if not same_strategy or not config_same or not source_ok or not auth_same:
                     payload["ok"] = False
                     payload["ready"] = False
                     payload["strategy_mismatch"] = not same_strategy
-                    payload["config_mismatch"] = not config_same
+                    payload["config_mismatch"] = not (config_same and auth_same)
+                    payload["authorization_mismatch"] = not auth_same
                     payload["source_mismatch"] = source_mismatch
                     payload["source_unverified"] = source_unverified
                     payload["existing_strategy_id"] = existing_identity[
@@ -1580,10 +1589,10 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                     if not same_strategy:
                         payload["message"] = (
                             "同账户已有不同策略/参数的运行实例，未新开进程；旧实例未生效新策略")
-                    elif not config_same:
+                    elif not config_same or not auth_same:
                         payload["message"] = (
-                            "同账户已有运行实例但掘金策略 ID/终端/配置不一致，"
-                            "未新开进程；旧实例未生效新配置")
+                            "同账户已有运行实例但掘金策略 ID/终端/配置或仿真账户"
+                            "确认状态不一致，未新开进程；旧实例未生效新配置/授权")
                     elif source_mismatch:
                         payload["message"] = (
                             "已有运行实例仍运行旧版 user 策略源码快照，当前 workspace "
@@ -1696,6 +1705,7 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
             "strategy_params_hash": requested_identity["strategy_params_hash"],
             "source_identity": requested_source,
             "jimeng_strategy_id": str(getattr(cfg, "strategy_id", "") or ""),
+            "simulation_authorization": current_authorization,
             "frozen": frozen,
         }
         record["progress"] = _initial_progress(
@@ -2291,6 +2301,8 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
                 "strategy_params_hash": ident["strategy_params_hash"],
                 "source_identity": source_identity,
                 "jimeng_strategy_id": "",
+                "simulation_authorization": (
+                    simulation_authorization_identity(account_config)),
                 "frozen": {
                     "poll_seconds": int(poll_seconds),
                     "selection": selection_snapshot,
@@ -2302,6 +2314,8 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
                         "endpoint": str(getattr(account_config, "endpoint", "") or ""),
                         "sidecar_cmd": str(getattr(account_config, "sidecar_cmd", "") or ""),
                     },
+                    "simulation_authorization": (
+                        simulation_authorization_identity(account_config)),
                     "trade_date": trade_date,
                 },
             }

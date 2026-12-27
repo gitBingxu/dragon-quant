@@ -16,24 +16,26 @@
 
 1. `dragon-quant -v` 满足 `min-cli-version`；再对本次叶子取 `-h`（如 `sim-trade start -h`、`sim-trade status -h`），**不要用父级 `-h` 推断叶子存在**。
 2. 旧 CLI 缺少新叶子时明确说明“该 CLI 版本暂不支持此新能力，可升级后使用”，只使用真实可用的旧能力；不要猜测参数或伪造 JSON 状态。`doctor` 的叶子探测只提示缺失，不代表旧能力失效或需要重装 Skill。
-3. sidecar 必须声明 `simulation_evidence_v1`/`trading_dates_v1` 能力；旧镜像/旧 sidecar 报 `sidecar_outdated` 时提示按当前 `docker/jimeng-sidecar/Dockerfile` 重建镜像并更新 `sidecar_cmd`，不要继续交易。
+3. sidecar 必须声明 `simulation_evidence_v1`/`trading_dates_v1` 能力；配置了显式仿真账户确认绑定时还必须声明 `configured_simulation_account_v1`。旧镜像/旧 sidecar 报 `sidecar_outdated` 时提示按当前 `docker/jimeng-sidecar/Dockerfile` 重建镜像并更新 `sidecar_cmd`，不要继续交易。
 
 ## 配置（T1，凭证安全）
 
 - 先 `sim-trade config show --json` 看当前 `account_id/strategy_id/endpoint/sidecar_cmd/token_set/token_mask/sources`；`token_set=true` 时**不要重复索取 token**，局部只更新用户要改的字段。
 - 非秘密字段由 Agent 用明确参数填写；不接受 `--token` 参数（凭证不进入 argv/shell history）。token **只通过安全无回显 stdin**：`sim-trade config set ... --token-stdin --json`（TTY 使用 getpass 无回显），不得放进聊天明文、argv、日志、状态或命令模板。
 - 宿主提供安全 stdin/无回显输入时直接经其输入；若没有安全渠道，请用户在本地终端执行一次无回显输入（不要把 token 发给 Agent），完成后 Agent 继续用 `check` 核对。
-- 环境变量 `DQ_JIMENG_*` 优先于配置文件；`status/check/start` 展示生效账户，worker 启动时再次复核生效配置与冻结配置一致。
+- 显式仿真账户确认（2026-12-27）：用户确认当前配置确为仿真账户后，可执行 `sim-trade config set --confirm-simulation-account --json`（无需重输已有 token）把生效的 `account_id`/`strategy_id`/`endpoint` 精确三元组写入本地非秘密绑定；不会自动确认旧配置或按账户名/ID 猜测，任一绑定字段变更若未在同次命令确认会原子清除绑定（token 修改不影响绑定）。`config show --json` 的 `simulation_account_confirmed`/`simulation_authorization`/`simulation_binding` 反映当前生效三元组是否匹配；env/CLI 覆盖导致不匹配时绑定不生效，需先核对或重新确认。
+- 环境变量 `DQ_JIMENG_*` 优先于配置文件；`status/check/start` 展示生效账户，worker 启动时再次复核生效配置与冻结配置/授权身份一致，重复 `start` 授权不一致报 `authorization_mismatch=true`（旧记录默认未确认）。
 - `sidecar_cmd` 只用既有官方本地 Docker 镜像配置，不把其当任意 shell 工具推荐；配置动作不构造行情 provider。
 
 ## 只读核对 `check`（T0，可能较慢）
 
 - `sim-trade check [--workspace ...] [--strategy ...] [--config ...] --json` 只读登录并验证账户身份/仿真证据/资金/持仓/委托/成交原始字段；**不下单、不写账本/持仓/委托**，但仍会占用账户锁，运行中返回 `state=busy` 时提示稍后或先 `status`。
-- 校验返回 `ok`、`identity_ok`、`simulation_ok`、`simulation_evidence`、`verified`、`cash`、计数、`local_strategy_id/strategy_params_hash/jimeng_strategy_id` 与 `issues`；策略身份按**当前有效选择/参数**计算，不拿历史运行记录或内建默认冒充；证据只能以**有效配置账户**为锚点的可信 SDK 渠道证据且只读一次复用校验，缺失/空白/类型异常/其他账号均拒绝，公开摘要原因与 `simulation_ok/verified` 一致且不泄露原文。
+- 校验返回 `ok`、`identity_ok`、`simulation_ok`、`simulation_authorized`、`simulation_authorization`、`trust_basis`、`simulation_evidence`、`verified`、`cash`、计数、`local_strategy_id/strategy_params_hash/jimeng_strategy_id` 与 `issues/diagnostics`；策略身份按**当前有效选择/参数**计算，不拿历史运行记录或内建默认冒充。**证据与授权分开解释**：`simulation_evidence.verified` 只反映可信 SDK 渠道证据（`gm_account_channel`/`Type_Simulate`）；真实 gm 3.0.194 已知限制（`sdk_no_trusted_channel_type_api`）下它保持 `false`，仅当精确本地确认绑定生效才 `simulation_ok=true`、`simulation_authorized=true`、`trust_basis=confirmed_config_with_known_sdk_limitation`；无绑定/错账号/实盘/畸形/未知原因均 fail-closed，不得把 `simulation_ok` 说成 SDK 已验证，也不得伪造证据来源或展示原始报错/token。
 
 ## 开启 `start`（T1）
 
 - `sim-trade start --json [--workspace ...] [--strategy ...] [--config ...] [--poll-seconds ...]`；独立子进程不依赖当前终端，父命令返回后继续运行。
+- **账户优先启动（2026-12-27）**：真实 `once/run/start` 在本地配置/时间、账户锁与生命周期控制/停止校验后，先一次连接并严格校验账户身份、资金 `available/nav`、持仓/委托/成交原始容器（合法空列表可接受；缺失/畸形/RPC 失败或仿真未授权即 fail-closed），通过后才解析/冻结策略运行时、查询交易日历/行情与启动前置；失败不触网（行情/日历）、不加载用户策略、不写账本、不发单、不 ready，并释放 broker/锁/租约。已确认非交易日在只读账户校验后拒绝；启动快照仅在短时时效内复用于首次账本同步，发单前仍会重新刷新校验。`check` 仍只读无账本写入，dry-run 不连接券商。
 - **只有**退出 0 且 JSON `ok=true`、`state=running`、`process_ready=true` 才报告已启动；`process_ready` 只表示进程/身份/仿真校验就绪，**不等于业务可交易**（看 `business_status`/`tradable`/`buy_allowed`/`sell_allowed`）。
 - 重复 `start`：同一账户同一策略/参数的已就绪实例幂等成功（`already_running=true`）；策略/参数不同返回 `strategy_mismatch=true`、`ok=false` 且不新开进程；启动中返回未就绪（`ok=false, state=starting`）；失败/超时展示 `error`、`run_id`、`pid`、`log_path`，引导用 `status` 查看、必要时 `stop`；不得在已有活跃启动预留、账户锁被占用或状态未知时覆盖预留。
 

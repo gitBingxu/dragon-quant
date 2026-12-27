@@ -20,6 +20,8 @@ from dragon_quant.infra.storage import paths
 
 FIELDS = ("account_id", "token", "strategy_id", "endpoint", "sidecar_cmd")
 REQUIRED_FOR_RUN = ("account_id", "token", "strategy_id", "endpoint")
+BINDING_FIELD = "simulation_binding"
+BINDING_KEYS = ("account_id", "strategy_id", "endpoint")
 
 ENV_MAP = {
     "account_id": "DQ_JIMENG_ACCOUNT_ID",
@@ -43,6 +45,8 @@ class SimAccountConfig:
     strategy_id: str = ""
     endpoint: str = ""
     sidecar_cmd: str = ""
+    simulation_binding: dict = field(default_factory=dict, repr=False, compare=False)
+    simulation_account_confirmed: bool = False
     sources: dict = field(default_factory=dict, repr=False, compare=False)
 
     def masked_token(self) -> str:
@@ -53,6 +57,8 @@ class SimAccountConfig:
         return "****" + self.token[-4:]
 
     def public_dict(self) -> dict:
+        binding = self.simulation_binding if isinstance(
+            self.simulation_binding, dict) else {}
         return {
             "account_id": self.account_id,
             "strategy_id": self.strategy_id,
@@ -60,6 +66,16 @@ class SimAccountConfig:
             "sidecar_cmd": self.sidecar_cmd,
             "token_set": bool(self.token),
             "token_mask": self.masked_token(),
+            "simulation_account_confirmed": bool(
+                self.simulation_account_confirmed),
+            "simulation_authorization": (
+                "confirmed_config"
+                if self.simulation_account_confirmed else ""),
+            "simulation_binding": {
+                **{key: str(binding.get(key) or "") for key in BINDING_KEYS},
+                "confirmed": bool(self.simulation_account_confirmed),
+                "stored": bool(binding),
+            },
         }
 
 
@@ -77,7 +93,7 @@ def _check_permissions(path: Path) -> None:
             f"配置文件权限过宽（{oct(mode)}），请执行 chmod 600 {path}")
 
 
-def _read_file(path: Path) -> dict:
+def _read_raw_file(path: Path) -> dict:
     if not path.exists():
         return {}
     _check_permissions(path)
@@ -87,6 +103,10 @@ def _read_file(path: Path) -> dict:
         raise SimConfigError(f"无法读取模拟账户配置 {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise SimConfigError("模拟账户配置文件顶层必须是 JSON 对象")
+    return data
+
+
+def _extract_fields(data: dict) -> dict:
     out = {}
     for key in FIELDS:
         value = data.get(key)
@@ -98,13 +118,46 @@ def _read_file(path: Path) -> dict:
     return out
 
 
+def _extract_binding(data: dict) -> dict | None:
+    """读取本地仿真账户确认绑定；任何非精确结构一律视为未确认/无绑定。"""
+    raw = data.get(BINDING_FIELD)
+    if not isinstance(raw, dict) or not raw:
+        return None
+    if set(raw.keys()) != {*BINDING_KEYS, "confirmed"}:
+        return None
+    if raw.get("confirmed") is not True:
+        return None
+    out = {}
+    for key in BINDING_KEYS:
+        value = raw.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        out[key] = value.strip()
+    if not _ENDPOINT_RE.match(out["endpoint"]):
+        return None
+    return {**out, "confirmed": True}
+
+
+def _effective_binding(binding: dict | None, values: Mapping[str, str]) -> bool:
+    if not isinstance(binding, dict):
+        return False
+    for key in BINDING_KEYS:
+        if not str(values.get(key) or "").strip():
+            return False
+        if str(binding.get(key) or "") != str(values.get(key) or ""):
+            return False
+    return True
+
+
 def load_config(*, env: Mapping[str, str] | None = None,
                 overrides: Mapping[str, str | None] | None = None,
                 path: str | Path | None = None) -> SimAccountConfig:
     """解析生效配置与每个字段的来源（flag/env/file/default）。"""
     env_map: Mapping[str, str] = os.environ if env is None else env
     file_path = Path(path) if path is not None else config_path()
-    raw = _read_file(file_path)
+    raw_data = _read_raw_file(file_path)
+    raw = _extract_fields(raw_data)
+    stored_binding = _extract_binding(raw_data)
     values = {key: raw.get(key, "") for key in FIELDS}
     sources = {key: ("file" if raw.get(key) else "default") for key in FIELDS}
 
@@ -120,10 +173,13 @@ def load_config(*, env: Mapping[str, str] | None = None,
         if override is not None and str(override).strip() != "":
             values[key] = str(override).strip()
             sources[key] = "flag"
+    confirmed = _effective_binding(stored_binding, values)
     return SimAccountConfig(
         account_id=values["account_id"], token=values["token"],
         strategy_id=values["strategy_id"], endpoint=values["endpoint"],
-        sidecar_cmd=values["sidecar_cmd"], sources=sources)
+        sidecar_cmd=values["sidecar_cmd"],
+        simulation_binding=dict(stored_binding) if stored_binding else {},
+        simulation_account_confirmed=confirmed, sources=sources)
 
 
 def validate_for_run(cfg: SimAccountConfig) -> None:
@@ -148,22 +204,31 @@ def _config_lock_root(file_path: Path) -> Path:
 
 
 def save_config(updates: Mapping[str, str | None], *,
-                path: str | Path | None = None) -> tuple[Path, dict]:
+                path: str | Path | None = None,
+                confirm_simulation_account: bool = False
+                ) -> tuple[Path, dict]:
     """局部更新并原子写入（POSIX 0600）。只覆盖传入的非 None 字段。
 
     读旧文件 → 合并 → 临时文件 + ``os.replace`` 全程持 ``config`` 资源锁，
-    避免并发 set 互相覆盖丢失更新。
+    避免并发 set 互相覆盖丢失更新。绑定字段（账户/策略/终端）变化且未在同一
+    次写入显式确认时，原子清除仿真账户确认绑定。
     """
     from dragon_quant.infra.storage.resource_locks import resource_lock
 
     file_path = Path(path) if path is not None else config_path()
     with resource_lock("config", "global", root=_config_lock_root(file_path)):
-        return _save_config_locked(updates, file_path=file_path)
+        return _save_config_locked(
+            updates, file_path=file_path,
+            confirm_simulation_account=bool(confirm_simulation_account))
 
 
 def _save_config_locked(updates: Mapping[str, str | None], *,
-                        file_path: Path) -> tuple[Path, dict]:
-    existing = _read_file(file_path)
+                        file_path: Path,
+                        confirm_simulation_account: bool = False
+                        ) -> tuple[Path, dict]:
+    raw_data = _read_raw_file(file_path)
+    existing = _extract_fields(raw_data)
+    old_binding = _extract_binding(raw_data)
     merged = dict(existing)
     for key in FIELDS:
         if key not in updates or updates[key] is None:
@@ -175,8 +240,30 @@ def _save_config_locked(updates: Mapping[str, str | None], *,
             raise SimConfigError(
                 f"endpoint 格式应为 HOST:PORT（如 192.168.9.128:7001），当前: {value!r}")
         merged[key] = value
-    if not merged:
+    if not merged and not confirm_simulation_account:
         raise SimConfigError("没有提供任何配置字段（可用: " + ", ".join(FIELDS) + "）")
+    if not merged:
+        raise SimConfigError(
+            "没有可确认的模拟账户配置：请先设置 account_id/token/strategy_id/endpoint")
+    tuple_changed = any(
+        str(merged.get(key) or "") != str(existing.get(key) or "")
+        for key in BINDING_KEYS)
+    binding = None
+    if confirm_simulation_account:
+        missing = [key for key in BINDING_KEYS
+                   if not str(merged.get(key) or "").strip()]
+        if missing:
+            raise SimConfigError(
+                "确认仿真账户需要完整配置：" + "、".join(missing))
+        endpoint = str(merged.get("endpoint") or "")
+        if not _ENDPOINT_RE.match(endpoint):
+            raise SimConfigError(
+                f"endpoint 格式应为 HOST:PORT（如 192.168.9.128:7001），当前: {endpoint!r}")
+        binding = {"confirmed": True,
+                   **{key: str(merged[key]).strip() for key in BINDING_KEYS}}
+    elif not tuple_changed:
+        if old_binding and _effective_binding(old_binding, merged):
+            binding = old_binding
     file_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         if os.name == "posix":
@@ -184,6 +271,8 @@ def _save_config_locked(updates: Mapping[str, str | None], *,
     except OSError:
         pass
     payload = {key: merged[key] for key in FIELDS if key in merged}
+    if binding is not None:
+        payload[BINDING_FIELD] = binding
     fd, tmp_name = tempfile.mkstemp(prefix=".sim_trade.", dir=str(file_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

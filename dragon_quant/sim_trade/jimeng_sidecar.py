@@ -31,8 +31,11 @@ CAPABILITIES = [
     "simulation_evidence_v1",
     "trading_dates_v1",
     "execution_reports_v1",
+    "configured_simulation_account_v1",
 ]
 EVIDENCE_SCHEMA = 1
+KNOWN_UNVERIFIED_REASON = "sdk_no_trusted_channel_type_api"
+BINDING_KEYS = ("account_id", "strategy_id", "endpoint")
 
 
 def _simulation_evidence(account_id):
@@ -66,6 +69,55 @@ def _evidence_verified(evidence, account_id):
         and str(evidence.get("channel_id") or "").strip()
         and not evidence.get("reason")
     )
+
+
+def _known_unverified_evidence(evidence, account_id):
+    """只接受 SDK 已知限制的精确未验证结构；不接受通用降级。"""
+    if not isinstance(evidence, dict):
+        return False
+    if set(evidence.keys()) != {
+            "schema", "account_id", "source", "account_type",
+            "channel_type", "channel_id", "reason"}:
+        return False
+    return bool(
+        evidence.get("schema") == EVIDENCE_SCHEMA
+        and str(evidence.get("account_id") or "").strip() == str(account_id or "").strip()
+        and evidence.get("source") == "unverified"
+        and evidence.get("account_type") == "unverified"
+        and evidence.get("channel_type") == "unknown"
+        and isinstance(evidence.get("channel_id"), str)
+        and not evidence.get("channel_id").strip()
+        and evidence.get("reason") == KNOWN_UNVERIFIED_REASON
+    )
+
+
+def _binding_well_formed(binding):
+    if not isinstance(binding, dict):
+        return False
+    if set(binding.keys()) != set(BINDING_KEYS):
+        return False
+    return all(isinstance(binding.get(key), str)
+               and bool(binding.get(key).strip()) for key in BINDING_KEYS)
+
+
+def _configured_binding_valid(binding, *, account_id, strategy_id,
+                              endpoint, cash_account_id=None):
+    if not _binding_well_formed(binding):
+        return False
+    account = str(account_id or "").strip()
+    strategy = str(strategy_id or "").strip()
+    server = str(endpoint or "").strip()
+    if not (account and strategy and server):
+        return False
+    if (binding["account_id"].strip() != account
+            or binding["strategy_id"].strip() != strategy
+            or binding["endpoint"].strip() != server):
+        return False
+    if cash_account_id is not None:
+        cash_id = str(cash_account_id or "").strip()
+        if not cash_id or cash_id != account:
+            return False
+    return True
 
 
 def _jsonable(value):
@@ -115,6 +167,7 @@ class Sidecar:
         self._import_error = None
         self._gm = None
         self._simulation_evidence = None
+        self._configured_binding = {}
 
     # ── 协议读写 ──────────────────────────────────────────────────────────
     def send(self, payload):
@@ -214,32 +267,43 @@ class Sidecar:
                 self.err(request_id, "broker_error",
                          f"查询持仓失败: {type(exc).__name__}: {exc}")
                 return
-            self.ok(request_id, {"positions": positions or []})
+            # 保留原始容器语义：缺失/畸形交给 host 严格校验，不 coerce 为 []
+            if isinstance(positions, tuple):
+                positions = list(positions)
+            self.ok(request_id, {"positions": positions})
             return
         if method == "get_orders":
             if not self._require_connected(request_id):
                 return
             try:
-                orders = self._gm["trade"].get_orders() or []
+                orders = self._gm["trade"].get_orders()
             except Exception as exc:
                 self.err(request_id, "broker_error",
                          f"查询委托失败: {type(exc).__name__}: {exc}")
                 return
-            orders = [o for o in orders
-                      if not o.get("account_id") or o.get("account_id") == self._account_id]
+            if isinstance(orders, tuple):
+                orders = list(orders)
+            if isinstance(orders, list):
+                orders = [o for o in orders
+                          if not isinstance(o, dict) or not o.get("account_id")
+                          or o.get("account_id") == self._account_id]
             self.ok(request_id, {"orders": orders})
             return
         if method == "get_execution_reports":
             if not self._require_connected(request_id):
                 return
             try:
-                reports = self._gm["trade"].get_execution_reports() or []
+                reports = self._gm["trade"].get_execution_reports()
             except Exception as exc:
                 self.err(request_id, "broker_error",
                          f"查询成交回报失败: {type(exc).__name__}: {exc}")
                 return
-            reports = [r for r in reports
-                       if not r.get("account_id") or r.get("account_id") == self._account_id]
+            if isinstance(reports, tuple):
+                reports = list(reports)
+            if isinstance(reports, list):
+                reports = [r for r in reports
+                           if not isinstance(r, dict) or not r.get("account_id")
+                           or r.get("account_id") == self._account_id]
             self.ok(request_id, {"execution_reports": reports})
             return
         if method == "get_trading_dates":
@@ -273,23 +337,74 @@ class Sidecar:
         if method == "order_volume":
             if not self._require_connected(request_id):
                 return
-            if not _evidence_verified(self._simulation_evidence, self._account_id):
+            if not self._order_authorized():
                 self.err(request_id, "simulation_unverified",
-                         "账户仿真证据未验证，拒绝发送委托",
-                         "sidecar 仅接受可信 SDK 渠道类型证据；当前 gm SDK 未提供")
+                         "账户仿真证据未验证且无有效本地确认绑定，拒绝发送委托",
+                         "sidecar 仅接受可信 SDK 渠道类型证据或与登录输入/账户精确匹配的"
+                         "显式本地确认绑定；当前 gm SDK 未提供渠道类型接口")
+                return
+            if not self._recheck_cash_for_order(request_id):
                 return
             self._handle_order(request_id, params)
             return
         self.err(request_id, "bad_request", f"未知 sidecar 方法: {method}")
 
+    def _parse_login_binding(self, request_id, params, *, account_id,
+                             strategy_id, endpoint):
+        raw_binding = params.get("simulation_binding")
+        if raw_binding is None:
+            return {}, True
+        if not _configured_binding_valid(
+                raw_binding, account_id=account_id,
+                strategy_id=strategy_id, endpoint=endpoint):
+            self.err(request_id, "simulation_binding_invalid",
+                     "login 的仿真账户确认绑定与登录输入不一致或格式非法")
+            return {}, False
+        return {key: str(raw_binding[key]).strip() for key in BINDING_KEYS}, True
+
+    def _order_authorized(self):
+        if _evidence_verified(self._simulation_evidence, self._account_id):
+            return True
+        if not _known_unverified_evidence(
+                self._simulation_evidence, self._account_id):
+            return False
+        if not self._configured_binding:
+            return False
+        return _configured_binding_valid(
+            self._configured_binding,
+            account_id=self._account_id,
+            strategy_id=self._params.get("strategy_id"),
+            endpoint=self._params.get("endpoint"))
+
+    def _recheck_cash_for_order(self, request_id):
+        try:
+            cash = self._gm["query"].get_cash(account_id=self._account_id)
+        except Exception as exc:
+            self.err(request_id, "broker_error",
+                     f"下单前复核资金账户失败: {type(exc).__name__}: {exc}")
+            return False
+        if not isinstance(cash, dict):
+            self.err(request_id, "simulation_account_mismatch",
+                     "下单前复核资金账户响应格式非法，拒绝发送委托")
+            return False
+        cash_account = str(cash.get("account_id") or "").strip()
+        if not cash_account or cash_account != self._account_id:
+            self.err(request_id, "simulation_account_mismatch",
+                     "下单前复核资金账户身份不一致，拒绝发送委托")
+            return False
+        if self._configured_binding and not _configured_binding_valid(
+                self._configured_binding,
+                account_id=self._account_id,
+                strategy_id=self._params.get("strategy_id"),
+                endpoint=self._params.get("endpoint"),
+                cash_account_id=cash_account):
+            self.err(request_id, "simulation_account_mismatch",
+                     "下单前复核账户与确认绑定不一致，拒绝发送委托")
+            return False
+        return True
+
     def _handle_login(self, request_id, params):
         if not self._require_gm(request_id):
-            return
-        if self._connected:
-            self.ok(request_id, {"account_id": self._account_id,
-                                 "accounts": [self._account_id],
-                                 "simulation_evidence": self._simulation_evidence,
-                                 "capabilities": list(CAPABILITIES)})
             return
         account_id = str(params.get("account_id") or "").strip()
         token = str(params.get("token") or "").strip()
@@ -299,7 +414,30 @@ class Sidecar:
             self.err(request_id, "bad_request",
                      "login 需要 account_id/token/strategy_id/endpoint")
             return
+        binding, binding_ok = self._parse_login_binding(
+            request_id, params, account_id=account_id,
+            strategy_id=strategy_id, endpoint=endpoint)
+        if not binding_ok:
+            return
+        if self._connected:
+            # 重复 login 不得切换账户/输入/绑定状态（无绕过升级）
+            expected = self._params
+            same_inputs = (
+                account_id == str(expected.get("account_id") or "")
+                and token == str(expected.get("token") or "")
+                and strategy_id == str(expected.get("strategy_id") or "")
+                and endpoint == str(expected.get("endpoint") or ""))
+            if not same_inputs or binding != self._configured_binding:
+                self.err(request_id, "login_conflict",
+                         "已登录 sidecar 拒绝更换账户/终端/策略或确认绑定")
+                return
+            self.ok(request_id, {"account_id": self._account_id,
+                                 "accounts": [self._account_id],
+                                 "simulation_evidence": self._simulation_evidence,
+                                 "capabilities": list(CAPABILITIES)})
+            return
         self._account_id = account_id
+        self._configured_binding = binding
         self._params = {"account_id": account_id, "token": token,
                         "strategy_id": strategy_id, "endpoint": endpoint}
         self._login_event.set()
@@ -318,10 +456,18 @@ class Sidecar:
             if account_id in inside:
                 try:
                     cash = self._gm["query"].get_cash(account_id=account_id)
-                except Exception as exc:
-                    last_error = f"{type(exc).__name__}: {exc}"
+                except Exception:
+                    last_error = "cash_query_failed"
                 else:
                     if isinstance(cash, dict) and cash.get("account_id"):
+                        if binding and not _configured_binding_valid(
+                                binding, account_id=account_id,
+                                strategy_id=strategy_id, endpoint=endpoint,
+                                cash_account_id=str(cash.get("account_id") or "")):
+                            self.err(request_id,
+                                     "simulation_binding_account_mismatch",
+                                     "登录返回的资金账户与确认绑定不一致")
+                            return
                         self._connected = True
                         evidence = _simulation_evidence(account_id)
                         self._simulation_evidence = evidence
@@ -332,6 +478,11 @@ class Sidecar:
                             "simulation_evidence": evidence,
                             "capabilities": list(CAPABILITIES),
                         })
+                        return
+                    if binding:
+                        self.err(request_id,
+                                 "simulation_binding_account_mismatch",
+                                 "登录返回的资金账户缺失或与确认绑定不一致")
                         return
             time.sleep(POLL_INTERVAL_SECONDS)
         self.err(request_id, "timeout",
@@ -379,7 +530,9 @@ class Sidecar:
                      f"下单失败: {type(exc).__name__}: {exc}",
                      traceback.format_exc(limit=3))
             return
-        self.ok(request_id, {"orders": list(orders or [])})
+        if isinstance(orders, tuple):
+            orders = list(orders)
+        self.ok(request_id, {"orders": orders})
 
 
 def _load_gm():

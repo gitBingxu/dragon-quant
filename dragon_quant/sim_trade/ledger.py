@@ -795,15 +795,35 @@ def _match_local_exec(account_id: str, rep: dict) -> tuple[Optional[dict], Optio
     return next(iter(found.values())), None
 
 
-def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict:
+def _require_container(value, reason: str, message: str):
+    if not isinstance(value, (list, dict)):
+        raise BrokerError(reason, message)
+    return value
+
+
+def refresh_broker_state(account_id: str, day: str, broker, now_ms: int, *,
+                         prefetched: Optional[dict] = None,
+                         simulation_status: Optional[tuple] = None,
+                         simulation_authorization: Optional[dict] = None
+                         ) -> dict:
     """刷新券商快照并同步本地委托/成交（账户身份硬前置、成交幂等、终态不倒退）。
 
     券商账户身份缺失/不一致时 fail-closed：不更新任何本地委托/成交/账本/峰值，
     并返回 ``identity_ok=False`` 供上层阻断全部发单与恢复。
+
+    ``prefetched`` 可为启动时已校验的原始快照（cash/positions/orders/
+    execution_reports），避免首次同步重复查询；``simulation_status`` 复用同一次
+    仿真证据校验结果。
     """
     diagnostics: list[str] = []
     order_updates: list[dict] = []
-    raw_cash = broker.get_cash() or {}
+    prefetched = prefetched if isinstance(prefetched, dict) else None
+    if prefetched is not None:
+        raw_cash = prefetched.get("cash")
+    else:
+        raw_cash = broker.get_cash()
+    if not isinstance(raw_cash, dict):
+        raise BrokerError("invalid_cash_payload", "券商资金响应格式非法")
     cash = normalize_cash(raw_cash)
     broker_account = str(cash.get("account_id") or "").strip()
     identity_ok = bool(broker_account) and broker_account == str(account_id)
@@ -838,8 +858,15 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
             "simulation_ok": False, "simulation_error": "account_identity_mismatch",
         }
     _resolve_issue(account_id, "account_identity")
-    simulation_ok, simulation_reason, simulation_source = (
-        broker_simulation_status(broker, account_id))
+    if simulation_status is not None and len(simulation_status) >= 2:
+        simulation_ok = bool(simulation_status[0])
+        simulation_reason = str(simulation_status[1] or "")
+        simulation_source = (str(simulation_status[2] or "")
+                             if len(simulation_status) > 2 else "")
+    else:
+        simulation_ok, simulation_reason, simulation_source = (
+            broker_simulation_status(
+                broker, account_id, authorization=simulation_authorization))
     if not simulation_ok:
         diagnostics.append(f"{simulation_reason}:券商仿真证据未通过校验")
         _record_issue(
@@ -855,11 +882,26 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
             "order_updates": [],
             "identity_ok": True, "identity_error": None,
             "simulation_ok": False, "simulation_error": simulation_reason,
+            "simulation_authorization": "",
         }
     _resolve_issue(account_id, "simulation")
 
+    if prefetched is not None:
+        raw_positions = prefetched.get("positions")
+        raw_order_inputs = prefetched.get("orders")
+        raw_exec_inputs = prefetched.get("execution_reports")
+    else:
+        raw_positions = broker.get_positions()
+        raw_order_inputs = broker.get_orders()
+        raw_exec_inputs = broker.get_execution_reports()
+    if not isinstance(raw_positions, list):
+        raise BrokerError("invalid_position_payload", "券商持仓响应格式非法")
+    if not isinstance(raw_order_inputs, list):
+        raise BrokerError("invalid_order_payload", "券商委托响应格式非法")
+    if not isinstance(raw_exec_inputs, list):
+        raise BrokerError("invalid_execution_payload", "券商成交回报响应格式非法")
+
     positions: list[dict] = []
-    raw_positions = list(broker.get_positions() or [])
     for raw_pos in raw_positions:
         norm, problem, permanent = _normalize_validated_position(
             raw_pos, account_id)
@@ -875,8 +917,6 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
             continue
         positions.append(norm)
 
-    raw_order_inputs = list(broker.get_orders() or [])
-    raw_exec_inputs = list(broker.get_execution_reports() or [])
     raw_orders = [normalize_order(o) if isinstance(o, dict) else {}
                   for o in raw_order_inputs]
     raw_execs = [normalize_exec(e) if isinstance(e, dict) else {}
@@ -1218,6 +1258,7 @@ def refresh_broker_state(account_id: str, day: str, broker, now_ms: int) -> dict
         "identity_error": None,
         "simulation_ok": True,
         "simulation_error": None,
+        "simulation_authorization": simulation_source,
     }
 
 

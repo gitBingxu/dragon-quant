@@ -948,6 +948,7 @@
         "command": "sim-trade config set",
         "flags": [
           "--account-id",
+          "--confirm-simulation-account",
           "--endpoint",
           "--help",
           "--json",

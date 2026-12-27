@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from dragon_quant.sim_trade.broker import BrokerError
+from dragon_quant.sim_trade.trust import config_simulation_authorization
 
 
 class JimengSidecarBroker:
@@ -41,11 +42,14 @@ class JimengSidecarBroker:
         self.login_result: dict = {}
         self.simulation_evidence: dict = {}
         self.capabilities: list = []
+        self._configured_authorization: dict = config_simulation_authorization(
+            config)
 
     REQUIRED_CAPABILITIES = frozenset({
         "simulation_evidence_v1",
         "trading_dates_v1",
     })
+    CONFIGURED_ACCOUNT_CAPABILITY = "configured_simulation_account_v1"
 
     # ── 启动/关闭 ─────────────────────────────────────────────────────────
     def _command(self) -> list[str]:
@@ -110,7 +114,10 @@ class JimengSidecarBroker:
                     str(hello.get("detail") or ""))
             caps = hello.get("capabilities")
             capabilities = [str(c) for c in caps] if isinstance(caps, list) else []
-            missing = sorted(self.REQUIRED_CAPABILITIES - set(capabilities))
+            required = set(self.REQUIRED_CAPABILITIES)
+            if self._configured_authorization:
+                required.add(self.CONFIGURED_ACCOUNT_CAPABILITY)
+            missing = sorted(required - set(capabilities))
             if missing:
                 raise BrokerError(
                     "sidecar_outdated",
@@ -119,12 +126,18 @@ class JimengSidecarBroker:
             self.protocol_version = int(hello.get("protocol") or 0)
             self.gm_version = str(hello.get("gm_version") or "")
             self.capabilities = capabilities
-            result = self.request("login", {
+            login_params = {
                 "account_id": self._config.account_id,
                 "token": self._config.token,
                 "strategy_id": self._config.strategy_id,
                 "endpoint": self._config.endpoint,
-            }, timeout=self._login_timeout)
+            }
+            if self._configured_authorization:
+                login_params["simulation_binding"] = {
+                    key: self._configured_authorization[key]
+                    for key in ("account_id", "strategy_id", "endpoint")}
+            result = self.request("login", login_params,
+                                  timeout=self._login_timeout)
             self.login_result = result or {}
             evidence = self.login_result.get("simulation_evidence")
             self.simulation_evidence = dict(evidence) if isinstance(evidence, dict) else {}
@@ -232,6 +245,13 @@ class JimengSidecarBroker:
         """sidecar 登录时上报的仿真证据（未验证时为明确 unverified 结构）。"""
         return dict(self.simulation_evidence or {})
 
+    def get_configured_simulation_authorization(self) -> dict:
+        """host 配置派生的显式仿真账户确认绑定（非 sidecar 响应声明）。"""
+        return dict(self._configured_authorization or {})
+
+    def get_simulation_authorization(self) -> dict:
+        return self.get_configured_simulation_authorization()
+
     def get_trading_dates(self, start_date: str, end_date: str,
                           exchange: str = "SHSE") -> list[str]:
         result = self.request("get_trading_dates", {
@@ -244,23 +264,36 @@ class JimengSidecarBroker:
 
     def get_cash(self) -> dict:
         result = self.request("get_cash")
-        cash = result.get("cash")
-        return cash if isinstance(cash, dict) else {}
+        cash = result.get("cash") if isinstance(result, dict) else None
+        if not isinstance(cash, dict):
+            raise BrokerError("invalid_cash_payload",
+                              "券商资金响应缺失或格式非法")
+        return cash
 
     def get_positions(self) -> list[dict]:
         result = self.request("get_positions")
-        positions = result.get("positions")
-        return list(positions) if isinstance(positions, list) else []
+        positions = result.get("positions") if isinstance(result, dict) else None
+        if not isinstance(positions, list):
+            raise BrokerError("invalid_position_payload",
+                              "券商持仓响应缺失或格式非法")
+        return list(positions)
 
     def get_orders(self) -> list[dict]:
         result = self.request("get_orders")
-        orders = result.get("orders")
-        return list(orders) if isinstance(orders, list) else []
+        orders = result.get("orders") if isinstance(result, dict) else None
+        if not isinstance(orders, list):
+            raise BrokerError("invalid_order_payload",
+                              "券商委托响应缺失或格式非法")
+        return list(orders)
 
     def get_execution_reports(self) -> list[dict]:
         result = self.request("get_execution_reports")
-        reports = result.get("execution_reports")
-        return list(reports) if isinstance(reports, list) else []
+        reports = (result.get("execution_reports")
+                   if isinstance(result, dict) else None)
+        if not isinstance(reports, list):
+            raise BrokerError("invalid_execution_payload",
+                              "券商成交回报响应缺失或格式非法")
+        return list(reports)
 
     def order_volume(self, *, symbol: str, volume: int, side: str,
                      position_effect: str, order_type: str = "market",
@@ -271,5 +304,8 @@ class JimengSidecarBroker:
         if cl_ord_id:
             params["cl_ord_id"] = str(cl_ord_id)
         result = self.request("order_volume", params)
-        orders = result.get("orders")
-        return list(orders) if isinstance(orders, list) else []
+        orders = result.get("orders") if isinstance(result, dict) else None
+        if not isinstance(orders, list):
+            raise BrokerError("invalid_order_payload",
+                              "券商委托回执缺失或格式非法")
+        return list(orders)

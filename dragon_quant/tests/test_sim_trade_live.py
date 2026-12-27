@@ -1032,11 +1032,11 @@ def test_f2_account_identity_mismatch_fail_closed_both_sides_and_state():
     # 主流程 BUY/SELL 都不发单、不落新委托
     data = FakeLiveData(opening=10.0, minute_path=lambda i, ts: 9.5)
     clock = _StepClock([f"{DAY}T09:32:30+08:00"])
-    payload = _run_cli_like(clock=clock, data=data, broker=broker,
-                            prep_fn=_prep_ok, once=True)
+    with pytest.raises(sim_main.AccountSnapshotError):
+        _run_cli_like(clock=clock, data=data, broker=broker,
+                      prep_fn=_prep_ok, once=True)
     assert broker.calls == []
     assert sim_storage.list_orders(account_id="acct-test") == []
-    assert payload["ok"] is False
     # 恢复：快照账户不符/缺身份拒绝；按未发单确认仅在 pending/unknown 且有 note
     snap_other = {"cash": {"account_id": "OTHER-ACCOUNT"}, "orders": []}
     oid, _ = sim_storage.create_order_if_absent(
@@ -2161,13 +2161,14 @@ def test_residual_identity_fail_skips_recovery_close_and_receipt_recheck():
     broker_bad = FakeBroker(mode="fill", cash=100000.0)
     broker_bad.cash_account_id = "OTHER-ACCOUNT"
     clock = _StepClock([f"{DAY}T09:32:30+08:00"])
-    payload = _run_cli_like(clock=clock, data=FakeLiveData(opening=10.0),
-                            broker=broker_bad, prep_fn=_prep_ok, once=True)
+    with pytest.raises(sim_main.AccountSnapshotError):
+        _run_cli_like(clock=clock, data=FakeLiveData(opening=10.0),
+                      broker=broker_bad, prep_fn=_prep_ok, once=True)
     assert sim_storage.get_order(oid_pending)["status"] == "pending"
     assert broker_bad.calls == []
-    assert payload["ok"] is False
-    assert any(u["kind"] == "account_identity_mismatch"
-               for u in sim_storage.list_unresolved("acct-test"))
+    # 启动校验失败在写库前终止：不写未解决/账本记录
+    assert not any(u["kind"] == "account_identity_mismatch"
+                   for u in sim_storage.list_unresolved("acct-test"))
     # 收盘身份不符：不得写 closed_unresolved/改状态
     _clear()
     oid_acc = _make_local_order(cl_id="CL-ACC", qty=100,
@@ -2176,12 +2177,12 @@ def test_residual_identity_fail_skips_recovery_close_and_receipt_recheck():
                              broker_order_id="B-ACC",
                              submitted_at=f"{DAY}T14:56:00+08:00")
     clock2 = _StepClock([f"{DAY}T15:00:30+08:00"])
-    payload2 = _run_cli_like(clock=clock2, data=FakeLiveData(opening=10.0),
-                             broker=broker_bad, prep_fn=_prep_ok, once=True)
+    with pytest.raises(sim_main.AccountSnapshotError):
+        _run_cli_like(clock=clock2, data=FakeLiveData(opening=10.0),
+                      broker=broker_bad, prep_fn=_prep_ok, once=True)
     assert sim_storage.get_order(oid_acc)["status"] == "accepted"
     assert not any(u["kind"] == "closed_unresolved"
                    for u in sim_storage.list_unresolved("acct-test"))
-    assert payload2["ok"] is False
     # 券商回执字段不符：不按回执更新为 accepted，转 unknown + 持久未解决
     _clear()
     _seed_prep()

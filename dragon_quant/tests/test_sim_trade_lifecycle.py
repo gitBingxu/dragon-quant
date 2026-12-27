@@ -1394,8 +1394,10 @@ def test_f6_lock_held_through_cleanup_and_terminal_publication(monkeypatch):
                 closed["broker"] = True
 
         original_resolve2 = sim_main._resolve_runtime
+        resolve_calls = []
 
         def resolve_exc_observer(strategy_params, selection):
+            resolve_calls.append(1)
             cfg, runtime, _resolver = original_resolve2(strategy_params, selection)
 
             class _Resolver:
@@ -1421,7 +1423,9 @@ def test_f6_lock_held_through_cleanup_and_terminal_publication(monkeypatch):
                 max_iterations=1, data=FakeLiveData(opening=10.0),
                 prep_fn=_prep_ok,
                 broker_factory=lambda: FailConnectBroker(mode="fill"))
-        assert closed == {"broker": True, "resolver": True}
+        # 连接/账户校验失败前不得解析/冻结策略运行时；broker 仍被关闭
+        assert resolve_calls == []
+        assert closed == {"broker": True, "resolver": False}
         rec_exc, _ = lifecycle._read_json(lifecycle.record_path(exc_account))
         assert rec_exc["state"] == "failed"
         assert lifecycle._probe_lock_busy(

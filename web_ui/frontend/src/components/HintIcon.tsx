@@ -33,7 +33,7 @@ export function HintIcon({
       : align === "end"
         ? "right-0"
         : "left-1/2 -translate-x-1/2";
-  const placement = `absolute z-30 w-56 ${horizontal} rounded-md border border-hairline bg-panel-2 px-2.5 py-1.5 text-left text-caption font-normal leading-relaxed text-ink-2 ${
+  const placement = `absolute z-30 w-56 max-w-[min(13.5rem,calc(100vw-2rem))] whitespace-normal break-words ${horizontal} rounded-md border border-hairline bg-panel-2 px-2.5 py-1.5 text-left text-caption font-normal leading-relaxed text-ink-2 ${
     side === "top" ? "bottom-full mb-1.5" : "top-full mt-1.5"
   }`;
 

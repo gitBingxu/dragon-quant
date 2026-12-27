@@ -166,7 +166,8 @@ def test_research_page_has_ordered_requests_and_chinese_copy():
 
     shell = _read(APP_SHELL)
     assert "研究/诊断" not in shell
-    assert 'label: "扫描研究"' in shell
+    assert 'label: "筛选诊断"' in shell
+    assert 'label="研究工具"' in shell
 
 
 def test_dist_carries_new_dashboard_contract():

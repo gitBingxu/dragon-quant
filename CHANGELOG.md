@@ -10,6 +10,27 @@
 - 截至主分支 `aafe8e0`，覆盖 18 次 MR 合入（编号为 1～5、8～18、20～21）。`v0.2.3` 标签不在 main 历史中，不列作主分支发布；尚未合入 main 的分支提交不计入已发布版本。
 - `0.1.0` 无对应 Git 标签，保留首版日期并按早期提交校正功能归属；后续版本均注明标签与版本提交。
 
+## [0.8.5] - 2026-12-27
+
+### Added
+- **双中心 Web UI**：顶栏固定并排「选股策略」`/` 与「操盘策略」`/account`，手机同样可一键互切；`/scans` `/research` `/prep` `/auction` `/factors` 收入「研究工具」菜单，`/strategies` `/bs` 收入「操盘工具」，旧深链全部保留。统一明暗主题的设计 token（冷中性画布/石墨表面、钴蓝强调、红涨绿跌、`tabular-nums`）与共享 `PageHeader` / `Section` / `StatCard` / `Skeleton` 组件；选股/操盘页面级骨架覆盖加载、空态与失败，尊重 `prefers-reduced-motion`，不闪空态或伪 0。
+- **选股策略中心**：默认近 60 天，首屏扫描质量分组对照（1/3/5 日窗口、通过/否决、综合分区间、排名区间、首次/重复入榜），诊断请求失败仅降级该区域不清空榜单；最终入榜保留严格/宽松切换与各自成熟分母，周/月趋势展示命中率、分母、平均最大潜在涨幅与峰值前不利波动；明细按服务端派生 `derived_status` 客户端过滤，状态默认「已完成」，显式查询/重置后草稿状态才生效；支持按日期重叠「查看同期」历史回测并保留返回位置。
+- **操盘策略中心四页签**：表现概览（累计收益、最大回撤、年化夏普、相对上证收益差四指标 + 同起点基准/回撤图、最大回撤修复区间、月度收益、贡献集中度与覆盖）、盈亏诊断（买卖点/持有天数/个股分组与原始持仓/交割下钻）、交易明细（日期/股票/原因筛选与来源清除）、对比与实验（手选历史批次并列对比 + 分期实验报告）。`run_id`/`view`/`compare` 与筛选写入 URL，刷新与前进后退保持目标批次，失效 ID 明确提示不静默替换；缺阶段实验不以验证期回填。
+- **纯计算与回归**：新增零 React 依赖计算模块 `accountCompute.ts` / `scanCompute.ts` / `experimentView.ts`，配套 Node 纯计算回归 `dual_center_logic.test.mjs`、隔离 Playwright 检查脚本 `dual_center_ui_check.py` 与源码/dist 契约测试 `test_web_frontend_dual_center.py`。
+
+### Changed
+- **`dashboard` 本机默认开启用户策略执行**：本机 CLI 逻辑默认允许 Web 保存策略选择与执行 workspace 用户策略，`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0/false/no/off` 优先关闭；程序化 `start_server` / `DashboardSettings` / `create_app` 仍默认关闭，`--workspace-writes` 保留为兼容开关。用户策略执行门禁错误文案统一说明默认开启与 opt-out 方式。
+- **页面命名与导航**：`/strategies` 明确为「操盘策略配置」（按所选策略查看历史结果，浏览不改变已保存选择），`/bs` 改名「买卖点回放」并注明为假想信号研究；选股/操盘两中心共用筛选、图表与提示交互。
+- **操盘口径**：权益主线按原批次累计收益红涨绿跌、零收益灰色，上证基准按首日收盘归一为同起点灰色虚线；回撤按历史前高定位最大回撤区间，继承 `start_peak_equity` 且缺区间外前高日期时标未知，0 回撤标「本段无回撤」不虚构峰谷/修复事件；夏普按相邻日权益收益、样本标准差、252 日、零无风险利率计算，`summary.sharpe=null` 显示不可算；贡献归因统一识别 `precise`/`period_pnl`，对账失败、`period_complete=false`、缺金额或 `not_provided` 时不输出精确排名，生命周期分组只用已平仓 `realized_pnl`；历史批次对比仅在同口径可核实时给出差值。
+- **选股口径**：严格命中条件与后端对齐（五日最大潜在涨幅 > 0 且峰值前不利波动 > −5，`NULL` 不算命中），严格 completed 排除 `PARTIAL_REASONS`，宽松分母为宽松 completed 与严格成熟交集；`/api/dragons` 请求不传 status；收益字段为百分数、差值用百分点，缺首/尾指数不输出全段差额，分组缺行情不补零。
+
+### Fixed
+- 增量续算接口新增跨站 `Origin` 校验；读取基准后按 `run_meta.strategy_ref.strategy_id` 的 `user:` 身份检查用户策略执行开关，内建续算保留。
+- 修复跨中心/失效深链状态恢复、同 ID 增量成功后强制重取详情、局部/辅助请求失败保留已成功内容并可重试，以及图表悬停明细固定高度与超长内容内部滚动。
+
+### Docs
+- 新增方案 `docs/solutions/2026-12-26-strategy-performance-dashboard.md`；同步 `README.md`、`docs/agent/{scan,review,trading,development,workspace,bs_eval}.md` owner 文档与 skills references（dashboard 默认写权限与双中心页面契约）。
+
 ## [0.8.4] - 2026-12-22
 
 ### Added

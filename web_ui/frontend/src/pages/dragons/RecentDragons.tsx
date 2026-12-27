@@ -5,6 +5,7 @@ import {
 } from "../../api/dragons";
 import { EmptyState } from "../../components/EmptyState";
 import { Section } from "../../components/Section";
+import { Skeleton } from "../../components/Skeleton";
 import { IconChevronDown, IconChevronUp } from "../../components/icons";
 import { IconClock } from "../../components/icons-extra";
 import { fmtNum } from "../../lib/format";
@@ -13,8 +14,10 @@ const COLLAPSED_COUNT = 3;
 
 export function RecentDragons({
   onSelect,
+  loading: forceLoading = false,
 }: {
   onSelect: (date: string, code: string) => void;
+  loading?: boolean;
 }) {
   const [dates, setDates] = useState<DragonDateEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -38,6 +41,8 @@ export function RecentDragons({
     };
   }, []);
 
+  const showSkeleton = (loading && dates.length === 0) || forceLoading;
+
   const toggle = (tradeDate: string) => {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -58,11 +63,49 @@ export function RecentDragons({
         </span>
       }
       bodyClassName="p-3.5"
+      className=""
     >
-      {dates.length === 0 ? (
+      {showSkeleton ? (
+        <div aria-busy="true">
+          <span className="sr-only" role="status">
+            正在加载近几日榜单…
+          </span>
+          <div
+            className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5"
+            aria-hidden="true"
+          >
+            {[0, 1, 2, 3, 4].map((index) => (
+              <div
+                key={index}
+                className="rounded-lg border border-hairline bg-raise p-2.5"
+              >
+                <div className="mb-1.5 flex items-center justify-between px-1">
+                  <Skeleton className="skeleton-line" style={{ width: 76, height: 20 }} />
+                  <Skeleton className="skeleton-line" style={{ width: 28, height: 20 }} />
+                </div>
+                <div className="grid gap-0.5">
+                  {[0, 1, 2].map((row) => (
+                    <div
+                      key={row}
+                      className="flex items-center gap-2 px-1.5 py-1.5"
+                    >
+                      <Skeleton className="skeleton-line" style={{ width: 14, height: 20 }} />
+                      <Skeleton
+                        className="skeleton-line"
+                        style={{ flex: 1, height: 20 }}
+                      />
+                      <Skeleton className="skeleton-line" style={{ width: 34, height: 20 }} />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : dates.length === 0 ? (
         <EmptyState
-          title={loading ? "正在加载榜单…" : "暂无龙头交易日记录"}
-          description={loading ? undefined : "运行 dragon-quant scan 生成首份榜单。"}
+          title="暂无龙头交易日记录"
+          description="运行 dragon-quant scan 生成首份榜单。"
         />
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">

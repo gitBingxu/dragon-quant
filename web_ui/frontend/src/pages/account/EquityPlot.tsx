@@ -1,7 +1,15 @@
 import type { BuiltChart, ChartGeometry, ChartPoint } from "../../lib/chart";
+import { returnTone } from "../../lib/chart";
 import { fmtPct } from "../../lib/format";
 import { EquityTooltip } from "./EquityTooltip";
-import { AXIS, BENCH_COLOR, DD_COLOR, GRID, segmentColor } from "./equityTheme";
+import {
+  AXIS,
+  BENCH_COLOR,
+  BENCH_DASH,
+  DD_COLOR,
+  GRID,
+  segmentColor,
+} from "./equityTheme";
 
 /** 刻度用两位小数的「万」，避免 9.95万/10.0万 这类重复标签。 */
 function fmtEquityTick(value: number): string {
@@ -15,19 +23,20 @@ export function EquityPlot({
   chart,
   geom,
   hover,
-  onMouseMove,
-  onMouseLeave,
+  locked,
+  onPointerMove,
+  onPointerDown,
+  onPointerLeave,
 }: {
   chart: BuiltChart;
   geom: ChartGeometry;
   hover: ChartPoint | null;
-  onMouseMove: (event: React.MouseEvent<SVGSVGElement>) => void;
-  onMouseLeave: () => void;
+  locked?: boolean;
+  onPointerMove: (event: React.PointerEvent<SVGSVGElement>) => void;
+  onPointerDown: (event: React.PointerEvent<SVGSVGElement>) => void;
+  onPointerLeave: () => void;
 }) {
   const last = chart.last;
-  const lastTone = chart.equitySegments[chart.equitySegments.length - 1]?.tone ?? "flat";
-  const hoverTone =
-    hover && hover.index > 0 ? chart.equitySegments[hover.index - 1]?.tone ?? "flat" : "flat";
   return (
     <svg
       viewBox={`0 0 ${geom.width} ${geom.height}`}
@@ -35,14 +44,24 @@ export function EquityPlot({
       height={geom.height}
       role="img"
       aria-label="账户权益与回撤曲线"
-      onMouseMove={onMouseMove}
-      onMouseLeave={onMouseLeave}
-      style={{ display: "block", cursor: "crosshair" }}
+      onPointerMove={onPointerMove}
+      onPointerDown={onPointerDown}
+      onPointerLeave={onPointerLeave}
+      style={{ display: "block", cursor: "crosshair", touchAction: "pan-y" }}
+      data-locked={locked ? "true" : "false"}
     >
       <defs>
-        <linearGradient id="equity-wash" x1="0" x2="0" y1="0" y2="1">
-          <stop offset="0%" stopColor="var(--color-ink)" stopOpacity="0.07" />
-          <stop offset="100%" stopColor="var(--color-ink)" stopOpacity="0.01" />
+        <linearGradient
+          id="equity-return-color"
+          gradientUnits="userSpaceOnUse"
+          x1={geom.equity.left}
+          x2={geom.equity.right}
+          y1="0"
+          y2="0"
+        >
+          {chart.equityColorStops.map(({ offset, tone }, index) => (
+            <stop key={index} offset={offset} stopColor={segmentColor(tone)} />
+          ))}
         </linearGradient>
         <linearGradient id="drawdown-wash" x1="0" x2="0" y1="0" y2="1">
           <stop offset="0%" stopColor={DD_COLOR} stopOpacity="0.04" />
@@ -67,7 +86,7 @@ export function EquityPlot({
             y={tick.y + 3.5}
             fontSize="14"
             fill="var(--color-ink-3)"
-            style={{ fontFamily: "var(--font-mono)" }}
+            style={{ fontFamily: "var(--font-sans)" }}
           >
             {fmtEquityTick(tick.value)}
           </text>
@@ -98,7 +117,7 @@ export function EquityPlot({
             y={tick.y + 3.5}
             fontSize="14"
             fill="var(--color-ink-3)"
-            style={{ fontFamily: "var(--font-mono)" }}
+            style={{ fontFamily: "var(--font-sans)" }}
           >
             {tick.value === 0 ? "0%" : fmtPct(tick.value, 1)}
           </text>
@@ -112,53 +131,62 @@ export function EquityPlot({
         y2={geom.drawdown.bottom}
         stroke={AXIS}
       />
-      {chart.dateTicks.map((tick) => (
-        <text
-          key={`dt-${tick.x}`}
-          x={tick.x}
-          y={geom.height - 8}
-          fontSize="14"
-          fill="var(--color-ink-3)"
-          textAnchor="middle"
-          style={{ fontFamily: "var(--font-mono)" }}
-        >
-          {tick.label}
-        </text>
-      ))}
+      {chart.dateTicks.map((tick) => {
+        const anchor =
+          tick.x <= geom.equity.left + 0.5
+            ? "start"
+            : tick.x >= geom.equity.right - 0.5
+              ? "end"
+              : "middle";
+        return (
+          <text
+            key={`dt-${tick.x}`}
+            x={tick.x}
+            y={geom.height - 8}
+            fontSize="14"
+            fill="var(--color-ink-3)"
+            textAnchor={anchor}
+            style={{ fontFamily: "var(--font-sans)" }}
+          >
+            {tick.label}
+          </text>
+        );
+      })}
 
-      <path d={chart.equityArea} fill="url(#equity-wash)" data-series="equity-area" />
+      <path d={chart.equityArea} fill="url(#equity-return-color)" fillOpacity="0.08" data-series="equity-area" />
       <path
         d={chart.benchmarkPath}
         fill="none"
         stroke={BENCH_COLOR}
         strokeWidth="1.6"
+        strokeDasharray={BENCH_DASH}
         strokeLinecap="round"
         strokeLinejoin="round"
         data-series="benchmark"
       />
-      {chart.equitySegments.map((segment, index) => (
+      <path
+        d={chart.equityPath}
+        fill="none"
+        stroke="url(#equity-return-color)"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        data-series="equity"
+      />
+      {chart.drawdownArea ? (
+        <path d={chart.drawdownArea} fill="url(#drawdown-wash)" data-series="drawdown-area" />
+      ) : null}
+      {chart.drawdownPath ? (
         <path
-          key={`equity-segment-${index}`}
-          d={segment.path}
+          d={chart.drawdownPath}
           fill="none"
-          stroke={segmentColor(segment.tone)}
+          stroke={DD_COLOR}
           strokeWidth="2"
           strokeLinecap="round"
           strokeLinejoin="round"
-          data-series="equity"
-          data-tone={segment.tone}
+          data-series="drawdown"
         />
-      ))}
-      <path d={chart.drawdownArea} fill="url(#drawdown-wash)" data-series="drawdown-area" />
-      <path
-        d={chart.drawdownPath}
-        fill="none"
-        stroke={DD_COLOR}
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        data-series="drawdown"
-      />
+      ) : null}
 
       {last ? (
         <>
@@ -166,7 +194,7 @@ export function EquityPlot({
             cx={last.x}
             cy={last.equityY}
             r="3.5"
-            fill={segmentColor(lastTone)}
+            fill={segmentColor(returnTone(last.data.cumulative_return))}
             stroke="var(--color-panel)"
             strokeWidth="2"
           />
@@ -180,14 +208,16 @@ export function EquityPlot({
               strokeWidth="2"
             />
           ) : null}
-          <circle
-            cx={last.x}
-            cy={last.drawdownY}
-            r="3.5"
-            fill={DD_COLOR}
-            stroke="var(--color-panel)"
-            strokeWidth="2"
-          />
+          {last.drawdownY != null ? (
+            <circle
+              cx={last.x}
+              cy={last.drawdownY}
+              r="3.5"
+              fill={DD_COLOR}
+              stroke="var(--color-panel)"
+              strokeWidth="2"
+            />
+          ) : null}
         </>
       ) : null}
 
@@ -205,7 +235,7 @@ export function EquityPlot({
             cx={hover.x}
             cy={hover.equityY}
             r="4.5"
-            fill={segmentColor(hoverTone)}
+            fill={segmentColor(returnTone(hover.data.cumulative_return))}
             stroke="var(--color-panel)"
             strokeWidth="2"
           />
@@ -219,14 +249,16 @@ export function EquityPlot({
               strokeWidth="2"
             />
           ) : null}
-          <circle
-            cx={hover.x}
-            cy={hover.drawdownY}
-            r="4.5"
-            fill={DD_COLOR}
-            stroke="var(--color-panel)"
-            strokeWidth="2"
-          />
+          {hover.drawdownY != null ? (
+            <circle
+              cx={hover.x}
+              cy={hover.drawdownY}
+              r="4.5"
+              fill={DD_COLOR}
+              stroke="var(--color-panel)"
+              strokeWidth="2"
+            />
+          ) : null}
           <EquityTooltip point={hover} geom={geom} />
         </g>
       ) : null}

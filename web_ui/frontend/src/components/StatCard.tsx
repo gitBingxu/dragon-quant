@@ -35,6 +35,9 @@ export function StatCard({
   footer,
   tone = "neutral",
   icon,
+  className = "",
+  variant = "card",
+  valueClassName = "text-metric font-semibold tracking-[-0.02em]",
 }: {
   label: string;
   value: ReactNode;
@@ -47,11 +50,22 @@ export function StatCard({
   footer?: ReactNode;
   tone?: StatTone;
   icon?: ReactNode;
+  className?: string;
+  /** cell：嵌入统一统计栏的无独立卡片边框单元。 */
+  variant?: "card" | "cell";
+  /** 覆盖数值排版（如统计栏主次层级）。 */
+  valueClassName?: string;
 }) {
   return (
-    <div className="panel group relative overflow-visible px-4 py-3.5">
+    <div
+      className={`${
+        variant === "cell" ? "summary-stat" : "stat-card panel"
+      } group relative min-w-0 overflow-visible ${
+        variant === "cell" ? "" : "px-4 py-3.5"
+      } ${className}`}
+    >
       <div className="flex items-center gap-1.5">
-        <span className="text-caption font-semibold uppercase tracking-[0.09em] text-ink-2">
+        <span className="text-caption font-semibold text-ink-2">
           {label}
         </span>
         {headerAction}
@@ -64,7 +78,7 @@ export function StatCard({
         {icon ? <span className="ml-auto text-ink-3">{icon}</span> : null}
       </div>
       <div
-        className={`mt-1.5 text-metric font-semibold tracking-[-0.01em] ${VALUE_TONE[tone]}`}
+        className={`mt-1.5 ${valueClassName} ${VALUE_TONE[tone]}`}
       >
         {value}
       </div>

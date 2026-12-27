@@ -38,8 +38,8 @@ export function Modal({
     <div className="fixed inset-0 z-50 grid place-items-center p-4" role="dialog" aria-modal="true">
       <div className="absolute inset-0 bg-scrim backdrop-blur-[2px]" onClick={onClose} />
       <div
-        className="relative w-full rounded-xl border border-hairline bg-panel"
-        style={{ maxWidth: width, boxShadow: "var(--shadow-overlay)" }}
+        className="relative max-h-[calc(100vh-2rem)] w-full overflow-y-auto rounded-xl border border-hairline bg-panel"
+        style={{ maxWidth: `min(${width}px, calc(100vw - 2rem))`, boxShadow: "var(--shadow-overlay)" }}
       >
         <header className="flex items-start justify-between gap-4 border-b border-hairline px-5 py-4">
           <div>

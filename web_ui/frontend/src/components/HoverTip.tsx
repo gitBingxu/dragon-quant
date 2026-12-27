@@ -43,7 +43,7 @@ export function HoverTip({
           role="tooltip"
           aria-hidden="true"
           style={{ boxShadow: "var(--shadow-overlay)" }}
-          className="pointer-events-none absolute right-0 top-full z-50 mt-1.5 w-max max-w-[280px] rounded-lg border border-hairline bg-panel px-3 py-2 text-caption leading-relaxed text-ink-2"
+          className="pointer-events-none absolute right-0 top-full z-50 mt-1.5 w-max max-w-[min(280px,calc(100vw-2rem))] whitespace-normal break-words rounded-lg border border-hairline bg-panel px-3 py-2 text-caption leading-relaxed text-ink-2"
         >
           {tip}
         </span>

@@ -8,6 +8,9 @@ import {
 import { ApiError } from "../../api/client";
 import { Badge } from "../../components/Badge";
 import { EmptyState } from "../../components/EmptyState";
+import { fetchAllAccountRuns, type AccountRun } from "../../api/account";
+import { Link, useSearchParams } from "../../router";
+import { fmtPct, pnlClass } from "../../lib/format";
 import { PageHeader } from "../../components/PageHeader";
 import { Section } from "../../components/Section";
 import {
@@ -33,6 +36,8 @@ function seedDraft(item: StrategyItem | undefined): ParamDraft {
 }
 
 export function StrategiesPage() {
+  const search = useSearchParams();
+  const requestedStrategy = search.get("strategy") || "";
   const [data, setData] = useState<StrategyList | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string>("");
@@ -40,24 +45,49 @@ export function StrategiesPage() {
   const [fieldErrors, setFieldErrors] = useState<ParamErrors>({});
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [runs, setRuns] = useState<AccountRun[]>([]);
+  const [runsError, setRunsError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
       const payload = await fetchStrategies();
       setData(payload);
-      setSelected(payload.current);
-      const current = payload.strategies.find((item) => item.id === payload.current);
+      const requested =
+        requestedStrategy && payload.strategies.some((item) => item.id === requestedStrategy)
+          ? requestedStrategy
+          : payload.current;
+      setSelected(requested);
+      const current = payload.strategies.find((item) => item.id === requested);
       setDraft(seedDraft(current));
       setFieldErrors({});
       setError(null);
     } catch (exc) {
       setError(msg(exc));
     }
-  }, []);
+  }, [requestedStrategy]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!selected) return;
+    let active = true;
+    setRunsError(null);
+    fetchAllAccountRuns()
+      .then((payload) => {
+        if (!active) return;
+        setRuns((payload.data || []).filter((run) => run.strategy_name === selected));
+      })
+      .catch((exc) => {
+        if (!active) return;
+        setRuns([]);
+        setRunsError(msg(exc));
+      });
+    return () => {
+      active = false;
+    };
+  }, [selected]);
 
   const selectedItem = useMemo(
     () => data?.strategies.find((item) => item.id === selected) ?? null,
@@ -119,9 +149,9 @@ export function StrategiesPage() {
   return (
     <>
       <PageHeader
-        eyebrow="策略配置"
-        title="内建与用户策略"
-        description="选择策略决定买卖逻辑；右侧只调整该策略开放的阈值与选项。保存只影响未来新开仓，已有持仓继续使用开仓时冻结的配置。"
+        eyebrow="ACCOUNT STRATEGY · 操盘策略配置"
+        title="操盘策略配置"
+        description="选择策略决定买卖逻辑；右侧只调整该策略开放的阈值与选项。浏览与切换策略只查看对应历史结果，不改变已保存选择；点击保存才影响未来新开仓，已有持仓继续使用开仓时冻结的配置。"
       />
 
       {error ? (
@@ -255,6 +285,63 @@ export function StrategiesPage() {
           </Section>
         </div>
       )}
+
+      <Section
+        className="mt-4"
+        title="该策略的历史回测结果"
+        description={
+          selectedItem
+            ? `仅展示 ${selectedItem.label}（${selectedItem.id}）的历史批次；浏览不改变已保存选择。`
+            : "选择策略后查看对应历史结果。"
+        }
+        right={
+          <Link to="/account?view=overview" className="btn btn-ghost btn-sm">
+            前往操盘策略
+          </Link>
+        }
+      >
+        {runsError ? (
+          <div className="alert-danger mb-2 rounded-lg px-3.5 py-2.5 text-body">
+            历史回测加载失败：{runsError}
+          </div>
+        ) : null}
+        {runs.length === 0 ? (
+          <p className="text-body text-ink-3">
+            该策略暂无历史回测结果；可在操盘策略中显式新建回测。
+          </p>
+        ) : (
+          <div className="grid gap-2">
+            {runs.map((run) => (
+              <div
+                key={run.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-raise px-3.5 py-2.5"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-body text-ink">
+                    <span className="num text-ink-3">#{run.id}</span>
+                    <span className="font-semibold">
+                      {run.display_name || run.strategy_name}
+                    </span>
+                    <span className={`num ${pnlClass(run.total_return)}`}>
+                      {fmtPct(run.total_return)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-caption text-ink-3">
+                    区间 <span className="num">{run.date_from} ~ {run.date_to}</span> ·{" "}
+                    {run.trade_count ?? 0} 笔交割 · {run.base_run_id ? "增量续算" : "全量回测"}
+                  </div>
+                </div>
+                <Link
+                  to={`/account?run_id=${run.id}&view=overview`}
+                  className="btn btn-ghost btn-sm"
+                >
+                  查看该历史结果
+                </Link>
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
     </>
   );
 }

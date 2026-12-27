@@ -343,7 +343,7 @@ class TestFrontendRequestIsolation(unittest.TestCase):
 
     def test_nav_has_two_core_and_legacy_links(self):
         text = (FRONTEND / "AppShell.tsx").read_text(encoding="utf-8")
-        for token in ('label: "龙头识别"', 'label: "账户验证"', 'to: "/prep"',
+        for token in ('label: "选股策略"', 'label: "操盘策略"', 'to: "/prep"',
                       'to: "/auction"', 'to: "/bs"', 'to: "/factors"',
                       'to: "/research"'):
             self.assertIn(token, text)

@@ -4,6 +4,7 @@ import { Badge } from "../../components/Badge";
 import { EmptyState } from "../../components/EmptyState";
 import { Pagination } from "../../components/Pagination";
 import { Section } from "../../components/Section";
+import { Skeleton } from "../../components/Skeleton";
 import { fmtMoney, fmtPct, pnlClass } from "../../lib/format";
 import { usePagination } from "../../lib/pagination";
 
@@ -20,9 +21,11 @@ const EVENT_META: Record<
 export function AccountTimeline({
   events,
   positions,
+  loading = false,
 }: {
   events: AccountTimelineEvent[];
   positions: AccountPosition[];
+  loading?: boolean;
 }) {
   const [pageSize] = useState(10);
   const pager = usePagination(events, pageSize);
@@ -38,10 +41,20 @@ export function AccountTimeline({
     <Section
       title="账户决策时间线"
       description="每日买入、卖出、继续持有与空仓原因"
-      right={<Badge tone="outline">{events.length} 条</Badge>}
+      right={<Badge tone="outline">{loading ? "—" : events.length} 条</Badge>}
       bodyClassName="px-4 py-3.5 sm:px-[18px]"
     >
-      {events.length === 0 ? (
+      {loading ? (
+        <div className="grid gap-2.5" aria-busy="true">
+          <span className="sr-only" role="status">正在读取决策时间线…</span>
+          {[0, 1, 2].map((index) => (
+            <div key={index} className="grid gap-2 rounded-lg border border-hairline px-3.5 py-3">
+              <Skeleton className="skeleton-line" style={{ width: "35%" }} />
+              <Skeleton className="skeleton-line" style={{ width: "80%" }} />
+            </div>
+          ))}
+        </div>
+      ) : events.length === 0 ? (
         <EmptyState
           title="暂无账户时间线"
           description="重新运行一次 review-account 后可展示空仓原因。"
@@ -61,13 +74,13 @@ export function AccountTimeline({
           ))}
         </div>
       )}
-      <Pagination
+      {!loading ? <Pagination
         page={pager.page}
         pageCount={pager.pageCount}
         total={pager.total}
         pageSize={pageSize}
         onPageChange={pager.setPage}
-      />
+      /> : null}
     </Section>
   );
 }
@@ -85,7 +98,7 @@ function TimelineItem({
     ? (event.signal.details as Array<Record<string, unknown>>)
     : [];
   return (
-    <div className="grid grid-cols-[86px_14px_minmax(0,1fr)] items-start gap-3">
+    <div className="grid grid-cols-[minmax(64px,auto)_12px_minmax(0,1fr)] items-start gap-2 sm:grid-cols-[86px_14px_minmax(0,1fr)] sm:gap-3">
       <span className="num pt-1 text-body text-ink-3">{event.event_date}</span>
       <span className="relative flex justify-center pt-1.5">
         <span
@@ -94,7 +107,7 @@ function TimelineItem({
         />
       </span>
       <div
-        className={`rounded-lg border px-3.5 py-2.5 ${
+        className={`min-w-0 rounded-lg border px-3.5 py-2.5 ${
           isIdle ? "border-hairline bg-raise" : "border-hairline bg-panel-2"
         }`}
       >
@@ -113,7 +126,7 @@ function TimelineItem({
             {event.total_equity != null ? <span>权益 {fmtMoney(event.total_equity)}</span> : null}
           </div>
         </div>
-        <p className={`mt-1.5 text-body leading-relaxed ${isIdle ? "text-ink-2" : "text-ink-2"}`}>
+        <p className={`mt-1.5 break-words text-body leading-relaxed text-ink-2`}>
           {event.detail || event.reason_code}
         </p>
         {details.length > 0 ? (

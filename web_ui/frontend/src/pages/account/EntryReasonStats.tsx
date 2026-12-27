@@ -4,13 +4,16 @@ import { EmptyState } from "../../components/EmptyState";
 import { Section } from "../../components/Section";
 import { fmtPct, pnlClass } from "../../lib/format";
 
-/** 期间列口径：unknown 必须明确展示（旧数据缺 mark/期初），不填 0 伪造精确。 */
+/** 期间列口径：precise/period_pnl 都是精确；not_provided 不得当精确。 */
 function basisText(
   basis: AccountPositionStats["contribution_basis"] | undefined
 ): string {
-  if (basis === "period_pnl") return "精确金额（期初盯市）";
+  if (basis === "precise" || basis === "period_pnl") {
+    return "精确金额（期初盯市）";
+  }
   if (basis === "legacy_approximation") return "旧数据近似";
   if (basis === "unknown") return "未知（旧数据缺期初估值 / 盯市价）";
+  if (basis === "not_provided") return "未提供归因口径";
   return "未提供";
 }
 
@@ -27,7 +30,7 @@ export function EntryReasonStats({ stats }: { stats: AccountPositionStats | null
               ? `；权益对账差 ${stats.reconciliation.diff.toFixed(2)}`
               : "；权益对账不可用")
             + (stats.period_complete === false
-              ? `；期间归因不完整（unknown ${stats.unknown_rows ?? 0} 行）`
+              ? `；期间归因不完整（未知 ${stats.unknown_rows ?? 0} 行）`
               : "")
           : "本段归因账本（含继承仓半卖/未平仓）；旧批次明示近似或未知"
       }

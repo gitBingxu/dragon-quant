@@ -30,8 +30,9 @@ def _dist_js() -> str:
 
 def test_dragons_page_drops_header_description() -> None:
     text = _read(SRC / "pages" / "dragons" / "DragonsPage.tsx")
-    assert "description=" not in text
-    assert "龙头总览" in text
+    header_block = text[text.index("<PageHeader"):text.index("<PageHeader") + 500]
+    assert "description=" not in header_block
+    assert "选股策略" in text
 
 
 def test_summary_cards_copy_and_accessible_hints() -> None:

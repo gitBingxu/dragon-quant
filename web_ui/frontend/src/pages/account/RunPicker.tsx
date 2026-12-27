@@ -25,16 +25,21 @@ export function RunPicker({
   const selected = runs.find((run) => run.id === runId) ?? null;
 
   return (
-    <div ref={ref} className="relative w-full sm:w-[360px]">
+    <div ref={ref} className="relative sm:w-[360px]">
       <button
         type="button"
-        className="btn btn-ghost w-full justify-between"
+        className="btn btn-ghost w-auto justify-between sm:w-full"
         onClick={() => setOpen((prev) => !prev)}
         aria-haspopup="listbox"
         aria-expanded={open}
       >
         <span className="min-w-0 truncate text-left">
-          {selected ? runLabel(selected) : "选择回测批次"}
+          <span className="hidden sm:inline">
+            {selected ? runLabel(selected) : "选择回测批次"}
+          </span>
+          <span className="sm:hidden">
+            {selected ? `#${selected.id} 批次` : "选择回测批次"}
+          </span>
         </span>
         <span className="flex shrink-0 items-center gap-2">
           {selected ? (
@@ -48,7 +53,7 @@ export function RunPicker({
 
       {open ? (
         <div
-          className="absolute right-0 z-30 mt-1.5 max-h-[320px] w-full min-w-[320px] overflow-auto rounded-lg border border-hairline bg-panel-2 p-1"
+          className="absolute left-0 right-auto z-30 mt-1.5 max-h-[320px] w-[min(320px,calc(100vw-24px))] overflow-auto rounded-lg border border-hairline bg-panel-2 p-1 sm:left-auto sm:right-0 sm:w-full sm:min-w-[320px]"
           style={{ boxShadow: "var(--shadow-overlay)" }}
           role="listbox"
         >

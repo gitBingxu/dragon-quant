@@ -3,7 +3,7 @@ import type { Dragon, ReviewCaliber } from "../../api/dragons";
 import { Badge } from "../../components/Badge";
 import { DataTable, type Column, type SortState } from "../../components/DataTable";
 import { Pagination } from "../../components/Pagination";
-import { caliberField, type CaliberField } from "../../lib/caliber";
+import { caliberField, displayStatus, type CaliberField } from "../../lib/caliber";
 import { fmtNum, fmtPct, pnlClass, statusMeta } from "../../lib/format";
 import { usePagination } from "../../lib/pagination";
 
@@ -30,10 +30,6 @@ const COLUMNS: Col[] = [
   { key: "max_return_hold_days", label: "持有天", sortable: true, field: "max_return_hold_days" },
   { key: "status", label: "状态", sortable: true, field: "status" },
 ];
-
-function displayStatus(row: Dragon): string | null {
-  return row.derived_status != null ? row.derived_status : row.review_status;
-}
 
 export function DragonTable({
   data,

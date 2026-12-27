@@ -1,4 +1,5 @@
 import type { BuiltChart, ChartGeometry, ChartPoint } from "../../lib/chart";
+import { returnTone } from "../../lib/chart";
 import { fmtPct } from "../../lib/format";
 import { EquityTooltip } from "./EquityTooltip";
 import {
@@ -6,8 +7,8 @@ import {
   BENCH_COLOR,
   BENCH_DASH,
   DD_COLOR,
-  EQUITY_COLOR,
   GRID,
+  segmentColor,
 } from "./equityTheme";
 
 /** 刻度用两位小数的「万」，避免 9.95万/10.0万 这类重复标签。 */
@@ -50,9 +51,17 @@ export function EquityPlot({
       data-locked={locked ? "true" : "false"}
     >
       <defs>
-        <linearGradient id="equity-wash" x1="0" x2="0" y1="0" y2="1">
-          <stop offset="0%" stopColor={EQUITY_COLOR} stopOpacity="0.12" />
-          <stop offset="100%" stopColor={EQUITY_COLOR} stopOpacity="0.01" />
+        <linearGradient
+          id="equity-return-color"
+          gradientUnits="userSpaceOnUse"
+          x1={geom.equity.left}
+          x2={geom.equity.right}
+          y1="0"
+          y2="0"
+        >
+          {chart.equityColorStops.map(({ offset, tone }, index) => (
+            <stop key={index} offset={offset} stopColor={segmentColor(tone)} />
+          ))}
         </linearGradient>
         <linearGradient id="drawdown-wash" x1="0" x2="0" y1="0" y2="1">
           <stop offset="0%" stopColor={DD_COLOR} stopOpacity="0.04" />
@@ -144,7 +153,7 @@ export function EquityPlot({
         );
       })}
 
-      <path d={chart.equityArea} fill="url(#equity-wash)" data-series="equity-area" />
+      <path d={chart.equityArea} fill="url(#equity-return-color)" fillOpacity="0.08" data-series="equity-area" />
       <path
         d={chart.benchmarkPath}
         fill="none"
@@ -158,7 +167,7 @@ export function EquityPlot({
       <path
         d={chart.equityPath}
         fill="none"
-        stroke={EQUITY_COLOR}
+        stroke="url(#equity-return-color)"
         strokeWidth="2.2"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -185,7 +194,7 @@ export function EquityPlot({
             cx={last.x}
             cy={last.equityY}
             r="3.5"
-            fill={EQUITY_COLOR}
+            fill={segmentColor(returnTone(last.data.cumulative_return))}
             stroke="var(--color-panel)"
             strokeWidth="2"
           />
@@ -226,7 +235,7 @@ export function EquityPlot({
             cx={hover.x}
             cy={hover.equityY}
             r="4.5"
-            fill={EQUITY_COLOR}
+            fill={segmentColor(returnTone(hover.data.cumulative_return))}
             stroke="var(--color-panel)"
             strokeWidth="2"
           />

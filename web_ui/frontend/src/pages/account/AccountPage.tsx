@@ -1542,40 +1542,6 @@ export function AccountPage() {
                   <p className="mt-2 text-caption text-ink-3">
                     {benchmarkPending ? "正在读取同起点基准…" : benchmarkComparison.disclosure}
                   </p>
-                  <section
-                    className="metric-strip position-summary grid-cols-2 sm:grid-cols-4"
-                    aria-label="样本覆盖与当前持仓"
-                  >
-                    <div className="metric-cell">
-                      <div className="metric-label">快照覆盖</div>
-                      <div className="position-summary-value">
-                        {detailMatchesRun ? snapshots.length : "—"} 天
-                      </div>
-                    </div>
-                    <div className="metric-cell">
-                      <div className="metric-label">已平仓 / 未平仓</div>
-                      <div className="position-summary-value">
-                        {activeSummary?.closed_count ?? "—"} /{" "}
-                        {activeSummary?.open_count ?? "—"}
-                      </div>
-                    </div>
-                    <div className="metric-cell">
-                      <div className="metric-label">当前持仓</div>
-                      <div className="position-summary-value">
-                        {latest?.position_code
-                          ? `${latest.position_code} ${latest.position_name}`
-                          : detailMatchesRun
-                            ? "空仓"
-                            : "—"}
-                      </div>
-                    </div>
-                    <div className="metric-cell">
-                      <div className="metric-label">期末权益</div>
-                      <div className="position-summary-value">
-                        {fmtMoney(latest?.total_equity ?? selectedRun.final_equity ?? null)}
-                      </div>
-                    </div>
-                  </section>
                 </div>
                 <aside className="grid min-w-0 content-start gap-3">
                   <DrawdownPanel
@@ -1606,7 +1572,11 @@ export function AccountPage() {
                     <h3 className="panel-title">胜率、盈亏比、费用与持仓</h3>
                   </header>
                   <div className="panel-body grid gap-2 text-body">
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-caption">
+                    <div
+                      className="grid grid-cols-2 gap-x-4 gap-y-2 text-caption"
+                      role="group"
+                      aria-label="回测表现与持仓摘要"
+                    >
                       <div>
                         <div className="text-ink-3">胜率（已平仓生命周期）</div>
                         <div className="num mt-0.5 text-title text-ink">
@@ -1635,6 +1605,29 @@ export function AccountPage() {
                         <div className="text-ink-3">期末权益</div>
                         <div className="num mt-0.5 text-title text-ink">
                           {fmtMoney(latest?.total_equity ?? selectedRun.final_equity ?? null)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-ink-3">快照覆盖</div>
+                        <div className="num mt-0.5 text-title text-ink">
+                          {detailMatchesRun ? snapshots.length : "—"} 天
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-ink-3">已平仓 / 未平仓</div>
+                        <div className="num mt-0.5 text-title text-ink">
+                          {activeSummary?.closed_count ?? "—"} /{" "}
+                          {activeSummary?.open_count ?? "—"}
+                        </div>
+                      </div>
+                      <div className="col-span-2 min-w-0">
+                        <div className="text-ink-3">当前持仓</div>
+                        <div className="num mt-0.5 break-words text-title text-ink">
+                          {latest?.position_code
+                            ? `${latest.position_code} ${latest.position_name}`
+                            : detailMatchesRun
+                              ? "空仓"
+                              : "—"}
                         </div>
                       </div>
                     </div>

@@ -33,6 +33,7 @@ import {
   normalizeDragonStatus,
 } from "../src/lib/caliber.ts";
 import { buildExperimentReportView } from "../src/lib/experimentView.ts";
+import { buildEquityChart, chartGeometry, returnTone } from "../src/lib/chart.ts";
 
 const baseSnap = {
   cash: 0,
@@ -57,6 +58,27 @@ const snaps = (values, dates, drawdowns = null) =>
     drawdown: drawdowns ? drawdowns[index] : 0,
     cumulative_return: value == null ? 0 : (value / 100 - 1) * 100,
   }));
+
+test("权益配色按原批次累计收益，过零时插值硬切换", () => {
+  const data = snaps([90, 130, 120, 100, 100, 80], [
+    "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-12",
+  ]);
+  const chart = buildEquityChart(data, [], chartGeometry(800));
+  const { equityColorStops: stops } = chart;
+  assert.equal(chart.points[0].sameStartReturnPct, 0);
+  assert.equal(stops[0].tone, "down");
+  assert.equal(stops[1].tone, "down");
+  assert.equal(stops[2].tone, "up");
+  assert.ok(Math.abs(stops[1].offset - 0.05) < 1e-10);
+  assert.equal(stops[1].offset, stops[2].offset);
+  assert.deepEqual(stops.slice(4, 8).map((stop) => stop.tone), ["up", "up", "up", "up"]);
+  assert.deepEqual(stops.slice(8).map((stop) => stop.tone), ["flat", "flat", "down", "down"]);
+  assert.equal(returnTone(0), "flat");
+  assert.equal(returnTone(null), "flat");
+  assert.equal(returnTone(NaN), "flat");
+  assert.deepEqual(buildEquityChart([data[1]], [], chartGeometry(420)).equityColorStops,
+    [{ offset: 0, tone: "up" }, { offset: 1, tone: "up" }]);
+});
 
 const trendRow = (overrides = {}) => ({
   source: "v2",

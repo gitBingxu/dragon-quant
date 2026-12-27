@@ -1246,6 +1246,51 @@ def wait_idle(page, selector=None):
         page.locator(selector).first.wait_for(state="visible", timeout=8000)
 
 
+def check_equity_hover_layout(page, label, first_trade_count=1):
+    svg = page.locator('[aria-label^="账户权益与回撤曲线"] svg')
+    detail = page.get_by_role("region", name="当日权益与交易")
+    svg.scroll_into_view_if_needed()
+    page.mouse.move(0, 0)
+
+    def layout():
+        return page.evaluate("""() => {
+          const selectors = ['[aria-label="当日权益与交易"]',
+            'section[aria-label="更多指标"]', 'section[aria-label="月度收益"]'];
+          return selectors.flatMap(selector => {
+            const rect = document.querySelector(selector).getBoundingClientRect();
+            return [rect.top + window.scrollY, rect.height];
+          });
+        }""")
+
+    def hover(index, trade_count):
+        coords = svg.evaluate("""(svg, index) => {
+          const points = [...svg.querySelector('[data-series="equity"]').getAttribute('d')
+            .matchAll(/[ML]\\s+([-\\d.]+)\\s+([-\\d.]+)/g)];
+          const point = svg.createSVGPoint();
+          point.x = Number(points[index][1]);
+          point.y = Number(points[index][2]);
+          const screen = point.matrixTransform(svg.getScreenCTM());
+          return [screen.x, screen.y];
+        }""", index)
+        page.mouse.move(*coords)
+        page.wait_for_function("count => document.querySelector('[aria-label=\"当日权益与交易\"]').innerText.includes(`当日交易（${count} 笔）`)", arg=trade_count)
+        return layout()
+
+    page.wait_for_function("document.querySelector('[aria-label=\"当日权益与交易\"]').innerText.includes('鼠标悬停')")
+    idle = layout()
+    traded = hover(0, first_trade_count)
+    if first_trade_count > 1:
+        check(detail.evaluate("el => el.scrollHeight > el.clientHeight"), f"{label} 多笔交易在固定区内滚动")
+        check(detail.evaluate("el => { el.scrollTop = el.scrollHeight; return el.scrollTop > 0; }"), f"{label} 可滚动查看末笔交易")
+    empty = hover(1, 0)
+    check(detail.evaluate("el => el.scrollTop === 0"), f"{label} 切换日期复位明细滚动")
+    page.mouse.move(0, 0)
+    page.wait_for_function("document.querySelector('[aria-label=\"当日权益与交易\"]').innerText.includes('鼠标悬停')")
+    left = layout()
+    check(all(abs(a - b) <= 1 for state in (traded, empty, left) for a, b in zip(idle, state)),
+          f"{label} 悬停有/无交易及离开时明细和下方区域位置尺寸一致")
+
+
 def set_delays(page, rules):
     page.evaluate(
         "rules => localStorage.setItem('dq.test.delays', JSON.stringify(rules))",
@@ -1301,7 +1346,7 @@ def account_geometry(page):
             metrics: rect(document.querySelector('.metric-strip.account-metrics')),
             chart: rect(chart),
             chartPanel: rect(chartPanel),
-            summary: rect(document.querySelector('.position-summary')),
+            chartFooter: rect(chartPanel?.nextElementSibling),
           };
         }"""
     )
@@ -1951,7 +1996,7 @@ with sync_playwright() as pw:
         and first_screen["dd"] and first_screen["dd"]["top"] < 900,
         f"1440 操盘身份/四指标/主图/回撤同屏（metrics.bottom={first_screen['metrics']['bottom'] if first_screen['metrics'] else None}, svg={first_screen['svg']['top'] if first_screen['svg'] else None}..{first_screen['svg']['bottom'] if first_screen['svg'] else None}, dd.top={first_screen['dd']['top'] if first_screen['dd'] else None}）",
     )
-    # 主线稳定蓝色、基准灰虚线、回撤独立面积图
+    # 主线按累计收益红绿分色、基准灰虚线、回撤独立面积图
     chart_style = page.evaluate(
         """() => {
           const svg = document.querySelector('[aria-label^="账户权益与回撤曲线"] svg');
@@ -1960,6 +2005,8 @@ with sync_playwright() as pw:
           const ddArea = svg?.querySelector('[data-series="drawdown-area"]');
           return {
             equityStroke: equity?.getAttribute('stroke') || '',
+            equityColors: [...svg.querySelectorAll('#equity-return-color stop')].map(stop => stop.getAttribute('stop-color')),
+            equityAreaFill: svg?.querySelector('[data-series="equity-area"]')?.getAttribute('fill'),
             benchStroke: bench?.getAttribute('stroke') || '',
             benchDash: bench?.getAttribute('stroke-dasharray') || '',
             hasDdArea: Boolean(ddArea),
@@ -1967,50 +2014,55 @@ with sync_playwright() as pw:
           };
         }"""
     )
-    check(chart_style["equityStroke"] == "var(--color-normal)", "账户主线为稳定蓝色")
+    check(chart_style["equityStroke"] == "url(#equity-return-color)"
+          and {"var(--color-up)", "var(--color-down)"} <= set(chart_style["equityColors"])
+          and chart_style["equityAreaFill"] == chart_style["equityStroke"], "账户主线及面积按累计收益红绿分色")
     check(chart_style["benchDash"] not in ("", "none") and "灰" in chart_style["legend"], "基准为灰色虚线")
     check(chart_style["hasDdArea"], "回撤为独立面积图")
-    check("蓝线" in chart_style["legend"] and "灰虚线" in chart_style["legend"], "图例与主线/基准样式一致")
+    check(all(label in chart_style["legend"] for label in ("账户盈利", "账户亏损", "灰虚线")), "图例与主线/基准样式一致")
     overview_layout = page.evaluate(
         """() => {
-          const position = document.querySelector('section[aria-label="样本覆盖与当前持仓"]');
+          const metricsPanel = document.querySelector('section[aria-label="更多指标"]');
+          const position = metricsPanel?.querySelector('[aria-label="回测表现与持仓摘要"]');
           const chartRoot = document.querySelector('[aria-label^="账户权益与回撤曲线"]');
           const equityPanel = chartRoot?.closest('section.panel');
           const aside = document.querySelector('section[aria-label="最大回撤区间"]')?.closest('aside');
           const overviewRow = equityPanel?.parentElement?.parentElement;
           const monthly = document.querySelector('section[aria-label="月度收益"]');
-          const pr = position?.getBoundingClientRect().toJSON();
-          const er = equityPanel?.getBoundingClientRect().toJSON();
+          const pr = metricsPanel?.getBoundingClientRect().toJSON();
           const rr = overviewRow?.getBoundingClientRect().toJSON();
           const mr = monthly?.getBoundingClientRect().toJSON();
           return {
             position: pr,
-            equityPanel: er,
+            chartColumnChildren: equityPanel?.parentElement?.children.length,
             overviewRow: rr,
             monthly: mr,
             asideChildren: aside ? aside.children.length : null,
             asideLabels: aside ? aside.innerText : '',
             text: position ? position.innerText : '',
+            labels: [...(position?.children || [])].map(cell => cell.firstElementChild?.innerText),
+            values: [...(position?.children || [])].map(cell => cell.lastElementChild?.innerText),
             overflow: position ? position.scrollWidth - position.clientWidth : null,
           };
         }"""
     )
     check(
-        overview_layout["position"] and overview_layout["equityPanel"]
-        and overview_layout["position"]["top"] >= overview_layout["equityPanel"]["bottom"]
-        and overview_layout["position"]["top"] - overview_layout["equityPanel"]["bottom"] <= 72
-        and abs(overview_layout["position"]["width"] - overview_layout["equityPanel"]["width"]) <= 2,
-        f"摘要紧邻权益曲线下方且与左列同宽（equity={overview_layout['equityPanel']}, position={overview_layout['position']}）",
+        overview_layout["position"] and overview_layout["monthly"]
+        and abs(overview_layout["position"]["top"] - overview_layout["monthly"]["top"]) <= 2
+        and overview_layout["position"]["left"] > overview_layout["monthly"]["right"]
+        and overview_layout["chartColumnChildren"] == 2,
+        f"摘要并入月度收益右侧卡片，权益图下方仅有口径说明（metrics={overview_layout['position']}, monthly={overview_layout['monthly']}）",
     )
     check(
-        all(token in overview_layout["text"] for token in ("快照覆盖", "已平仓 / 未平仓", "当前持仓", "期末权益")),
-        "样本/持仓摘要四项信息齐全",
+        overview_layout["labels"] == ["胜率（已平仓生命周期）", "净盈亏比（金额）", "费用合计", "期末权益", "快照覆盖", "已平仓 / 未平仓", "当前持仓"]
+        and overview_layout["values"][4:] == ["80 天", "16 / 0", "空仓"],
+        "合并卡片七项指标信息齐全，样本/持仓数据与回测一致",
     )
     check(
         overview_layout["asideChildren"] == 2
         and "最大回撤区间" in overview_layout["asideLabels"]
         and "贡献集中度与样本" in overview_layout["asideLabels"]
-        and "样本覆盖与当前持仓" not in overview_layout["asideLabels"],
+        and "快照覆盖" not in overview_layout["asideLabels"],
         f"操盘右侧仅保留回撤与贡献两卡（children={overview_layout['asideChildren']}）",
     )
     check(
@@ -2020,7 +2072,8 @@ with sync_playwright() as pw:
         f"月度区域紧邻概览行（rowBottom={overview_layout['overviewRow']['bottom'] if overview_layout['overviewRow'] else None}, monthlyTop={overview_layout['monthly']['top'] if overview_layout['monthly'] else None}）",
     )
     check(overview_layout["overflow"] is not None and overview_layout["overflow"] <= 1, "样本/持仓摘要无横向裁切")
-    page.locator('section[aria-label="样本覆盖与当前持仓"]').scroll_into_view_if_needed()
+    check_equity_hover_layout(page, "1440")
+    page.locator('section[aria-label="更多指标"]').scroll_into_view_if_needed()
     page.wait_for_timeout(100)
     shot(page, "account-overview-summary-1440")
     page.get_by_role("button", name="深色", exact=True).click()
@@ -2361,6 +2414,7 @@ with sync_playwright() as pw:
     flat_metric = page.locator('.metric-strip.account-metrics .metric-cell').nth(1).inner_text()
     check("本段无回撤" in flat_metric, "最大回撤指标 0 回撤不显示前高→谷底")
     check("不可算" in page.locator('.metric-strip.account-metrics .metric-cell').nth(2).inner_text(), "持平序列夏普不可算")
+    check(set(page.locator('#equity-return-color stop').evaluate_all("els => els.map(el => el.getAttribute('stop-color'))")) == {"var(--color-ink-3)"}, "零收益曲线为灰色")
     STATE["extra_runs"] = False
 
     # 无否决样本样例与有否决样例分开：只有无否决时展示覆盖缺口
@@ -2420,8 +2474,9 @@ with sync_playwright() as pw:
     check(
         all(
             rect_delta(account_loading_geo[key], account_loaded_geo[key], "top") <= 32
-            for key in ("h1", "meta", "tabs", "metrics", "chart", "summary")
+            for key in ("h1", "meta", "tabs", "metrics", "chart", "chartFooter")
         )
+        and rect_delta(account_loading_geo["chartFooter"], account_loaded_geo["chartFooter"], "bottom") <= 32
         and rect_delta(account_loading_geo["chart"], account_loaded_geo["chart"], "height") <= 32,
         f"1440 操盘骨架关键区块位置接近最终（loading={account_loading_geo}, loaded={account_loaded_geo}）",
     )
@@ -2447,8 +2502,9 @@ with sync_playwright() as pw:
     check(
         all(
             rect_delta(account_390_loading_geo[key], account_390_loaded_geo[key], "top") <= 32
-            for key in ("h1", "meta", "tabs", "metrics", "chart", "summary")
+            for key in ("h1", "meta", "tabs", "metrics", "chart", "chartFooter")
         )
+        and rect_delta(account_390_loading_geo["chartFooter"], account_390_loaded_geo["chartFooter"], "bottom") <= 32
         and rect_delta(account_390_loading_geo["chart"], account_390_loaded_geo["chart"], "height") <= 32,
         f"390 操盘骨架关键区块位置接近最终（loading={account_390_loading_geo}, loaded={account_390_loaded_geo}）",
     )
@@ -2513,8 +2569,9 @@ with sync_playwright() as pw:
     check(
         all(
             rect_delta(switch_loading_geo[key], switch_loaded_geo[key], "top") <= 32
-            for key in ("meta", "tabs", "metrics", "chart", "summary")
-        ),
+            for key in ("meta", "tabs", "metrics", "chart", "chartFooter")
+        )
+        and rect_delta(switch_loading_geo["chartFooter"], switch_loaded_geo["chartFooter"], "bottom") <= 32,
         f"切换批次骨架与加载后区块位置接近（loading={switch_loading_geo}, loaded={switch_loaded_geo}）",
     )
     clear_delays(page)
@@ -2721,16 +2778,18 @@ with sync_playwright() as pw:
                 f"390 操盘四指标与实际绘图区首屏可见（metrics.bottom={acc_metrics['y'] + acc_metrics['height'] if acc_metrics else None}, svg={acc_svg['y'] if acc_svg else None}..{acc_svg['y'] + acc_svg['height'] if acc_svg else None}, visible={acc_visible}）",
             )
             shot(page, "account-390")
-            position_cells = page.locator('section[aria-label="样本覆盖与当前持仓"] .metric-cell').evaluate_all(
+            check_equity_hover_layout(page, "390")
+            position_cells = page.locator('[aria-label="回测表现与持仓摘要"] > div').evaluate_all(
                 "els => els.map(e => e.getBoundingClientRect().toJSON())"
             )
             check(
-                len(position_cells) == 4
-                and len({round(box["top"]) for box in position_cells}) == 2
-                and all(box["width"] > 120 for box in position_cells),
-                f"390 样本/持仓摘要 2×2 四项信息齐备（{len(position_cells)}）",
+                len(position_cells) == 7
+                and len({round(box["top"]) for box in position_cells}) == 4
+                and all(box["width"] > 120 for box in position_cells)
+                and position_cells[-1]["width"] > position_cells[0]["width"] * 1.8,
+                f"390 合并摘要六项两列、当前持仓独占一行（{len(position_cells)}）",
             )
-            page.locator('section[aria-label="样本覆盖与当前持仓"]').scroll_into_view_if_needed()
+            page.locator('section[aria-label="更多指标"]').scroll_into_view_if_needed()
             page.wait_for_timeout(100)
             shot(page, "account-overview-summary-390")
             assert_no_hscroll(page, "account-overview-summary-390")
@@ -2793,6 +2852,20 @@ with sync_playwright() as pw:
     check("买卖点回放" in bs_text and "假想信号研究" in bs_text, "买卖点回放页命名与假想信号研究说明")
     check("策略回测" not in page.locator("header.sticky").inner_text(), "导航不再使用策略回测旧称")
     shot(page, "bs-1280")
+
+    # 单独验证大量交易时明细仍为固定高度，恢复原隔离夹具。
+    original_trades = ACCOUNT[2]["trades"]["data"]
+    ACCOUNT[2]["trades"]["data"] = original_trades + [
+        dict(original_trades[0], code=str(601000 + i), name=f"多笔交易{i}") for i in range(20)
+    ]
+    try:
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+        wait_idle(page, 'section[aria-label="最大回撤区间"]')
+        check_equity_hover_layout(page, "390 多笔交易", first_trade_count=21)
+        assert_no_hscroll(page, "390 多笔交易")
+    finally:
+        ACCOUNT[2]["trades"]["data"] = original_trades
 
     browser.close()
 

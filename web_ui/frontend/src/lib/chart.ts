@@ -27,6 +27,11 @@ export interface EquitySegment {
   tone: SegmentTone;
 }
 
+export interface EquityColorStop {
+  offset: number;
+  tone: SegmentTone;
+}
+
 export interface ChartPoint {
   index: number;
   x: number;
@@ -44,6 +49,7 @@ export interface BuiltChart {
   points: ChartPoint[];
   equityPath: string;
   equitySegments: EquitySegment[];
+  equityColorStops: EquityColorStop[];
   benchmarkPath: string;
   equityArea: string;
   drawdownPath: string;
@@ -135,7 +141,7 @@ export function buildEquityChart(
   return {
     points: chartPoints,
     equityPath: linePath(chartPoints, "equityY"),
-    // 保留分段数据供兼容；图表默认主线按稳定蓝色绘制（涨跌数字仍红涨绿跌）。
+    // 保留相邻日涨跌分段数据供兼容。
     equitySegments: chartPoints.slice(1).map((point, index) => {
       const previous = chartPoints[index];
       const delta = point.data.total_equity - previous.data.total_equity;
@@ -147,6 +153,7 @@ export function buildEquityChart(
         tone,
       };
     }),
+    equityColorStops: equityColorStops(chartPoints),
     benchmarkPath: optionalLinePath(chartPoints, "benchmarkY"),
     equityArea: areaPath(chartPoints, "equityY", geom.equity.bottom),
     drawdownPath: drawdownPoints.length
@@ -166,6 +173,47 @@ export function buildEquityChart(
     dateTicks: dateTicks(chartPoints, geom),
     last: chartPoints[chartPoints.length - 1] ?? null,
   };
+}
+
+export function returnTone(value: number | null): SegmentTone {
+  if (value == null || !Number.isFinite(value)) return "flat";
+  return value > 0 ? "up" : value < 0 ? "down" : "flat";
+}
+
+/** 沿 x 轴按原批次累计收益着色，相邻快照异号时在插值零点硬切换。 */
+function equityColorStops(points: ChartPoint[]): EquityColorStop[] {
+  const returns = points.map((point) => finiteNumber(point.data.cumulative_return));
+  if (returns.length <= 1) {
+    const tone = returnTone(returns[0] ?? null);
+    return [{ offset: 0, tone }, { offset: 1, tone }];
+  }
+
+  const stops: EquityColorStop[] = [];
+  const lastIndex = returns.length - 1;
+  for (let index = 0; index < lastIndex; index++) {
+    const start = returns[index];
+    const end = returns[index + 1];
+    const startTone = returnTone(start);
+    const endTone = returnTone(end);
+    const left = index / lastIndex;
+    const right = (index + 1) / lastIndex;
+
+    if (start == null || end == null) {
+      stops.push({ offset: left, tone: "flat" }, { offset: right, tone: "flat" });
+    } else if (start * end < 0) {
+      const zero = left + (right - left) * Math.abs(start) / (Math.abs(start) + Math.abs(end));
+      stops.push(
+        { offset: left, tone: startTone },
+        { offset: zero, tone: startTone },
+        { offset: zero, tone: endTone },
+        { offset: right, tone: endTone }
+      );
+    } else {
+      const tone = start === 0 ? endTone : startTone;
+      stops.push({ offset: left, tone }, { offset: right, tone });
+    }
+  }
+  return stops;
 }
 
 function finiteNumber(value: unknown): number | null {

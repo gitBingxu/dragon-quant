@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AccountBenchmarkPoint,
   AccountSnapshot,
@@ -12,7 +12,7 @@ import { fmtMoney, fmtNum, fmtPct, pnlClass } from "../../lib/format";
 import { buildSameStartBenchmark } from "../../lib/accountCompute";
 import { EquityChart } from "./EquityChart";
 import { EquityDataTable } from "./EquityDataTable";
-import { BENCH_COLOR, BENCH_DASH, EQUITY_COLOR } from "./equityTheme";
+import { BENCH_COLOR, BENCH_DASH, segmentColor } from "./equityTheme";
 
 function fmtSignedPoints(value: number | null): string {
   if (value == null) return "—";
@@ -33,6 +33,10 @@ export function EquityCurve({
   const [showTable, setShowTable] = useState(false);
   const [showBenchmark, setShowBenchmark] = useState(true);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const detailRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (detailRef.current) detailRef.current.scrollTop = 0;
+  }, [selectedDate]);
   const last = data[data.length - 1] ?? null;
   const selected = useMemo(
     () => data.find((row) => row.trade_date === selectedDate) ?? null,
@@ -67,7 +71,7 @@ export function EquityCurve({
     selectedSameStartPct != null && selectedBench?.cumulative_return != null
       ? selectedSameStartPct - selectedBench.cumulative_return
       : null;
-  const disclosure = `${sameStart.disclosure} 账户主线按稳定蓝色显示，基准为灰色虚线；回撤为下方独立面积图（绿=下行）。涨跌红绿语义仅用于收益数字与分段，不改变主线颜色。`;
+  const disclosure = `${sameStart.disclosure} 账户主线按原批次累计收益着色（正收益红色、负收益绿色、零收益灰色）；基准为灰色虚线，回撤为下方独立面积图。`;
 
   return (
     <Section
@@ -117,7 +121,8 @@ export function EquityCurve({
       ) : (
         <>
           <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-ink-2">
-            <Legend color={EQUITY_COLOR} label="账户权益（蓝线）" />
+            <Legend color={segmentColor("up")} label="账户盈利" />
+            <Legend color={segmentColor("down")} label="账户亏损" />
             {showBenchmark && benchmarkReady ? (
               <Legend
                 color={BENCH_COLOR}
@@ -149,83 +154,91 @@ export function EquityCurve({
             benchmark={showBenchmark && benchmarkReady ? sameStart.points : []}
             onSelectDate={setSelectedDate}
           />
-          {selected ? (
-            <div className="mt-3 grid gap-2 rounded-lg border border-hairline bg-raise px-3.5 py-3">
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-ink-2">
-                <Badge tone="outline">{selected.trade_date}</Badge>
-                <span>
-                  总权益 <span className="num text-ink">{fmtMoney(selected.total_equity)}</span>
-                </span>
-                <span>
-                  当日收益{" "}
-                  <span className={`num ${pnlClass(selected.daily_return)}`}>
-                    {fmtPct(selected.daily_return)}
+          <div
+            ref={detailRef}
+            role="region"
+            aria-label="当日权益与交易"
+            tabIndex={0}
+            className="mt-3 grid h-52 min-w-0 content-start gap-2 overflow-y-auto rounded-lg border border-hairline bg-raise px-3.5 py-3 sm:h-36 [scrollbar-gutter:stable]"
+          >
+            {selected ? (
+              <>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-ink-2">
+                  <Badge tone="outline">{selected.trade_date}</Badge>
+                  <span>
+                    总权益 <span className="num text-ink">{fmtMoney(selected.total_equity)}</span>
                   </span>
-                </span>
-                <span>
-                  原批次累计{" "}
-                  <span className={`num ${pnlClass(selected.cumulative_return)}`}>
-                    {fmtPct(selected.cumulative_return)}
+                  <span>
+                    当日收益{" "}
+                    <span className={`num ${pnlClass(selected.daily_return)}`}>
+                      {fmtPct(selected.daily_return)}
+                    </span>
                   </span>
-                </span>
-                <span>
-                  同起点账户{" "}
-                  <span className={`num ${pnlClass(selectedSameStartPct)}`}>
-                    {fmtPct(selectedSameStartPct)}
+                  <span>
+                    原批次累计{" "}
+                    <span className={`num ${pnlClass(selected.cumulative_return)}`}>
+                      {fmtPct(selected.cumulative_return)}
+                    </span>
                   </span>
-                </span>
-                <span>
-                  同起点基准{" "}
-                  <span className="num text-ink-2">
-                    {fmtPct(selectedBench?.cumulative_return ?? null)}
+                  <span>
+                    同起点账户{" "}
+                    <span className={`num ${pnlClass(selectedSameStartPct)}`}>
+                      {fmtPct(selectedSameStartPct)}
+                    </span>
                   </span>
-                </span>
-                <span>
-                  相对基准{" "}
-                  <span className={`num ${pnlClass(selectedRelativePct)}`}>
-                    {fmtSignedPoints(selectedRelativePct)}
+                  <span>
+                    同起点基准{" "}
+                    <span className="num text-ink-2">
+                      {fmtPct(selectedBench?.cumulative_return ?? null)}
+                    </span>
                   </span>
-                </span>
-                <span>
-                  回撤 <span className="num text-down">{fmtPct(selected.drawdown)}</span>
-                </span>
-              </div>
-              <div className="text-caption text-ink-2">
-                当日交易（{dayTrades.length} 笔）：
-                {dayTrades.length === 0 ? (
-                  <span className="text-ink-3">无交割，持仓/空仓见决策时间线</span>
-                ) : (
-                  <ul className="mt-1 grid gap-1">
-                    {dayTrades.map((trade, index) => (
-                      <li
-                        key={`${trade.trade_date}-${trade.code}-${trade.side}-${index}`}
-                        className="flex flex-wrap items-center gap-2"
-                      >
-                        <Badge tone={trade.side === "BUY" ? "up" : "down"}>
-                          {trade.side === "BUY" ? "买入" : "卖出"}
-                        </Badge>
-                        <span className="num text-ink-3">{trade.code}</span>
-                        <span className="text-ink">{trade.name}</span>
-                        <span className="num">
-                          {fmtNum(trade.price)} × {trade.qty}
-                        </span>
-                        <span className="num text-ink-3">
-                          {fmtMoney(trade.amount)}
-                        </span>
-                        <span className={`num ${pnlClass(trade.realized_pnl)}`}>
-                          {fmtMoney(trade.realized_pnl)}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </div>
-          ) : (
-            <p className="mt-2 text-caption text-ink-3">
-              鼠标悬停或触控/键盘移动读数；点击图表锁定当日并查看对应交易，Escape 解除。
-            </p>
-          )}
+                  <span>
+                    相对基准{" "}
+                    <span className={`num ${pnlClass(selectedRelativePct)}`}>
+                      {fmtSignedPoints(selectedRelativePct)}
+                    </span>
+                  </span>
+                  <span>
+                    回撤 <span className="num text-down">{fmtPct(selected.drawdown)}</span>
+                  </span>
+                </div>
+                <div className="text-caption text-ink-2">
+                  当日交易（{dayTrades.length} 笔）：
+                  {dayTrades.length === 0 ? (
+                    <span className="text-ink-3">无交割，持仓/空仓见决策时间线</span>
+                  ) : (
+                    <ul className="mt-1 grid gap-1">
+                      {dayTrades.map((trade, index) => (
+                        <li
+                          key={`${trade.trade_date}-${trade.code}-${trade.side}-${index}`}
+                          className="flex flex-wrap items-center gap-2"
+                        >
+                          <Badge tone={trade.side === "BUY" ? "up" : "down"}>
+                            {trade.side === "BUY" ? "买入" : "卖出"}
+                          </Badge>
+                          <span className="num text-ink-3">{trade.code}</span>
+                          <span className="text-ink">{trade.name}</span>
+                          <span className="num">
+                            {fmtNum(trade.price)} × {trade.qty}
+                          </span>
+                          <span className="num text-ink-3">
+                            {fmtMoney(trade.amount)}
+                          </span>
+                          <span className={`num ${pnlClass(trade.realized_pnl)}`}>
+                            {fmtMoney(trade.realized_pnl)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </>
+            ) : (
+              <p className="text-caption text-ink-3">
+                鼠标悬停或触控/键盘移动读数；点击图表锁定当日并查看对应交易，Escape 解除。
+              </p>
+            )}
+          </div>
         </>
       )}
       {showTable ? (

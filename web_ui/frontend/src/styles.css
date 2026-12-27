@@ -783,24 +783,6 @@
     }
   }
 
-  /* 操盘概览：图表下方横向样本/持仓摘要，紧凑均匀 */
-  .position-summary {
-    margin-top: 12px;
-  }
-  .position-summary .metric-cell {
-    padding: 10px 14px;
-  }
-  .position-summary-value {
-    margin-top: 4px;
-    color: var(--color-ink);
-    font-size: 1.0625rem;
-    font-weight: 650;
-    line-height: 1.35;
-    overflow-wrap: anywhere;
-    font-variant-numeric: tabular-nums;
-    font-feature-settings: "tnum" 1;
-  }
-
   /* 指标条：清晰数字层级 + 细分隔线 */
   .metric-strip {
     display: grid;

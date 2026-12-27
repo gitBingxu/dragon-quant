@@ -70,20 +70,23 @@ def test_loading_skeletons_and_account_overview_summary_contract():
     for token in ('aria-hidden="true"', "SkeletonDataTable", "SkeletonMetricCell"):
         assert token in skeleton, f"Skeleton.tsx 缺少 {token!r}"
     css = _read(SRC / "styles.css")
-    for token in ("--color-skeleton:", "prefers-reduced-motion", ".skeleton", ".position-summary", ".skeleton-chart"):
+    for token in ("--color-skeleton:", "prefers-reduced-motion", ".skeleton", ".skeleton-chart"):
         assert token in css, f"styles.css 缺少 {token!r}"
     account = _read(SRC / "pages" / "account" / "AccountPage.tsx")
     for token in (
         "AccountViewSkeleton",
         "aria-busy",
-        "position-summary",
-        "样本覆盖与当前持仓",
+        "回测表现与持仓摘要",
+        "快照覆盖",
+        "已平仓 / 未平仓",
+        "当前持仓",
         "正在更新批次详情",
         "loading={!detailMatchesRun}",
     ):
         assert token in account, f"AccountPage 缺少 {token!r}"
     account_skeletons = _read(SRC / "pages" / "account" / "AccountSkeletons.tsx")
-    for token in ("AccountOverviewSkeleton", "skeleton-chart", "AccountRunMetaSkeleton", "aria-busy"):
+    assert "position-summary" not in account
+    for token in ("AccountOverviewSkeleton", "OverviewMetricsPanelSkeleton", "skeleton-chart", "AccountRunMetaSkeleton", "aria-busy"):
         assert token in account_skeletons, f"AccountSkeletons 缺少 {token!r}"
     dragons = _read(SRC / "pages" / "dragons" / "DragonsPage.tsx")
     for token in ("queryLoadingMode", "SkeletonDataTable", "aria-busy", "正在加载最终入榜明细"):

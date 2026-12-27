@@ -66,22 +66,22 @@ export function AccountTabsSkeleton() {
   );
 }
 
-function PositionSummarySkeleton() {
+function OverviewMetricsPanelSkeleton() {
   return (
-    <div
-      className="metric-strip position-summary grid-cols-2 sm:grid-cols-4"
-      aria-hidden="true"
-    >
-      {[0, 1, 2, 3].map((index) => (
-        <div key={index} className="metric-cell">
-          <Skeleton className="skeleton-line" style={{ width: "44%", height: "1rem" }} />
-          <Skeleton
-            className="skeleton-line"
-            style={{ width: index === 2 ? "78%" : "56%", height: "1.25rem", marginTop: 6 }}
-          />
+    <section className="panel" aria-hidden="true">
+      <PanelHeadSkeleton desc={false} />
+      <div className="panel-body grid gap-2">
+        <div className="grid grid-cols-2 gap-x-4 gap-y-2">
+          {Array.from({ length: 7 }, (_, index) => (
+            <div key={index} className={index === 6 ? "col-span-2" : undefined}>
+              <Skeleton className="skeleton-line" style={{ width: "68%", height: "1rem" }} />
+              <Skeleton className="skeleton-line" style={{ width: "54%", height: "1.25rem", marginTop: 5 }} />
+            </div>
+          ))}
         </div>
-      ))}
-    </div>
+        <Skeleton className="skeleton-button" style={{ width: "100%", height: 40 }} />
+      </div>
+    </section>
   );
 }
 
@@ -106,7 +106,7 @@ function EquityCurvePanelSkeleton() {
           <Skeleton className="skeleton-line" style={{ width: 92 }} />
         </div>
         <Skeleton className="skeleton-chart" />
-        <div className="mt-2 grid gap-1.5" aria-hidden="true">
+        <div className="mt-3 grid h-52 content-start gap-1.5 rounded-lg border border-hairline px-3.5 py-3 sm:h-36" aria-hidden="true">
           <Skeleton className="skeleton-line" style={{ width: "72%", height: 20 }} />
           <Skeleton
             className="skeleton-line sm:hidden"
@@ -192,7 +192,6 @@ export function AccountOverviewSkeleton({
               style={{ width: "62%", height: 14 }}
             />
           </div>
-          <PositionSummarySkeleton />
         </div>
         <aside className="grid min-w-0 content-start gap-3" aria-hidden="true">
           <SidePanelSkeleton lines={4} />
@@ -202,7 +201,7 @@ export function AccountOverviewSkeleton({
 
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]" aria-hidden="true">
         <SidePanelSkeleton lines={4} />
-        <SidePanelSkeleton lines={4} />
+        <OverviewMetricsPanelSkeleton />
       </div>
     </div>
   );

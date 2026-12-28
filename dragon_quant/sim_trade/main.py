@@ -31,7 +31,8 @@ from dragon_quant.review_account.live_trade.live_engine import (
 )
 from dragon_quant.review_account.market import at, bar_times
 from dragon_quant.sim_trade import (
-    ledger, lifecycle, observability, snapshot as account_snapshot, storage,
+    ledger, lifecycle, monitor, observability, snapshot as account_snapshot,
+    storage,
 )
 from dragon_quant.sim_trade.broker import (
     BrokerError, gm_symbol, normalize_cash, normalize_exec, normalize_order,
@@ -1572,6 +1573,7 @@ class _Session:
         self.local_strategy_id = ""
         self.strategy_params_hash = ""
         self.runtime_strategy_ref: dict = {}
+        self.strategy_data_requirements: list[str] = []
         self.observer = observer or observability.NullObserver()
         self._tick_seq = 0
         self._cycle_open = False
@@ -1702,31 +1704,207 @@ def _prep_accepts_named_arg(fn, name: str) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _session_data_requirements(session) -> list[str]:
+    """当前冻结策略声明的数据需求（仅从 runtime.descriptor 提取）。"""
+    raw = getattr(session, "strategy_data_requirements", None)
+    if raw is None:
+        descriptor = getattr(getattr(session, "runtime", None),
+                            "descriptor", None)
+        raw = getattr(descriptor, "data_requirements", None) or []
+    out: list[str] = []
+    for item in raw or []:
+        if isinstance(item, str) and item and item not in out:
+            out.append(item)
+    return out
+
+
+def _prep_auction_mode(session) -> str:
+    """竞价前置模式：mandatory（全局开关）> optional（策略声明）> off。"""
+    cfg = getattr(session, "cfg", None)
+    if cfg is not None and (
+            bool(getattr(cfg, "auction_ranking_enabled", False))
+            or bool(getattr(cfg, "auction_veto_enabled", False))):
+        return "mandatory"
+    if "auction_optional" in _session_data_requirements(session):
+        return "optional"
+    return "off"
+
+
+def _prep_factor_required(session) -> bool:
+    cfg = getattr(session, "cfg", None)
+    if cfg is None:
+        return True
+    return bool(getattr(cfg, "factor_ranking_enabled", False))
+
+
+def _prep_event_flags(session) -> dict:
+    cfg = getattr(session, "cfg", None)
+    mode = _prep_auction_mode(session)
+    return {
+        "auction_mode": mode,
+        "auction_optional": mode == "optional",
+        "auction_ranking_enabled": bool(
+            getattr(cfg, "auction_ranking_enabled", False)),
+        "auction_veto_enabled": bool(
+            getattr(cfg, "auction_veto_enabled", False)),
+        "factor_ranking_enabled": bool(
+            getattr(cfg, "factor_ranking_enabled", False)),
+    }
+
+
+def _optional_factor_gate_ok(session, last) -> bool:
+    """可选模式下仅当当前会话所需的因子字段完整且有效时才认为因子门禁通过。"""
+    if not _prep_factor_required(session):
+        return True
+    return bool(isinstance(last, dict)
+                and not last.get("cancelled")
+                and last.get("factor_required") is True
+                and last.get("factor_ok") is True
+                and last.get("buy_allowed") is True)
+
+
+def _prep_gate_state(payload: dict, *, session=None) -> str:
+    """前置门禁状态（与交易总权限分离，供状态/监控统一展示）。"""
+    if not isinstance(payload, dict) or not payload:
+        return "unknown"
+    if payload.get("cancelled"):
+        return "cancelled"
+    if payload.get("dry_run"):
+        return "dry_run"
+    if payload.get("running") is True:
+        return "preparing"
+    status = str(payload.get("auction_collection_status") or "")
+    reason = str(payload.get("reason") or "")
+    if status == "pending" or reason == "prep_pending":
+        return "preparing"
+    ok = payload.get("ok")
+    buy_allowed = payload.get("buy_allowed")
+    mode = payload.get("auction_mode")
+    if mode not in ("optional", "mandatory", "off") and session is not None:
+        mode = _prep_auction_mode(session)
+    if ok is True and buy_allowed is True:
+        return "passed"
+    if buy_allowed is True:
+        return "optional_degraded" if mode == "optional" else "degraded"
+    if buy_allowed is False:
+        return "blocked"
+    return "unknown"
+
+
+def _prep_meta(session, payload: dict | None = None) -> dict:
+    """补齐当前会话的声明/全局开关元信息（不把旧缺失值编造成已核验）。"""
+    out = dict(payload or {})
+    mode = _prep_auction_mode(session)
+    cfg = getattr(session, "cfg", None)
+    out.setdefault("auction_mode", mode)
+    out.setdefault("auction_optional", mode == "optional")
+    if cfg is not None:
+        out.setdefault(
+            "auction_ranking_enabled",
+            bool(getattr(cfg, "auction_ranking_enabled", False)))
+        out.setdefault(
+            "auction_veto_enabled",
+            bool(getattr(cfg, "auction_veto_enabled", False)))
+        out.setdefault(
+            "factor_ranking_enabled",
+            bool(getattr(cfg, "factor_ranking_enabled", False)))
+    out.setdefault("auction_required", bool(out.get("auction_required")))
+    out.setdefault("factor_required", bool(out.get("factor_required")))
+    out.setdefault("auction_skipped", bool(out.get("auction_skipped")))
+    out.setdefault("factor_skipped", bool(out.get("factor_skipped")))
+    status_value = out.get("auction_collection_status")
+    if not status_value:
+        if out.get("cancelled"):
+            status_value = "cancelled"
+        elif getattr(session, "dry_run", False):
+            status_value = "dry_run"
+        elif mode == "off":
+            status_value = "disabled"
+        else:
+            status_value = "unknown"
+    out.setdefault("auction_collection_status", status_value)
+    out.setdefault("auction_collection_reason", "")
+    out["gate_state"] = _prep_gate_state(out, session=session)
+    return out
+
+
 def _prep_status(session) -> dict:
     prep = session.prep
+    mode = _prep_auction_mode(session)
     if session.dry_run:
-        return {
+        base = {
             "ok": True, "auction_ok": True, "factor_ok": True,
             "dry_run": True, "buy_allowed": True,
+            "auction_collection_status": "dry_run",
+            "auction_skipped": mode == "off",
             "degraded": ["dry_run_live_inputs_isolated: 未执行 auction/factor 构建；"
                          "使用只读已有行情/候选输入，缺失项不伪造"],
         }
+        return _prep_meta(session, base)
     if prep is not None:
-        return prep
+        return _prep_meta(session, prep)
     last = session.last_prep or {}
-    reason = "prep_pending"
-    if session.last_prep is not None and not last.get("ok"):
-        reason = "prep_failed"
     running = bool(session.prep_job and not session.prep_job["done"].is_set())
-    return {"ok": False, "attempts": session.prep_attempts,
-            "buy_allowed": False, "reason": reason,
-            "running": running,
-            "auction_failed_codes": list(last.get("auction_failed_codes") or []),
-            "auction": last.get("auction") or {},
-            "factor": last.get("factor") or {},
-            "factor_dates": last.get("factor_dates") or [],
-            "degraded": list(last.get("degraded") or []),
-            "last": last}
+    cancelled = bool(last.get("cancelled"))
+    ok_value = bool(last.get("ok")) if session.last_prep is not None else False
+    if running:
+        # 重试运行中不把上一次 failed 当当前状态；当前明确为准备中。
+        reason = "prep_pending"
+        ok_value = False
+    elif cancelled:
+        reason = "prep_cancelled"
+    elif session.last_prep is not None and not last.get("ok"):
+        reason = "prep_failed"
+    else:
+        reason = "prep_pending"
+    if cancelled:
+        # 取消后不得报告该前置放行。
+        buy_allowed = False
+    elif mode == "optional":
+        if _prep_factor_required(session):
+            buy_allowed = _optional_factor_gate_ok(session, last)
+        else:
+            # 纯可选采集 pending/失败均不阻断原允许的新买；因子门禁仍独立。
+            buy_allowed = True
+    else:
+        buy_allowed = False
+    if running:
+        status_value = "pending" if mode in ("optional", "mandatory") else "disabled"
+        collection_reason = ""
+    elif cancelled:
+        status_value = "cancelled"
+        collection_reason = ""
+    elif last:
+        status_value = last.get("auction_collection_status")
+        if not status_value:
+            status_value = "disabled" if mode == "off" else "unknown"
+        collection_reason = str(last.get("auction_collection_reason") or "")
+    else:
+        status_value = "disabled" if mode == "off" else "pending"
+        collection_reason = ""
+    base = {
+        "ok": ok_value, "attempts": session.prep_attempts,
+        "buy_allowed": buy_allowed, "reason": reason,
+        "running": running, "cancelled": cancelled,
+        "auction_ok": bool(last.get("auction_ok")) if not running else False,
+        "factor_ok": bool(last.get("factor_ok")),
+        "auction_empty": bool(last.get("auction_empty")),
+        "factor_empty": bool(last.get("factor_empty", True)),
+        "auction_failed_codes": list(last.get("auction_failed_codes") or []),
+        "auction": last.get("auction") or {},
+        "factor": last.get("factor") or {},
+        "factor_dates": last.get("factor_dates") or [],
+        "auction_collection_status": status_value,
+        "auction_collection_reason": collection_reason,
+        "auction_required": last.get("auction_required", mode == "mandatory"),
+        "factor_required": last.get(
+            "factor_required", _prep_factor_required(session)),
+        "auction_skipped": last.get("auction_skipped", mode == "off"),
+        "factor_skipped": last.get(
+            "factor_skipped", not _prep_factor_required(session)),
+        "degraded": list(last.get("degraded") or []),
+        "last": last}
+    return _prep_meta(session, base)
 
 
 def _prep_identity(session) -> str:
@@ -1736,6 +1914,8 @@ def _prep_identity(session) -> str:
         "account_id": session.account_id,
         "strategy_params": session.strategy_params or {},
         "selection": None,
+        "data_requirements": sorted(_session_data_requirements(session)),
+        "prep_contract": 2,
     }
     sel = session.selection
     if sel is not None:
@@ -1753,11 +1933,69 @@ def _prep_identity(session) -> str:
     return session.prep_identity
 
 
-def _validate_prep_evidence(day: str, prep: dict) -> tuple[bool, str]:
+def _validate_factor_evidence(day: str, prep: dict, *, session=None) \
+        -> tuple[bool, str]:
+    """当前会话实际要求因子或 prep 声明要求时，必须完整且可复核。
+
+    - 当前 cfg 要求 ``factor_ranking_enabled``：prep 必须标记 factor_required/
+      factor_ok 且通过 ``verify_factor_evidence``（不能沿用保存的 buy_allowed）；
+    - 旧未声明策略且当前不要求因子：保持旧行为（不强制校验缺失因子字段）；
+    - 原 mandatory 合法空池例外：auction_ok && auction_empty && factor_empty 且无
+      failed codes 时允许无因子产出（不阻断明确空池）。
+    """
+    if not isinstance(prep, dict):
+        return False, "factor_invalid"
+    has_cfg = session is not None and getattr(session, "cfg", None) is not None
+    session_required = bool(has_cfg and _prep_factor_required(session))
+    declared_required = prep.get("factor_required") is True
+    if not (session_required or declared_required):
+        return True, ""
+    if (prep.get("auction_required") is True and prep.get("auction_ok") is True
+            and prep.get("auction_empty") is True
+            and prep.get("factor_empty") is True
+            and not prep.get("auction_failed_codes")):
+        return True, ""
+    if not declared_required:
+        return False, "factor_required_missing"
+    if prep.get("factor_ok") is not True:
+        return False, "factor_not_ok"
+    try:
+        from dragon_quant.review_account.live_trade.live_engine import (
+            verify_factor_evidence,
+        )
+
+        checked = verify_factor_evidence(day, prep.get("factor"))
+    except Exception as exc:  # noqa: BLE001
+        return False, f"factor_verify_error:{type(exc).__name__}:{exc}"
+    if not checked.get("ok"):
+        return False, str(checked.get("reason"))
+    return True, ""
+
+
+def _validate_prep_evidence(day: str, prep: dict, *, session=None) \
+        -> tuple[bool, str]:
     """校验前置结果仍绑定当前有效批次/快照/已产出依赖因子（不阻塞主循环）。"""
     if not isinstance(prep, dict):
         return False, "prep_invalid"
-    if prep.get("auction_required") is True:
+    optional_expected = (
+        _prep_auction_mode(session) == "optional"
+        if session is not None else False)
+    verify_auction = False
+    if optional_expected:
+        if prep.get("auction_mode") != "optional" and prep.get(
+                "auction_optional") is not True:
+            return False, "auction_optional_not_declared"
+        collection_status = prep.get("auction_collection_status")
+        if collection_status not in ("verified", "verified_empty"):
+            return False, (
+                f"auction_optional_not_verified:"
+                f"{collection_status or 'unknown'}")
+        if prep.get("auction_ok") is not True:
+            return False, "auction_optional_not_ok"
+        verify_auction = True
+    elif prep.get("auction_required") is True:
+        verify_auction = True
+    if verify_auction:
         try:
             from dragon_quant.review_account.live_trade.live_engine import (
                 verify_auction_evidence,
@@ -1771,18 +2009,7 @@ def _validate_prep_evidence(day: str, prep: dict) -> tuple[bool, str]:
             return False, f"auction_verify_error:{type(exc).__name__}:{exc}"
         if not checked.get("ok"):
             return False, "auction_" + str(checked.get("reason"))
-    if prep.get("factor_required") is True and prep.get("factor_ok") is True:
-        try:
-            from dragon_quant.review_account.live_trade.live_engine import (
-                verify_factor_evidence,
-            )
-
-            checked = verify_factor_evidence(day, prep.get("factor"))
-        except Exception as exc:  # noqa: BLE001
-            return False, f"factor_verify_error:{type(exc).__name__}:{exc}"
-        if not checked.get("ok"):
-            return False, str(checked.get("reason"))
-    return True, ""
+    return _validate_factor_evidence(day, prep, session=session)
 
 
 def _load_persisted_prep(session, day: str) -> None:
@@ -1803,8 +2030,9 @@ def _load_persisted_prep(session, day: str) -> None:
         saved.pop("_persisted", None)
         saved.pop("_persisted_ok", None)
         saved.pop("_persisted_buy_allowed", None)
+        saved = _prep_meta(session, saved)
         # 失效应重新核验：绑定确切 batch/请求/快照与全部已产出依赖因子。
-        valid, reason = _validate_prep_evidence(day, saved)
+        valid, reason = _validate_prep_evidence(day, saved, session=session)
         if not valid:
             session.degraded.append(
                 f"prep_persisted_evidence_invalidated: {reason}")
@@ -1845,6 +2073,8 @@ def _run_prep_job(job: dict, day: str) -> None:
                 kwargs["cancel"] = stop
             if _prep_accepts_named_arg(session.prep_fn, "cfg"):
                 kwargs["cfg"] = session.cfg
+            if _prep_accepts_named_arg(session.prep_fn, "data_requirements"):
+                kwargs["data_requirements"] = _session_data_requirements(session)
             result = session.prep_fn(day, **kwargs)
             if stop.is_set() or _stop_requested(session):
                 result = _cancelled_prep_result("after_worker")
@@ -1873,14 +2103,56 @@ def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
     job["thread"].join(timeout=1.0)
     result = job.get("result") or {"ok": False, "buy_allowed": False,
                                    "degraded": ["prep_empty_result"]}
+    result = _prep_meta(session, result)
     if (result.get("buy_allowed") and result.get("ok")
             and not result.get("cancelled")):
-        valid, reason = _validate_prep_evidence(session.trade_day, result)
+        valid, reason = _validate_prep_evidence(
+            session.trade_day, result, session=session)
         if not valid:
-            result = {**result, "ok": False, "buy_allowed": False,
+            mode = _prep_auction_mode(session)
+            gate_allowed = False
+            auction_invalid = str(reason).startswith("auction")
+            factor_invalid = str(reason).startswith("factor")
+            if mode == "optional" and (auction_invalid or factor_invalid):
+                factor_valid, _factor_reason = _validate_factor_evidence(
+                    session.trade_day, result, session=session)
+                gate_allowed = (factor_valid if _prep_factor_required(session)
+                                or factor_invalid else True)
+            result = {
+                **result, "ok": False, "buy_allowed": bool(gate_allowed),
+                "auction_ok": (False if auction_invalid
+                               else bool(result.get("auction_ok"))),
+                "factor_ok": (False if factor_invalid or (
+                    _prep_factor_required(session) and not gate_allowed)
+                    else bool(result.get("factor_ok"))),
+                "auction_collection_status": (
+                    "invalidated" if auction_invalid
+                    else result.get("auction_collection_status", "unknown")),
+                "auction_collection_reason": (
+                    str(reason) if auction_invalid
+                    else result.get("auction_collection_reason", "")),
+                "degraded": [
+                    *(result.get("degraded") or []),
+                    f"prep_evidence_invalidated: {reason}"],
+            }
+            result = _prep_meta(session, result)
+    elif (result.get("buy_allowed") and not result.get("cancelled")
+            and _prep_auction_mode(session) == "optional"):
+        valid_factor, reason = _validate_factor_evidence(
+            session.trade_day, result, session=session)
+        if not valid_factor:
+            result = {**result, "buy_allowed": False, "factor_ok": False,
                       "degraded": [
                           *(result.get("degraded") or []),
-                          f"prep_evidence_invalidated: {reason}"]}
+                          f"factor_evidence_invalidated: {reason}"]}
+            result = _prep_meta(session, result)
+    if result.get("cancelled"):
+        for flag in ("auction_mode", "auction_optional",
+                     "auction_collection_status", "auction_collection_reason",
+                     "auction_ranking_enabled", "auction_veto_enabled",
+                     "factor_ranking_enabled"):
+            result.pop(flag, None)
+        result = _prep_meta(session, result)
     session.last_prep = result
     session.prep_job = None
     if result.get("buy_allowed") and result.get("ok") and not result.get("cancelled"):
@@ -1909,6 +2181,19 @@ def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
               "factor_required": bool(result.get("factor_required")),
               "auction_skipped": bool(result.get("auction_skipped")),
               "factor_skipped": bool(result.get("factor_skipped")),
+              "auction_mode": str(result.get("auction_mode") or "unknown"),
+              "auction_optional": bool(result.get("auction_optional")),
+              "auction_collection_status": str(
+                  result.get("auction_collection_status") or "unknown"),
+              "auction_collection_reason": str(
+                  result.get("auction_collection_reason") or ""),
+              "gate_state": str(result.get("gate_state") or "unknown"),
+              "auction_ranking_enabled": bool(
+                  result.get("auction_ranking_enabled")),
+              "auction_veto_enabled": bool(
+                  result.get("auction_veto_enabled")),
+              "factor_ranking_enabled": bool(
+                  result.get("factor_ranking_enabled")),
               "degraded": list(result.get("degraded") or [])[:20],
               "reason_code": reason,
               "status": "ready" if prep_ok else "failed",
@@ -1925,49 +2210,99 @@ def _maybe_prep(session, now: datetime) -> dict:
     if session.trade_day:
         _load_persisted_prep(session, session.trade_day)
     _poll_prep_job(session)
+    if (_prep_auction_mode(session) == "optional"
+            and session.prep is None
+            and isinstance(session.last_prep, dict)
+            and not session.last_prep.get("cancelled")
+            and (_prep_factor_required(session)
+                 or session.last_prep.get("buy_allowed"))):
+        valid_factor, reason = _validate_factor_evidence(
+            session.trade_day, session.last_prep, session=session)
+        if not valid_factor:
+            session.last_prep = _prep_meta(session, {
+                **session.last_prep, "buy_allowed": False,
+                "factor_ok": False,
+                "degraded": [*(session.last_prep.get("degraded") or []),
+                             f"factor_evidence_invalidated: {reason}"],
+            })
     time_str = now.strftime("%H:%M:%S")
     if session.prep is not None and session.prep.get("buy_allowed"):
-        valid, reason = _validate_prep_evidence(session.trade_day, session.prep)
+        valid, reason = _validate_prep_evidence(
+            session.trade_day, session.prep, session=session)
         if valid:
-            return session.prep
+            return _prep_meta(session, session.prep)
         session.degraded.append(f"session_prep_evidence_invalidated: {reason}")
-        session.last_prep = {
-            **session.prep, "ok": False, "buy_allowed": False,
+        mode = _prep_auction_mode(session)
+        gate_allowed = False
+        auction_invalid = str(reason).startswith("auction")
+        factor_invalid = str(reason).startswith("factor")
+        if mode == "optional":
+            if _prep_factor_required(session) or factor_invalid:
+                factor_valid, _factor_reason = _validate_factor_evidence(
+                    session.trade_day, session.prep, session=session)
+                gate_allowed = bool(factor_valid)
+            else:
+                gate_allowed = True
+        session.last_prep = _prep_meta(session, {
+            **session.prep, "ok": False, "buy_allowed": bool(gate_allowed),
+            "auction_ok": (False if auction_invalid
+                           else bool(session.prep.get("auction_ok"))),
+            "factor_ok": (False if factor_invalid or (
+                _prep_factor_required(session) and not gate_allowed)
+                else bool(session.prep.get("factor_ok"))),
+            "auction_collection_status": (
+                "invalidated" if auction_invalid
+                else session.prep.get("auction_collection_status", "unknown")),
+            "auction_collection_reason": (
+                str(reason) if auction_invalid
+                else session.prep.get("auction_collection_reason", "")),
             "degraded": [*(session.prep.get("degraded") or []),
                          f"prep_evidence_invalidated: {reason}"],
-        }
+        })
         session.prep = None
     if time_str < "09:25:00" or time_str >= "15:00:00":
+        status = _prep_status(session)
         _observer_of(session).emit(
             "prep.waiting", kind="control", level="info", phase="prep",
             data={"reason_code": "outside_window",
                   "window": _session_window_label(time_str),
                   "attempts": int(session.prep_attempts),
-                  "ok": False, "buy_allowed": False,
+                  "ok": bool(status.get("ok")),
+                  "buy_allowed": bool(status.get("buy_allowed")),
+                  "gate_state": str(status.get("gate_state") or "unknown"),
                   "stage": "prep", "status_source": "local_db",
-                  "persisted": True})
-        return _prep_status(session)
+                  "persisted": True,
+                  **_prep_event_flags(session)})
+        return status
     if session.prep_attempts >= 3:
+        status = _prep_status(session)
         _observer_of(session).emit(
             "prep.waiting", kind="control", level="info", phase="prep",
             data={"reason_code": "attempts_exhausted",
                   "window": _session_window_label(time_str),
                   "attempts": int(session.prep_attempts),
-                  "ok": False, "buy_allowed": False,
+                  "ok": bool(status.get("ok")),
+                  "buy_allowed": bool(status.get("buy_allowed")),
+                  "gate_state": str(status.get("gate_state") or "unknown"),
                   "stage": "prep", "status_source": "local_db",
-                  "persisted": True})
-        return _prep_status(session)
+                  "persisted": True,
+                  **_prep_event_flags(session)})
+        return status
     job = session.prep_job
     if job is not None and not job["done"].is_set():
+        status = _prep_status(session)
         _observer_of(session).emit(
             "prep.waiting", kind="control", level="info", phase="prep",
             data={"reason_code": "in_progress",
                   "window": _session_window_label(time_str),
                   "attempts": int(session.prep_attempts),
-                  "ok": False, "buy_allowed": False,
+                  "ok": bool(status.get("ok")),
+                  "buy_allowed": bool(status.get("buy_allowed")),
+                  "gate_state": str(status.get("gate_state") or "unknown"),
                   "stage": "prep", "status_source": "local_db",
-                  "persisted": True})
-        return _prep_status(session)
+                  "persisted": True,
+                  **_prep_event_flags(session)})
+        return status
     if job is None and session.trade_day:
         session.prep_attempts += 1
         job = {
@@ -1980,16 +2315,19 @@ def _maybe_prep(session, now: datetime) -> dict:
         job["thread"] = thread
         session.prep_job = job
         thread.start()
+        status = _prep_status(session)
         _observer_of(session).emit(
             "prep.start", kind="control", level="info", phase="prep",
             data={"attempts": int(session.prep_attempts),
                   "window": _session_window_label(time_str),
-                  "reason_code": "started", "ok": True,
-                  "buy_allowed": False,
-                  "auction_required": None,
-                  "factor_required": None,
+                  "reason_code": "started", "ok": bool(status.get("ok")),
+                  "buy_allowed": bool(status.get("buy_allowed")),
+                  "gate_state": str(status.get("gate_state") or "unknown"),
+                  "auction_required": _prep_auction_mode(session) == "mandatory",
+                  "factor_required": _prep_factor_required(session),
                   "stage": "prep", "status_source": "local_db",
-                  "persisted": True})
+                  "persisted": True,
+                  **_prep_event_flags(session)})
     return _prep_status(session)
 
 
@@ -2034,7 +2372,12 @@ def _prep_summary(prep_status: dict) -> dict:
                      "degraded", "dry_run", "auction", "factor",
                      "factor_dates", "auction_failed_codes", "persisted",
                      "running", "auction_required", "factor_required",
-                     "auction_skipped", "factor_skipped", "batch_id")}
+                     "auction_skipped", "factor_skipped", "batch_id",
+                     "auction_mode", "auction_optional",
+                     "auction_collection_status",
+                     "auction_collection_reason", "gate_state",
+                     "auction_ranking_enabled", "auction_veto_enabled",
+                     "factor_ranking_enabled")}
 
 
 def _session_window_label(time_str: str) -> str:
@@ -2208,7 +2551,7 @@ def _business_snapshot(session, *, view=None, prep_status=None,
         elif (last.get("refresh_error") or getattr(session, "refresh_error", None)
               or last.get("stale_snapshot")):
             missing.append("market_data_unavailable")
-    if prep.get("ok") is not True or not prep.get("buy_allowed"):
+    if not prep.get("buy_allowed"):
         missing.append(str(prep.get("reason") or "prep_unavailable"))
     if view.get("block_new_buys") and not view.get("block_all"):
         missing.append(str(view.get("block_reason") or "reconciliation_block"))
@@ -2330,6 +2673,26 @@ def _business_snapshot(session, *, view=None, prep_status=None,
             "factor_required": prep.get("factor_required"),
             "auction_skipped": bool(prep.get("auction_skipped")),
             "factor_skipped": bool(prep.get("factor_skipped")),
+            "auction_mode": str(prep.get("auction_mode") or ""),
+            "auction_optional": bool(prep.get("auction_optional")),
+            "auction_collection_status": str(
+                prep.get("auction_collection_status") or ""),
+            "auction_collection_reason": str(
+                prep.get("auction_collection_reason") or ""),
+            "gate_state": _prep_gate_state(prep, session=session),
+            "auction_ranking_enabled": (
+                prep.get("auction_ranking_enabled")
+                if isinstance(prep.get("auction_ranking_enabled"), bool)
+                else None),
+            "auction_veto_enabled": (
+                prep.get("auction_veto_enabled")
+                if isinstance(prep.get("auction_veto_enabled"), bool)
+                else None),
+            "factor_ranking_enabled": (
+                prep.get("factor_ranking_enabled")
+                if isinstance(prep.get("factor_ranking_enabled"), bool)
+                else None),
+            "degraded": list(prep.get("degraded") or [])[:20],
         },
         "reconciliation": {
             "ok": bool(reconciliation.get("ok", not view.get("unresolved"))),
@@ -2882,7 +3245,11 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                                  "candidate_or_context_unavailable")
             candidates = context.get("candidates") or []
             auction_prices = _load_auction_prices(session, candidates)
-            blocked_codes = set(prep_status.get("auction_failed_codes") or [])
+            blocked_codes = set()
+            if (_prep_auction_mode(session) == "mandatory"
+                    or prep_status.get("auction_required") is True):
+                blocked_codes = set(
+                    prep_status.get("auction_failed_codes") or [])
             if window.get("mode") == "plan_only":
                 buy_res = live_buy_intents(
                     day, now_ms, session.cfg, session.data, context, view,
@@ -3054,8 +3421,7 @@ def _summary_payload(session, day: str, mode: str, *, errors: list[dict]) -> dic
         last_ms = int(last_res.get("as_of") or 0)
         window = buy_eval_window(day, last_ms, last_time, allow_plan_only=True)
         prep_now = _prep_status(session)
-        if window.get("window_ok") and not (
-                prep_now.get("ok") and prep_now.get("buy_allowed")):
+        if window.get("window_ok") and not prep_now.get("buy_allowed"):
             reason = (f"prep_incomplete:"
                       f"{prep_now.get('reason') or 'prep_unavailable'}")
             if reason not in incomplete:
@@ -3132,15 +3498,16 @@ def _summary_payload(session, day: str, mode: str, *, errors: list[dict]) -> dic
     return payload
 
 
+def _format_prep_status(prep: dict) -> str:
+    return monitor.format_prep_status(prep)
+
+
 def _print_cycle(result: dict, session, out: Callable) -> None:
     label = _fmt_ts(result["as_of"])
     out(f"▶ [{result['time']}] 实时决策 ｜{result['phase']} ｜数据: 1分钟/5分钟已确认")
     prep = result.get("prep") or {}
     if prep:
-        status = "就绪" if prep.get("buy_allowed") else (
-            "dry-run（隔离）" if prep.get("dry_run") else
-            f"未就绪（第{prep.get('attempts', 0)}次）")
-        out(f"  前置 竞价/因子: {status}")
+        out(f"  {_format_prep_status(prep)}")
     for note in (result.get("diagnostics") or [])[:5]:
         out(f"  ⚠️ {note}")
     for order in result.get("orders") or []:
@@ -3326,6 +3693,11 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
         session.strategy_params_hash = ident["strategy_params_hash"]
         session.runtime_strategy_ref = dict(
             getattr(runtime, "strategy_ref", {}) or {})
+        descriptor = getattr(runtime, "descriptor", None)
+        session.strategy_data_requirements = [
+            str(item) for item in (
+                getattr(descriptor, "data_requirements", None) or [])
+            if isinstance(item, str) and item]
         strategy_holder["runtime"] = runtime
         strategy_holder["resolver"] = resolver
         strategy_holder["close"] = getattr(resolver, "close", None)

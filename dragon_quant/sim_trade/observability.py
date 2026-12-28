@@ -210,7 +210,7 @@ def _redact(text: Any, *, secret_values: Iterable[str] = (),
 
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:+@=-]{1,80}$")
-_FREE_TEXT_KEYS = {"reason_text", "message"}
+_FREE_TEXT_KEYS = {"reason_text", "message", "auction_collection_reason"}
 _ID_STR_KEYS = {
     "code", "side", "leg", "status", "prev_status", "reason_code",
     "block_reason", "local_skip_reason", "issue", "reason", "phase",
@@ -221,6 +221,7 @@ _ID_STR_KEYS = {
     "pool_source", "data_state", "prep_snapshot_date",
     "prep_unavailable_reason", "prep_version", "market_state",
     "budget_status", "budget_source", "fallback_reason",
+    "auction_mode", "auction_collection_status", "gate_state",
 }
 
 
@@ -468,6 +469,9 @@ _DATA_KEYS = {
     "review_candidates_count", "review_eligible_count",
     "effective_count", "excluded_count", "pool_empty", "filter_enabled",
     "market_score", "market_budget_pct", "reason_counts",
+    "auction_mode", "auction_optional", "auction_collection_status",
+    "auction_collection_reason", "gate_state", "auction_ranking_enabled",
+    "auction_veto_enabled", "factor_ranking_enabled",
 }
 _STR_KEYS = set(_FREE_TEXT_KEYS) | set(_ID_STR_KEYS)
 _INT_KEYS = {
@@ -490,6 +494,8 @@ _BOOL_KEYS = {
     "stale", "selected", "reconciliation_ok", "stopped", "block_all",
     "block_new_buys", "truncated", "retryable", "permanent", "permissions_stale",
     "healthy", "legacy_record", "filled", "pool_empty", "filter_enabled",
+    "auction_optional", "auction_ranking_enabled", "auction_veto_enabled",
+    "factor_ranking_enabled",
 }
 _LIST_STR_KEYS = {"codes", "degraded", "diagnostics"}
 _NESTED_DICT_KEYS = {

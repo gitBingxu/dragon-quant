@@ -1158,10 +1158,24 @@ def verify_factor_evidence(day: str, factor) -> dict:
     return {"ok": True, "produced_by": dict(expected)}
 
 
+AUCTION_OPTIONAL_REQUIREMENT = "auction_optional"
+
+
+def _normalize_data_requirements(value) -> list[str]:
+    """规范化策略 data_requirements 声明（仅保留非空字符串）。"""
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    for item in value:
+        if isinstance(item, str) and item and item not in out:
+            out.append(item)
+    return out
+
+
 def prepare_live_inputs(day: str, *, services=None,
                         workspace_config=None, cancel=None,
                         cfg=None, auction_enabled=None,
-                        factor_enabled=None) -> dict:
+                        factor_enabled=None, data_requirements=None) -> dict:
     """实时前置公共入口：绑定协作取消上下文后调用实现（等待锁可中断）。"""
     from dragon_quant.infra.storage.resource_locks import cancellation_scope
 
@@ -1169,22 +1183,30 @@ def prepare_live_inputs(day: str, *, services=None,
         return _prepare_live_inputs_body(
             day, services=services, workspace_config=workspace_config,
             cancel=cancel, cfg=cfg, auction_enabled=auction_enabled,
-            factor_enabled=factor_enabled)
+            factor_enabled=factor_enabled,
+            data_requirements=data_requirements)
 
 
 def _prepare_live_inputs_body(day: str, *, services=None,
                               workspace_config=None, cancel=None,
                               cfg=None, auction_enabled=None,
-                              factor_enabled=None) -> dict:
-    """实时前置：仅在对应增强开启时执行 auction → factor（只走公共用例）。
+                              factor_enabled=None,
+                              data_requirements=None) -> dict:
+    """实时前置：mandatory 竞价/因子增强与策略按需竞价采集分离。
 
     默认无 ``cfg`` 时保持旧行为（两项都必需）；传入 ``cfg`` 后按
     ``auction_ranking_enabled/auction_veto_enabled`` 与 ``factor_ranking_enabled``
-    决定前置，关闭的增强不再阻断 BS 默认路径；启用但缺数据仍阻断买入。
+    决定必需前置，关闭的增强不再阻断 BS 默认路径；启用但缺数据仍阻断买入。
+
+    ``data_requirements`` 为冻结 descriptor 声明（如 ``auction_optional``）：
+    仅策略按需时仍执行同一竞价采集/核验链路，但可选失败/缺失/忙只降级、
+    不阻断原允许的新买，也不放宽必须的竞价/因子门禁。
 
     ``cancel`` 为可选 Event/可调用中止信号；在子步骤之间协作取消，取消后不再
     启动后续耗时构建，返回 ``ok=False`` / ``prep_cancelled``。
     """
+    requirements = _normalize_data_requirements(data_requirements)
+    declared_optional = AUCTION_OPTIONAL_REQUIREMENT in requirements
     if auction_enabled is None:
         if cfg is None:
             need_auction = True
@@ -1199,14 +1221,34 @@ def _prepare_live_inputs_body(day: str, *, services=None,
             getattr(cfg, "factor_ranking_enabled", False))
     else:
         need_factor = bool(factor_enabled)
+    mandatory_auction = bool(need_auction)
+    optional_auction = bool(declared_optional and not mandatory_auction)
+    collect_auction = bool(mandatory_auction or optional_auction)
+    auction_mode = ("mandatory" if mandatory_auction else
+                    ("optional" if optional_auction else "off"))
+    ranking_flag = bool(getattr(cfg, "auction_ranking_enabled", False)) \
+        if cfg is not None else False
+    veto_flag = bool(getattr(cfg, "auction_veto_enabled", False)) \
+        if cfg is not None else False
+    factor_flag = bool(getattr(cfg, "factor_ranking_enabled", False)) \
+        if cfg is not None else False
     result = {
         "day": day, "ok": False, "auction_ok": False, "auction_empty": False,
         "auction": {}, "auction_failed_codes": [], "factor_ok": False,
         "factor": {}, "factor_dates": [], "factor_empty": True,
-        "auction_required": bool(need_auction),
+        "auction_required": mandatory_auction,
         "factor_required": bool(need_factor),
-        "auction_skipped": not need_auction,
+        "auction_skipped": not collect_auction,
         "factor_skipped": not need_factor,
+        "auction_mode": auction_mode,
+        "auction_optional": optional_auction,
+        "auction_collection_status": (
+            "disabled" if not collect_auction else "pending"),
+        "auction_collection_reason": "",
+        "auction_ranking_enabled": ranking_flag,
+        "auction_veto_enabled": veto_flag,
+        "factor_ranking_enabled": factor_flag,
+        "data_requirements": requirements,
         "degraded": [], "raw": {},
     }
     def _cancelled() -> bool:
@@ -1220,13 +1262,39 @@ def _prepare_live_inputs_body(day: str, *, services=None,
         result["ok"] = False
         result["buy_allowed"] = False
         result["cancelled"] = True
+        if collect_auction:
+            result["auction_collection_status"] = "cancelled"
+            result["auction_collection_reason"] = str(stage)
         result["degraded"].append(f"prep_cancelled:{stage}")
         return result
+
+    def _mark_collection_failed(reason: str, *, payload=None,
+                                batch_info=None, failed=None) -> str:
+        reason_text = str(reason or "")
+        status_value = "failed"
+        if "lock_busy" in reason_text:
+            status_value = "busy"
+        elif "missing" in reason_text:
+            status_value = "missing"
+        else:
+            batch_status = (batch_info or {}).get("status")
+            if batch_status == "partial" or (
+                    isinstance(payload, dict) and payload.get("partial")):
+                status_value = "partial"
+            elif failed or batch_status in ("failed", "running"):
+                status_value = "failed"
+            elif reason_text:
+                status_value = "unverified"
+        result["auction_collection_status"] = status_value
+        result["auction_collection_reason"] = reason_text
+        return status_value
+
     if _cancelled():
         return _finish_cancelled("before_auction")
-    if not need_auction:
+    if not collect_auction:
         result["auction_ok"] = True
         result["auction_empty"] = False
+        result["auction_collection_status"] = "disabled"
         result["degraded"].append(
             "auction_optional_disabled: 竞价排序/否决未启用，跳过竞价前置")
     else:
@@ -1274,10 +1342,11 @@ def _prepare_live_inputs_body(day: str, *, services=None,
                 day, batch_info, wait=True, cancel=cancel) if batch_info else {
                     "ok": False, "complete": False,
                     "reason": "auction_evidence_missing"}
+            verify_reason = str(verified.get("reason") or "")
             if not verified.get("ok"):
                 auction_ok = False
                 result["degraded"].append(
-                    "auction_batch_unverified: " + str(verified.get("reason")))
+                    "auction_batch_unverified: " + verify_reason)
             else:
                 result["batch_id"] = verified.get("batch_id")
                 result["request_key"] = verified.get("request_key")
@@ -1302,24 +1371,57 @@ def _prepare_live_inputs_body(day: str, *, services=None,
             result["auction_failed_codes"] = sorted(blocked)
             result["auction_ok"] = auction_ok
             result["auction_empty"] = bool(payload.get("pool_empty"))
+            failure_reason = verify_reason or str(payload.get("error") or "")
+            if not failure_reason and not auction_ok:
+                failure_reason = "exit_code=" + str(exit_code)
+            if auction_ok:
+                result["auction_collection_status"] = (
+                    "verified_empty" if result["auction_empty"] else "verified")
+                result["auction_collection_reason"] = ""
+            else:
+                _mark_collection_failed(
+                    failure_reason, payload=payload, batch_info=batch_info,
+                    failed=failed)
             if not auction_ok:
-                result["degraded"].append(
-                    f"auction_unavailable: {payload.get('error') or 'exit_code=' + str(exit_code)}")
+                if optional_auction:
+                    result["degraded"].append(
+                        f"auction_optional_unavailable: "
+                        f"{payload.get('error') or verify_reason or 'exit_code=' + str(exit_code)}")
+                    result["degraded"].append(
+                        "auction_optional_degraded: 竞价可选采集未就绪，不阻断新买；"
+                        "策略缺证据时跳过双证据预算上限")
+                else:
+                    result["degraded"].append(
+                        f"auction_unavailable: {payload.get('error') or 'exit_code=' + str(exit_code)}")
                 if failed:
                     result["degraded"].append(
                         f"auction_snapshot_failures: {len(failed)}（损坏/未验证/失败快照）")
             elif result["auction_empty"]:
                 result["degraded"].append("auction_pool_empty: 当日竞价候选池为空")
             if blocked and auction_ok:
-                result["degraded"].append(
-                    f"auction_per_code_unavailable: {','.join(sorted(blocked))}（阻止对应标的新买）")
+                if optional_auction:
+                    result["degraded"].append(
+                        f"auction_optional_per_code_missing: {','.join(sorted(blocked))}"
+                        "（不影响新买，策略缺证据时跳过双证据预算上限）")
+                else:
+                    result["degraded"].append(
+                        f"auction_per_code_unavailable: {','.join(sorted(blocked))}（阻止对应标的新买）")
         except Exception as exc:  # noqa: BLE001
             result["auction"] = {"error": f"{type(exc).__name__}: {exc}"}
-            result["degraded"].append(
-                f"auction_failed: {type(exc).__name__}: {exc}")
+            result["auction_collection_status"] = "failed"
+            result["auction_collection_reason"] = f"{type(exc).__name__}: {exc}"
+            if optional_auction:
+                result["degraded"].append(
+                    f"auction_optional_failed: {type(exc).__name__}: {exc}")
+                result["degraded"].append(
+                    "auction_optional_degraded: 竞价可选采集失败，不阻断新买；"
+                    "策略缺证据时跳过双证据预算上限")
+            else:
+                result["degraded"].append(
+                    f"auction_failed: {type(exc).__name__}: {exc}")
     if _cancelled():
         return _finish_cancelled("after_auction")
-    if need_auction and not result["auction_ok"]:
+    if mandatory_auction and not result["auction_ok"]:
         result["factor"] = {
             "ok": False, "skipped": True,
             "reason": "auction_unavailable",
@@ -1339,9 +1441,17 @@ def _prepare_live_inputs_body(day: str, *, services=None,
         result["factor_empty"] = False
         result["degraded"].append(
             "factor_optional_disabled: 因子排序未启用，跳过因子前置")
-        result["ok"] = bool(result["auction_ok"]) if need_auction else True
-        result["buy_allowed"] = bool(result["ok"])
-        if need_auction and result["auction_ok"] and result["auction_empty"]:
+        if mandatory_auction:
+            result["ok"] = bool(result["auction_ok"])
+            result["buy_allowed"] = bool(result["ok"])
+        elif optional_auction:
+            # 可选采集失败/缺失不阻断原允许的新买；ok 仍如实反映采集是否成功。
+            result["ok"] = bool(result["auction_ok"])
+            result["buy_allowed"] = True
+        else:
+            result["ok"] = True
+            result["buy_allowed"] = True
+        if mandatory_auction and result["auction_ok"] and result["auction_empty"]:
             result["degraded"].append(
                 "auction_empty: 当日无候选，不产生买入计划（明确空池，非数据损坏）")
         return result
@@ -1435,7 +1545,7 @@ def _prepare_live_inputs_body(day: str, *, services=None,
         return _finish_cancelled("after_factor")
     # 依赖竞价的前置：因子构建期间/之后若上游批次证据失效，必须重新核验。
     # 仅对真实 run_auction 批次（带 batch_id）复查；旧/测试替身无证据字段保持原契约。
-    if need_auction and result.get("auction_ok"):
+    if collect_auction and result.get("auction_ok"):
         try:
             checked = verify_auction_evidence(
                 day, {"batch_id": result.get("batch_id"),
@@ -1443,25 +1553,44 @@ def _prepare_live_inputs_body(day: str, *, services=None,
                 request_key=result.get("request_key"), wait=True, cancel=cancel)
             if not checked.get("ok"):
                 result["auction_ok"] = False
-                result["degraded"].append(
-                    "auction_evidence_invalidated_during_prep: "
-                    + str(checked.get("reason"))
-                    + "（拒绝放行依赖竞价的买入）")
+                result["auction_collection_status"] = "invalidated"
+                result["auction_collection_reason"] = str(checked.get("reason"))
+                if optional_auction:
+                    result["degraded"].append(
+                        "auction_optional_evidence_invalidated: "
+                        + str(checked.get("reason"))
+                        + "（可选采集证据失效，不阻断新买）")
+                else:
+                    result["degraded"].append(
+                        "auction_evidence_invalidated_during_prep: "
+                        + str(checked.get("reason"))
+                        + "（拒绝放行依赖竞价的买入）")
         except Exception as exc:  # noqa: BLE001
             result["auction_ok"] = False
-            result["degraded"].append(
-                f"auction_evidence_recheck_failed: {type(exc).__name__}: {exc}")
+            result["auction_collection_status"] = "invalidated"
+            result["auction_collection_reason"] = f"{type(exc).__name__}: {exc}"
+            if optional_auction:
+                result["degraded"].append(
+                    f"auction_optional_evidence_recheck_failed: {type(exc).__name__}: {exc}")
+            else:
+                result["degraded"].append(
+                    f"auction_evidence_recheck_failed: {type(exc).__name__}: {exc}")
     # 明确空池（auction ok + 空池）不算前置故障；非空池但 build 无数据必须阻断买入。
-    if need_auction:
+    if mandatory_auction:
         empty_ok = bool(result["auction_ok"] and result["auction_empty"]
                         and result["factor_empty"]
                         and not result["auction_failed_codes"])
         result["ok"] = bool(result["auction_ok"]) and (
             bool(result["factor_ok"]) or empty_ok)
+        result["buy_allowed"] = bool(result["ok"])
+    elif optional_auction:
+        # 因子门禁独立生效；可选竞价失败/失效仅降级，不阻断因子已满足的新买。
+        result["buy_allowed"] = bool(result["factor_ok"])
+        result["ok"] = bool(result["factor_ok"]) and bool(result["auction_ok"])
     else:
         result["ok"] = bool(result["factor_ok"])
-    result["buy_allowed"] = bool(result["ok"])
-    if (need_auction and result["auction_ok"] and result["auction_empty"]
+        result["buy_allowed"] = bool(result["ok"])
+    if (mandatory_auction and result["auction_ok"] and result["auction_empty"]
             and result["factor_empty"]):
         result["degraded"].append(
             "auction_empty: 当日无候选，不产生买入计划（明确空池，非数据损坏）")

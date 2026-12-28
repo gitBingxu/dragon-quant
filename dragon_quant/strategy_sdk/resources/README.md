@@ -32,7 +32,7 @@ my-workspace/
 | `entrypoint` | 否 | 工厂符号，默认 `create_strategy` |
 | `parameters` | 否 | 参数 schema：`{name: {type, default, min, max, ...}}` |
 | `required_factors` | 否 | 必要因子名列表；缺失时该候选默认不产生新开仓 |
-| `data_requirements` | 否 | 数据级别声明（如 `1d` / `5m`） |
+| `data_requirements` | 否 | 数据级别声明字符串列表（如 `1d` / `5m`）；显式 `auction_optional` 表示策略需要当日竞价证据但不作为全局排序/否决：sim-trade 会按需后台采集/核验，缺失/失败时策略跳过依赖证据的可选仓位上限，不阻断新买 |
 
 `strategy.py` 必须导出：
 

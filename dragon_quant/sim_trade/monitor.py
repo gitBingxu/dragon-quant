@@ -32,8 +32,8 @@ DEFAULT_IDLE_GRACE = 1.0
 _BUSINESS_LABELS = {
     "trading_ready": "交易时段运行中（可交易）",
     "empty_pool": "候选池为空",
-    "prep_unavailable": "盘前检查未就绪",
-    "prep_failed": "盘前检查失败",
+    "prep_unavailable": "前置未就绪",
+    "prep_failed": "前置失败",
     "initializing": "初始化/首轮评估中",
     "pre_open_waiting": "盘前等待",
     "lunch_break": "午间休市",
@@ -179,9 +179,9 @@ _SKIP_REASON_LABELS = {
     "tick_error": "周期错误",
     "broker_unavailable": "券商不可用",
     "candidate_or_context_unavailable": "候选/上下文不可用",
-    "prep_unavailable": "盘前检查未就绪",
-    "prep_failed": "盘前检查失败",
-    "prep_unavailable:prep_not_ready": "盘前检查未就绪",
+    "prep_unavailable": "前置未就绪",
+    "prep_failed": "前置失败",
+    "prep_unavailable:prep_not_ready": "前置未就绪",
     "live_context_error": "实时上下文错误",
     "spawn_failed": "启动子进程失败",
     "exited_before_ready": "子进程就绪前退出",
@@ -249,6 +249,8 @@ _REASON_EXTRA_LABELS = {
     "slot_sleep": "等待下一分钟槽",
     "no_signal": "无买卖信号",
     "trading_ready": "交易时段运行中",
+    "prep_pending": "前置准备中",
+    "prep_cancelled": "前置已取消",
 }
 
 
@@ -475,38 +477,93 @@ def format_candidate_diagnostic_compact(data: Any) -> str:
     return "，".join(parts)
 
 
-def _prep_flags(prep: Any) -> str:
-    if not isinstance(prep, Mapping) or not prep:
-        return "盘前检查：未知"
+_PREP_COLLECTION_LABELS = {
+    "verified": "已核验",
+    "verified_empty": "已核验（空池）",
+    "pending": "准备中",
+    "failed": "失败",
+    "partial": "部分失败",
+    "unverified": "未核验",
+    "missing": "缺失",
+    "busy": "锁忙",
+    "invalidated": "已失效",
+    "cancelled": "已取消",
+    "disabled": "关闭",
+    "dry_run": "隔离",
+}
+_PREP_GATE_LABELS = {
+    "passed": "通过",
+    "preparing": "准备中",
+    "optional_degraded": "可选降级",
+    "degraded": "降级",
+    "cancelled": "已取消",
+    "blocked": "必需项未通过",
+    "dry_run": "隔离（dry-run）",
+    "unknown": "未知",
+}
+
+
+def _derive_prep_gate_state(prep: Mapping) -> str:
+    state = prep.get("gate_state")
+    if state in _PREP_GATE_LABELS and state != "unknown":
+        return str(state)
+    if prep.get("cancelled") is True:
+        return "cancelled"
+    if prep.get("dry_run") is True:
+        return "dry_run"
+    if (prep.get("running") is True
+            or prep.get("auction_collection_status") == "pending"
+            or prep.get("reason") == "prep_pending"):
+        return "preparing"
     ok = prep.get("ok")
     buy_allowed = prep.get("buy_allowed")
+    if ok is True and buy_allowed is True:
+        return "passed"
     if buy_allowed is True:
-        status_text = "就绪（允许买入）"
-    elif ok is False or buy_allowed is False:
-        status_text = "未就绪/失败"
+        return ("optional_degraded" if prep.get("auction_mode") == "optional"
+                else "degraded")
+    if buy_allowed is False:
+        return "blocked"
+    return "unknown"
+
+
+def format_prep_status(prep: Any) -> str:
+    """前置状态统一中文格式（监控/foreground/事件共用，不建议说“允许买入”）。"""
+    if not isinstance(prep, Mapping) or not prep:
+        return "前置：未知"
+    gate_state = _derive_prep_gate_state(prep)
+    gate_text = _PREP_GATE_LABELS.get(gate_state, gate_state)
+    if gate_state == "preparing" and prep.get("buy_allowed") is False:
+        gate_text = "准备中（必需项未就绪）"
+    parts = [f"前置={gate_text}"]
+    mode = prep.get("auction_mode")
+    collection = prep.get("auction_collection_status")
+    collection_text = _PREP_COLLECTION_LABELS.get(
+        str(collection or ""), str(collection or "未知"))
+    if mode == "optional":
+        parts.append(f"竞价采集=策略按需·{collection_text}")
+    elif mode == "mandatory":
+        parts.append(f"竞价采集=全局必需·{collection_text}")
+    elif mode == "off":
+        parts.append("竞价采集=关闭")
     else:
-        status_text = "未知"
-    parts = [f"盘前检查={status_text}"]
-
-    def _flag(required_key: str, skipped_key: str, label: str) -> None:
-        required = prep.get(required_key)
-        skipped = prep.get(skipped_key)
-        if required is True:
-            text = f"{label}=启用"
-            if skipped is True:
-                text += "（本次跳过）"
-        elif required is False:
-            text = f"{label}=关闭"
-        else:
-            text = f"{label}=未知"
-        parts.append(text)
-
-    _flag("auction_required", "auction_skipped", "竞价增强")
-    _flag("factor_required", "factor_skipped", "因子排序")
+        parts.append(f"竞价采集={collection_text}")
+    for key, label in (
+            ("auction_ranking_enabled", "竞价排序"),
+            ("auction_veto_enabled", "竞价否决"),
+            ("factor_ranking_enabled", "因子排序")):
+        value = prep.get(key)
+        text = "启用" if value is True else ("关闭" if value is False else "未知")
+        parts.append(f"{label}={text}")
     reason = prep.get("reason")
     if isinstance(reason, str) and reason:
-        parts.append(f"原因={reason_label(reason)}/{reason}")
+        label = str(reason_label(reason))
+        parts.append(f"原因={label}" if label == reason else f"原因={label}/{reason}")
     return "，".join(parts)
+
+
+def _prep_flags(prep: Any) -> str:
+    return format_prep_status(prep)
 
 
 def _waiting_text(progress: Any) -> str:
@@ -1081,8 +1138,8 @@ class TerminalMonitor:
         if name == "stop.requested":
             return [f"{prefix} 收到停止请求：不再产生新决策/新委托（已有委托与持仓保留，不撤单/不清仓）"]
         if name == "prep.start":
-            return [f"{prefix} 盘前检查开始（第{_fmt_count(data.get('attempts'))}次，"
-                    f"窗口={data.get('window') or '未知'}）：按策略开关准备竞价/因子"]
+            return [f"{prefix} 前置准备开始（第{_fmt_count(data.get('attempts'))}次，"
+                    f"窗口={data.get('window') or '未知'}）：按策略声明/全局开关准备竞价/因子"]
         if name == "prep.done":
             flags = _prep_flags(data)
             degraded = data.get("degraded")
@@ -1096,9 +1153,9 @@ class TerminalMonitor:
             extra = ""
             if isinstance(degraded, list) and degraded:
                 extra = f"；原因/降级：{'、'.join(str(x) for x in degraded[:3])}"
-            return [f"{prefix} [警告] 盘前检查未就绪：{flags}{extra}（卖出仍独立评估）"]
+            return [f"{prefix} [警告] 前置未就绪/降级：{flags}{extra}（卖出仍独立评估）"]
         if name == "prep.waiting":
-            return [f"{prefix} 盘前检查等待：{reason_label(data.get('reason_code'))}"
+            return [f"{prefix} 前置等待：{reason_label(data.get('reason_code'))}"
                     f"（{data.get('reason_code') or '未知'}，窗口={data.get('window') or '未知'}，"
                     f"第{_fmt_count(data.get('attempts'))}次）"]
         if name == "schedule.wait":

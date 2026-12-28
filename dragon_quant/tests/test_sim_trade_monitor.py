@@ -60,6 +60,11 @@ def _base_status(**overrides):
                 "ok": True, "buy_allowed": True, "reason": "ok",
                 "auction_required": False, "factor_required": False,
                 "auction_skipped": False, "factor_skipped": False,
+                "auction_mode": "off",
+                "auction_collection_status": "disabled",
+                "auction_ranking_enabled": False,
+                "auction_veto_enabled": False,
+                "factor_ranking_enabled": False,
             },
             "positions": [{"code": "600000", "qty": 100}],
             "market": {"status": "ready"},
@@ -743,7 +748,9 @@ def test_logs_human_follow_reconnect_banner_shows_strategy_prep_and_cn_summary(m
     assert "只读监控已连接（logs --follow）" in output
     assert "有效策略：builtin:bs_optimized" in output
     assert "账户就绪：已就绪" in output
-    assert "竞价增强=关闭" in output and "因子排序=关闭" in output
+    assert "竞价采集=关闭" in output
+    assert "竞价排序=关闭" in output and "竞价否决=关闭" in output
+    assert "因子排序=关闭" in output
     assert "运行摘要：业务状态=" in output
     assert "第11轮检查完成" in output and "耗时 2.1s" in output
     assert "Ctrl+C 仅退出日志跟踪" in output

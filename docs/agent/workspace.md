@@ -19,6 +19,7 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 - 稳定 ID：唯一内建 `builtin:bs_optimized`（默认，规则 Adapter 执行；默认参数由 `StrategyConfig` 单一承载）；用户 `user:<slug>`（与目录名一致）。旧 `builtin:dragon_pullback_daily` / 裸旧名 `dragon_pullback_daily` 已退役：新选择/校验/回测明确拒绝并提示替换；仅作为历史冻结引用/旧记录/旧保存选择的兼容身份。`workspace.json` 里旧的保存选择在**读时**映射到 `builtin:bs_optimized` 默认（旧保存参数不静默覆盖新默认，不读时写盘，revision 与后续 CAS 不变）。
 - 路径优先级：显式 `--workspace` > `DQ_WORKSPACE` > 本机登记 `DQ_DATA_DIR/workspace-selection.json`。
 - `workspace.json` 修改用内容 `revision` CAS；冲突保留原文件（Web 409，CLI 非零退出）。
+- `strategy.json` 的 `data_requirements` 为字符串列表（既有 `1d` / `5m` 或需声明的数据级别）；约定显式 `auction_optional` 表示策略按需使用当日竞价证据，仅由 sim-trade 从已冻结 `runtime.descriptor` 提取并触发可选后台采集，不改变全局竞价排序/否决默认语义；未声明或旧策略保持原行为。
 
 ## 选择与参数
 

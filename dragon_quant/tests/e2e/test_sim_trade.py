@@ -50,7 +50,7 @@ def test_st9_lifecycle_leaf_help_exposes_documented_flags():
     with sandbox("sim-st9", now=ST_OPEN) as box:
         expected = {
             "start": ("--workspace", "--strategy", "--config",
-                      "--poll-seconds", "--json"),
+                      "--poll-seconds", "--detach", "--json"),
             "status": ("--account-id", "--json"),
             "stop": ("--account-id", "--json"),
             "check": ("--json",),

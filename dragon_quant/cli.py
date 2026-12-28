@@ -889,6 +889,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
   dragon-quant sim-trade config set --account-id ID --token-stdin --strategy-id SID --endpoint 192.168.9.128:7001
   dragon-quant sim-trade config show
   dragon-quant sim-trade check --json
+  dragon-quant sim-trade start                 # 人读终端：就绪后自动进入只读实时监控（Ctrl+C 仅退监控）
+  dragon-quant sim-trade start --detach        # 人读终端：仅启动并返回，不进入监控
   dragon-quant sim-trade start --json
   dragon-quant sim-trade status --json
   dragon-quant sim-trade stop --json
@@ -903,7 +905,9 @@ Use \"dragon-quant <command> -h\" for command-specific help.
         "start",
         help="独立启动当日自动模拟交易（确认子进程就绪与账户锁后返回）",
         usage="dragon-quant sim-trade start [options]",
-        description="以当前生效仿真账户配置启动受管独立子进程；重复 start 不新开进程；15:00 后拒绝。",
+        description="以当前生效仿真账户配置启动受管独立子进程；重复 start 不新开进程；15:00 后拒绝。"
+                    "普通交互式终端就绪后自动进入只读实时中文监控（Ctrl+C 仅退出监控，后台交易继续）；"
+                    "非 TTY、--detach 或 --json 保持一次性启动输出。",
     )
     sim_start.add_argument("--workspace", default=None, help="workspace 路径")
     sim_start.add_argument("--strategy", default=None,
@@ -911,6 +915,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     sim_start.add_argument("--config", help="共享策略参数 JSON 文件")
     sim_start.add_argument("--poll-seconds", type=int, default=60,
                            help="等待检查间隔秒数（默认60，≥5）")
+    sim_start.add_argument("--detach", action="store_true",
+                           help="启动成功后立即返回（不进入实时终端监控；后台受管交易继续）")
     sim_start.add_argument("--json", dest="json", action="store_true",
                            help="机器可读输出")
     sim_status = sim_subs.add_parser(

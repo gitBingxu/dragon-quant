@@ -169,6 +169,14 @@ def load_live_context(day: str, cfg: StrategyConfig, data: LiveMarketData,
             "factor_mode": "degraded" if use_factor else "off",
             "factor_degraded": ["candidate_pool_error"],
             "degraded": [],
+            "candidate_diagnostic": {
+                "data_state": "unavailable",
+                "prep_unavailable_reason": "candidate_pool_error",
+                "pool_source": "unavailable",
+                "fallback_reason": "candidate_pool_error",
+                "pool_empty": True,
+                "effective_count": 0,
+            },
         }
     if use_factor and not include_factor:
         pass
@@ -185,6 +193,9 @@ def load_live_context(day: str, cfg: StrategyConfig, data: LiveMarketData,
         "pool_empty": bool(ctx.get("pool_empty")),
         "fallback_reason": ctx.get("fallback_reason"),
         "prep_snapshot_date": ctx.get("prep_snapshot_date"),
+        "candidate_diagnostic": (
+            dict(ctx["candidate_diagnostic"])
+            if isinstance(ctx.get("candidate_diagnostic"), dict) else None),
     }
 
 

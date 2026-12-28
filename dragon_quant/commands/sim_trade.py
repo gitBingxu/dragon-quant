@@ -218,10 +218,31 @@ def _print_lifecycle_human(payload: dict) -> None:
             print(f"    {line}")
 
 
+def _stdout_is_tty() -> bool:
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _run_human_monitor(*, account_id, run_id, date, status_provider,
+                       min_level="info", events=None, order_id=None,
+                       tail=20, filtered=False, startup_payload=None):
+    from dragon_quant.sim_trade import monitor
+
+    return monitor.run_follow_monitor(
+        account_id=account_id, run_id=run_id, date=date,
+        min_level=min_level, events=events, order_id=order_id, tail=tail,
+        out=lambda line: print(line, flush=True),
+        status_provider=status_provider, filtered=filtered,
+        startup_payload=startup_payload)
+
+
 def _handle_start(args, as_json: bool) -> None:
     from dragon_quant.commands import _shared
     from dragon_quant.infra import clock as runtime_clock
     from dragon_quant.sim_trade import main as sim_main
+    from dragon_quant.sim_trade import monitor
 
     try:
         poll_seconds = int(getattr(args, "poll_seconds", 60))
@@ -242,6 +263,11 @@ def _handle_start(args, as_json: bool) -> None:
         if now.strftime("%H:%M:%S") >= "15:00:00":
             raise ValueError(
                 "当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
+        track = (_stdout_is_tty() and not as_json
+                 and not bool(getattr(args, "detach", False)))
+        if track:
+            print(f"⏳ 正在启动模拟交易并等待就绪握手（账户 {cfg.account_id}；"
+                  "等待受管子进程取得锁/租约与账户校验）...", flush=True)
         payload = sim_main.lifecycle.start_run(
             cfg, poll_seconds=poll_seconds, workspace=workspace,
             strategy=strategy, strategy_params=strategy_params,
@@ -251,11 +277,45 @@ def _handle_start(args, as_json: bool) -> None:
             print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
         elif (ok and payload.get("state") == "running"
               and payload.get("ready") is True):
+            account_id = payload.get("account_id") or cfg.account_id
+            run_id = payload.get("run_id")
+            trade_date = payload.get("trade_date")
+            if track and account_id and run_id and trade_date:
+                try:
+                    result = _run_human_monitor(
+                        account_id=str(account_id), run_id=str(run_id),
+                        date=str(trade_date),
+                        status_provider=lambda: sim_main.lifecycle.status_account(
+                            str(account_id), configured=True),
+                        tail=20, filtered=False,
+                        startup_payload=payload)
+                except KeyboardInterrupt:
+                    print(f"已退出实时监控（Ctrl+C 仅退出观察）；后台受管交易继续运行。"
+                          f"重新连接：{monitor.reconnect_command(account_id, run_id, trade_date)}",
+                          flush=True)
+                    sys.exit(130)
+                except (sim_main.observability.ObservabilityPathError):
+                    message = "事件日志读取失败（路径/安全校验拒绝）；已停止监控，后台交易不受影响"
+                    print(f"❌ {message}", file=sys.stderr, flush=True)
+                    sys.exit(2)
+                except (sim_main.observability.ObservabilityError) as exc:
+                    message = sim_main.lifecycle.redact_text(str(exc))
+                    print(f"❌ 事件日志读取失败：{message}；已停止监控，后台交易不受影响",
+                          file=sys.stderr, flush=True)
+                    sys.exit(2)
+                except OSError as exc:
+                    print(f"❌ 事件日志读取失败：{type(exc).__name__}；"
+                          "已停止监控，后台交易不受影响",
+                          file=sys.stderr, flush=True)
+                    sys.exit(1)
+                sys.exit(int(result.get("exit_code") or 0))
             note = "（已存在就绪运行，未新开进程）" if payload.get("already_running") else ""
             print(f"✅ 模拟交易已就绪运行{note}：账户 {payload.get('account_id')} "
                   f"run_id={payload.get('run_id')} pid={payload.get('pid')}")
             if payload.get("log_path"):
                 print(f"  日志: {payload.get('log_path')}")
+            if account_id and run_id:
+                print(f"  继续跟踪日志：{monitor.reconnect_command(account_id, run_id, trade_date)}")
         elif payload.get("state") == "starting":
             print("⏳ 模拟交易启动中，尚未就绪（未报告 running）："
                   f"{payload.get('error') or '等待子进程握手'}", file=sys.stderr)
@@ -605,39 +665,44 @@ def _handle_logs(args, as_json: bool) -> None:
                          "unmanaged", "unverified")
 
     try:
-        def _emit_follow(item: dict) -> None:
-            typ = item.get("type")
-            if as_json:
+        if as_json:
+            def _emit_follow(item: dict) -> None:
                 print(json.dumps(item, ensure_ascii=False, default=str),
                       flush=True)
-                return
-            if typ == "event":
-                print(_format_event_line(item), flush=True)
-            elif typ == "stream_reset":
-                print(f"事件流重置（{item.get('reason') or 'reset'}）",
-                      flush=True)
-            elif typ == "summary":
-                meta = item.get("meta") if isinstance(
-                    item.get("meta"), dict) else {}
-                if (not meta.get("data_available")
-                        and not int(meta.get("returned") or 0)):
-                    print("无事件日志数据", flush=True)
 
-        observability.follow_events(
-            account_id=account_id, run_id=run_id, date=compact_date,
-            min_level=level, event=events, order_id=order_id, tail=tail,
-            out=_emit_follow,
-            run_info=lambda: lifecycle.status_account(
+            observability.follow_events(
+                account_id=account_id, run_id=run_id, date=compact_date,
+                min_level=level, event=events, order_id=order_id, tail=tail,
+                out=_emit_follow,
+                run_info=lambda: lifecycle.status_account(
+                    account_id, configured=configured),
+                terminal_check=_terminal_check)
+            sys.exit(0)
+        filtered = bool(events) or order_id is not None or level != "info"
+        result = _run_human_monitor(
+            account_id=account_id, run_id=run_id,
+            date=(observability.display_date(compact_date)
+                  if compact_date else None),
+            status_provider=lambda: lifecycle.status_account(
                 account_id, configured=configured),
-            terminal_check=_terminal_check)
+            min_level=level, events=events, order_id=order_id, tail=tail,
+            filtered=filtered)
+        sys.exit(int(result.get("exit_code") or 0))
     except KeyboardInterrupt:
+        # JSON --follow 既有契约：仅以 130 退出，不向 NDJSON stdout 写非 JSON 文本。
+        if not as_json:
+            print("已退出日志跟踪（Ctrl+C）；后台交易不受影响", flush=True)
         sys.exit(130)
     except observability.ObservabilityPathError as exc:
-        _logs_fail(str(exc), as_json, 2)
+        _logs_fail(str(exc) if as_json else f"事件日志读取失败：{exc}",
+                   as_json, 2)
     except observability.ObservabilityError as exc:
-        _logs_fail(str(exc), as_json, 2)
+        _logs_fail(str(exc) if as_json else f"事件日志读取失败：{exc}",
+                   as_json, 2)
     except OSError as exc:
-        _logs_fail(f"日志读取失败：{type(exc).__name__}", as_json, 1)
+        _logs_fail(f"日志读取失败：{type(exc).__name__}" if as_json
+                   else f"事件日志读取失败：{type(exc).__name__}",
+                   as_json, 1)
     sys.exit(0)
 
 

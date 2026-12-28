@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import re
 import secrets
 import threading
@@ -456,6 +457,87 @@ def _progress_snapshot(session) -> dict:
     if not p.get("trade_date"):
         p["trade_date"] = str(getattr(session, "trade_day", "") or "")
     return p
+
+
+_CANDIDATE_DIAG_STR_KEYS = (
+    "data_state", "pool_source", "fallback_reason", "prep_snapshot_date",
+    "prep_unavailable_reason", "prep_version", "market_state", "budget_status",
+    "budget_source",
+)
+_CANDIDATE_DIAG_INT_KEYS = (
+    "review_candidates_count", "review_eligible_count", "effective_count",
+    "excluded_count",
+)
+_CANDIDATE_DIAG_NUMBER_KEYS = ("market_score", "market_budget_pct")
+_CANDIDATE_DIAG_BOOL_KEYS = ("pool_empty", "filter_enabled")
+
+
+def _candidate_diagnostic_event_data(context: Any) -> Optional[dict]:
+    """把实际候选 context 诊断压缩成受控事件载荷；异常返回 None。"""
+    try:
+        source = context.get("candidate_diagnostic") if isinstance(
+            context, dict) else None
+        if not isinstance(source, dict):
+            if not isinstance(context, dict):
+                return None
+            source = {
+                "pool_source": context.get("pool_source"),
+                "fallback_reason": context.get("fallback_reason"),
+                "prep_snapshot_date": context.get("prep_snapshot_date"),
+                "pool_empty": context.get("pool_empty"),
+            }
+        data: dict = {}
+        for key in _CANDIDATE_DIAG_STR_KEYS:
+            value = source.get(key)
+            if isinstance(value, str) and value:
+                data[key] = value
+        for key in _CANDIDATE_DIAG_INT_KEYS:
+            value = source.get(key)
+            if type(value) is int and value >= 0:
+                data[key] = int(value)
+        for key in _CANDIDATE_DIAG_NUMBER_KEYS:
+            value = source.get(key)
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(float(value))):
+                data[key] = float(value)
+        for key in _CANDIDATE_DIAG_BOOL_KEYS:
+            value = source.get(key)
+            if isinstance(value, bool):
+                data[key] = bool(value)
+        reason_counts = source.get("reason_counts")
+        if isinstance(reason_counts, dict):
+            counts = {}
+            for key, value in reason_counts.items():
+                if (isinstance(key, str)
+                        and type(value) is int and value >= 0):
+                    counts[key] = int(value)
+            if counts:
+                data["reason_counts"] = counts
+        if not data:
+            return None
+        data.update({
+            "stage": "buy", "status_source": "local_db",
+            "persisted": False,
+        })
+        return data
+    except Exception:  # noqa: BLE001 - 诊断失败不影响交易
+        return None
+
+
+def _emit_candidate_diagnostic(session, context: Any,
+                               result: Optional[dict] = None) -> None:
+    try:
+        data = _candidate_diagnostic_event_data(context)
+        if not data:
+            return
+        if isinstance(result, dict):
+            result["candidate_diagnostic"] = dict(data)
+        phase = str(result.get("phase") or "") if isinstance(result, dict) else ""
+        _observer_of(session).emit(
+            "candidate.pool_diagnostic", kind="fact", level="info",
+            phase=phase, data=data)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _emit_market_event(session, result: dict, business: dict) -> None:
@@ -2791,6 +2873,7 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                     "pool_empty": True, "factor_mode": "degraded"}
                 result["diagnostics"].append(f"live_context_error: {exc}")
             result["diagnostics"].extend(context.get("degraded") or [])
+            _emit_candidate_diagnostic(session, context, result)
             if (context.get("pool_source") == "unavailable"
                     or context.get("fallback_reason") == "candidate_pool_error"
                     or any("live_context_error" in str(d)

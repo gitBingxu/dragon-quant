@@ -72,6 +72,10 @@ class EventRefused(ValueError):
     """事件内容被拒绝（内部/测试可见，不抛进交易路径）。"""
 
 
+class FollowObserverClosed(Exception):
+    """观察者输出/轮询回调已关闭：终止只读跟随，不吞掉。"""
+
+
 def _tz() -> Any:
     from datetime import timezone
     return timezone(SHANGHAI)
@@ -214,6 +218,9 @@ _ID_STR_KEYS = {
     "status_source", "owner_kind", "outcome", "action", "status_before",
     "status_after", "source", "data_quality", "state", "fill_date",
     "applied_date", "started_at", "last_error_at",
+    "pool_source", "data_state", "prep_snapshot_date",
+    "prep_unavailable_reason", "prep_version", "market_state",
+    "budget_status", "budget_source", "fallback_reason",
 }
 
 
@@ -455,6 +462,12 @@ _DATA_KEYS = {
     "legacy_record", "fill_date", "applied_date", "last_error_code",
     "last_error_at", "dropped_cycle_budget", "serialize_failed",
     "rotation_failed", "dropped_close", "dropped_fields", "retention_failed",
+    "pool_source", "data_state", "prep_snapshot_date",
+    "prep_unavailable_reason", "prep_version", "market_state",
+    "budget_status", "budget_source", "fallback_reason",
+    "review_candidates_count", "review_eligible_count",
+    "effective_count", "excluded_count", "pool_empty", "filter_enabled",
+    "market_score", "market_budget_pct", "reason_counts",
 }
 _STR_KEYS = set(_FREE_TEXT_KEYS) | set(_ID_STR_KEYS)
 _INT_KEYS = {
@@ -466,21 +479,32 @@ _INT_KEYS = {
     "elapsed_ms", "clock_skew_ms", "skew_ms", "stream_resets", "since_ms",
     "dropped_cycle_budget", "serialize_failed", "rotation_failed",
     "dropped_close", "dropped_fields", "retention_failed",
+    "review_candidates_count", "review_eligible_count", "effective_count",
+    "excluded_count",
 }
+_NUMBER_KEYS = {"market_score", "market_budget_pct"}
 _BOOL_KEYS = {
     "ok", "allow", "persisted", "cleanup_ok", "control_lost",
     "stop_interrupted", "buy_allowed", "auction_required", "factor_required",
     "auction_skipped", "factor_skipped", "skipped", "evaluated", "unavailable",
     "stale", "selected", "reconciliation_ok", "stopped", "block_all",
     "block_new_buys", "truncated", "retryable", "permanent", "permissions_stale",
-    "healthy", "legacy_record", "filled",
+    "healthy", "legacy_record", "filled", "pool_empty", "filter_enabled",
 }
 _LIST_STR_KEYS = {"codes", "degraded", "diagnostics"}
-_NESTED_DICT_KEYS = {"counts", "order_status_counts", "by_code", "log_stats"}
+_NESTED_DICT_KEYS = {
+    "counts", "order_status_counts", "by_code", "log_stats", "reason_counts",
+}
 _SIDE_DICT_KEYS = {"buy", "sell"}
 _DIFF_KEYS = {
     "code", "ledger_qty", "broker_volume", "broker_available", "reason",
     "explained",
+}
+_REASON_COUNT_KEYS = {
+    "data_insufficient", "hard_risk", "suspended", "illiquid",
+    "not_mainline", "score_below_floor", "grade_no_position",
+    "confidence_insufficient", "position_below_min_unit", "compute_error",
+    "market_budget_zero", "market_budget_unknown", "other",
 }
 _FAIL_KEYS = {"code", "side", "outcome", "reason"}
 _SIDE_INNER = {
@@ -508,6 +532,17 @@ def _sanitize_data_value(key: str, value: Any, *, secret_values, account_id,
         return text
     if key in _BOOL_KEYS:
         return bool(value)
+    if key in _NUMBER_KEYS:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number):
+            counters["dropped_fields"] += 1
+            return None
+        return number
     if key in _INT_KEYS:
         try:
             if key in ("price", "ref_price", "filled_vwap", "vwap",
@@ -523,6 +558,27 @@ def _sanitize_data_value(key: str, value: Any, *, secret_values, account_id,
             return int(value)
         except (TypeError, ValueError, OverflowError):
             return 0
+    if key == "reason_counts":
+        if not isinstance(value, Mapping):
+            return {}
+        out = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= MAX_LIST:
+                counters["truncated_fields"] += 1
+                break
+            safe_key = str(k)
+            if safe_key not in _REASON_COUNT_KEYS:
+                counters["dropped_fields"] += 1
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            if isinstance(v, float) and not math.isfinite(v):
+                continue
+            number = int(v)
+            if number < 0:
+                continue
+            out[safe_key] = number
+        return out
     if key in _NESTED_DICT_KEYS:
         if not isinstance(value, Mapping):
             return {}
@@ -1751,7 +1807,8 @@ def follow_events(*, account_id: str, run_id: Optional[str],
                   run_info: Optional[Callable[[], Optional[dict]]] = None,
                   max_seconds: Optional[float] = None,
                   sleep_fn: Optional[Callable[[float], None]] = None,
-                  monotonic_fn: Callable[[], float] = time.monotonic) -> dict:
+                  monotonic_fn: Callable[[], float] = time.monotonic,
+                  on_poll: Optional[Callable[[], None]] = None) -> dict:
     """流式只读跟随；out 接收 {"type": "event"/"stream_reset"/"summary"} 字典。"""
     account = str(account_id or "").strip()
     if not account:
@@ -1839,6 +1896,18 @@ def follow_events(*, account_id: str, run_id: Optional[str],
     started_mono = monotonic_fn()
     last_change = started_mono
     timed_out = False
+
+    def _notify_poll() -> None:
+        if on_poll is None:
+            return
+        try:
+            on_poll()
+        except FollowObserverClosed:
+            # 观察者主动关闭（管道断开/终端关闭）：终止跟随，不能吞掉。
+            raise
+        except Exception:  # noqa: BLE001 - 回调异常不影响只读跟随
+            pass
+
     # 目标为当前活跃 starting/running 且尚无文件：绑定该 run 等待文件出现
     if not files and active_wait:
         while True:
@@ -1859,6 +1928,7 @@ def follow_events(*, account_id: str, run_id: Optional[str],
                 break
             if term is None and monotonic_fn() - last_change >= idle_grace:
                 break
+            _notify_poll()
             if sleep_fn is not None:
                 sleep_fn(poll_interval)
             else:
@@ -1911,8 +1981,17 @@ def follow_events(*, account_id: str, run_id: Optional[str],
             truncated = truncated or agg["truncated"]
     total_initial = len(initial_events)
     initial_emit = initial_events[-int(tail):] if initial_events else []
-    for item in initial_emit:
-        out({"type": "event", **item})
+    try:
+        for item in initial_emit:
+            out({"type": "event", **item})
+    except BaseException:
+        # 初始 emit 尚未进入下方 try/finally：回调抛异常时先关闭已打开的 fd。
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
     matched += total_initial
     returned += len(initial_emit)
 
@@ -2030,6 +2109,7 @@ def follow_events(*, account_id: str, run_id: Optional[str],
                     break
             elif term is None and now_mono - last_change >= idle_grace:
                 break
+            _notify_poll()
             if sleep_fn is not None:
                 sleep_fn(poll_interval)
             else:

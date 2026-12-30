@@ -100,7 +100,7 @@ class JimengSidecarBroker:
         except OSError as exc:
             raise BrokerError(
                 "sidecar_exit", f"无法启动模拟交易 sidecar（{cmd[0]}）：{exc}",
-                "请用 Docker 构建 gm sidecar 镜像，或指定已安装 gm 的 Python/命令") from exc
+                "请检查 sidecar_cmd（推荐 Windows 原生安装包 + SSH 启动器；Docker 为可选回退），或指定已安装 gm 的 Python/命令") from exc
         self._start_threads()
         try:
             hello = self.request("hello", {}, timeout=min(20.0, self._login_timeout))
@@ -122,7 +122,7 @@ class JimengSidecarBroker:
                 raise BrokerError(
                     "sidecar_outdated",
                     "sidecar 版本过旧，缺少必要能力：" + ", ".join(missing),
-                    "请按当前代码重新构建 docker/jimeng-sidecar 镜像并更新 sidecar_cmd")
+                    "请更新 Windows 原生 sidecar 安装包（复制当前 jimeng_sidecar.py/gm_strategy_stub.py 并重装），或重建 docker/jimeng-sidecar 镜像后更新 sidecar_cmd")
             self.protocol_version = int(hello.get("protocol") or 0)
             self.gm_version = str(hello.get("gm_version") or "")
             self.capabilities = capabilities

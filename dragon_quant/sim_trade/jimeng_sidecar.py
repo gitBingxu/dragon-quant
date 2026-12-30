@@ -555,10 +555,36 @@ def _load_gm():
     }, None
 
 
-def main():  # pragma: no cover - 由集成/E2E 通过子进程覆盖
+def _prepare_protocol_stream():
+    """保留原 stdout 为 JSONL 协议流，其余输出改道 stderr（Windows 同步 Win32 句柄）。"""
     protocol_fd = os.dup(1)
     os.dup2(2, 1)
-    out = os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1)
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.SetStdHandle.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+            kernel32.SetStdHandle.restype = ctypes.c_int
+            stderr_handle = msvcrt.get_osfhandle(2)
+            # STD_OUTPUT_HANDLE = -11 (0xFFFFFFF5)：避免原生 SDK 直写 Win32 stdout 污染协议。
+            kernel32.SetStdHandle(0xFFFFFFF5, ctypes.c_void_p(stderr_handle))
+        except Exception:
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    return os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1, newline="\n")
+
+
+def main():  # pragma: no cover - 由集成/E2E 通过子进程覆盖
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    out = _prepare_protocol_stream()
     sidecar = Sidecar(out)
     gm_ctx, import_error = _load_gm()
     sidecar._gm = gm_ctx

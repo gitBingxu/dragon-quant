@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from contextlib import ExitStack, contextmanager
@@ -17,6 +18,7 @@ import pytest
 
 from dragon_quant.infra import clock as runtime_clock
 from dragon_quant.infra.assets import db as assets_db
+from dragon_quant.infra.storage import connection as storage_connection
 from dragon_quant.infra.storage import paths as storage_paths
 from dragon_quant.review_account.live_trade import live_engine as le
 from dragon_quant.review_account.models import StrategyConfig
@@ -38,19 +40,29 @@ PREV = "2026-09-04"
 def _temp_storage(tmp_path):
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(storage_paths, "DATA_DIR", data_dir))
-        stack.enter_context(patch.object(storage_paths, "DB_PATH",
-                                         data_dir / "dragon.db"))
-        stack.enter_context(patch.object(storage_paths, "ASSETS_DB_PATH",
-                                         data_dir / "assets.db"))
-        stack.enter_context(patch.object(assets_db, "ASSETS_DB_PATH",
-                                         data_dir / "assets.db"))
-        from dragon_quant.tests.support import patch_storage_dbs
+    previous_isolated = os.environ.get("DQ_TEST_ISOLATED_DATA_DIR")
+    os.environ["DQ_TEST_ISOLATED_DATA_DIR"] = str(data_dir)
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(storage_paths, "DATA_DIR", data_dir))
+            stack.enter_context(patch.object(storage_paths, "DB_PATH",
+                                             data_dir / "dragon.db"))
+            stack.enter_context(patch.object(storage_connection, "DB_PATH",
+                                             data_dir / "dragon.db"))
+            stack.enter_context(patch.object(storage_paths, "ASSETS_DB_PATH",
+                                             data_dir / "assets.db"))
+            stack.enter_context(patch.object(assets_db, "ASSETS_DB_PATH",
+                                             data_dir / "assets.db"))
+            from dragon_quant.tests.support import patch_storage_dbs
 
-        stack.enter_context(patch_storage_dbs(
-            data_dir / "dragon.db", data_dir / "assets.db"))
-        yield stack, data_dir
+            stack.enter_context(patch_storage_dbs(
+                data_dir / "dragon.db", data_dir / "assets.db"))
+            yield stack, data_dir
+    finally:
+        if previous_isolated is None:
+            os.environ.pop("DQ_TEST_ISOLATED_DATA_DIR", None)
+        else:
+            os.environ["DQ_TEST_ISOLATED_DATA_DIR"] = previous_isolated
 
 
 def _make_optional_workspace(tmp_path):

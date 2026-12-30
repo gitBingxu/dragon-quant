@@ -17,6 +17,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+#: ``patch_storage_dbs`` 注入的连接函数显式携带的隔离目标路径标记；
+#: 供测试辅助守卫识别该已知安全 seam，不做任意 callable 闭包推断。
+TEST_DB_PATH_ATTR = "__dq_test_db_path__"
+
 
 def patch_storage_dbs(dragon_path, assets_path=None) -> ExitStack:
     """同时 patch dragon.db 与 assets.db 的 ``_connect``，返回已进入的 ExitStack。
@@ -36,6 +40,11 @@ def patch_storage_dbs(dragon_path, assets_path=None) -> ExitStack:
         if not create and not Path(target).exists():
             return None
         return sqlite3.connect(target)
+
+    # 显式标记目标路径，供 test_sim_trade_live 隔离守卫验证该已知测试 seam；
+    # 不改变原连接行为，也不让守卫尝试通用闭包/任意 callable 推断。
+    setattr(_dragon, TEST_DB_PATH_ATTR, dragon_path)
+    setattr(_assets, TEST_DB_PATH_ATTR, assets_path)
 
     stack = ExitStack()
     stack.enter_context(

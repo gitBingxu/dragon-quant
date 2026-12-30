@@ -20,13 +20,142 @@ from dragon_quant.review_account.live_trade.live_plan import run_live_plan
 from dragon_quant.review_account.market import at
 from dragon_quant.sim_trade import ledger, storage as sim_storage
 from dragon_quant.sim_trade import main as sim_main
+from dragon_quant.infra.storage import connection as _storage_connection
+from dragon_quant.infra.assets import db as _assets_db
+from dragon_quant.tests.support import TEST_DB_PATH_ATTR
+
+# 捕获 pytest 收集时的原始连接入口；守卫据此识别未验证补丁。
+_ORIGINAL_BASE_CONNECT = _connect
+_ORIGINAL_DRAGON_CONNECT = _storage_connection._connect
+_ORIGINAL_ASSETS_CONNECT = _assets_db._connect
 
 SH = timezone(timedelta(hours=8))
 DAY = "2026-09-07"
 PREV = "2026-09-04"
 
 
+def _real_data_root_for_guard() -> Path:
+    """独立于 DQ_DATA_DIR 的真实数据根（与 conftest 哨兵同口径）。"""
+    import os
+    import sys
+
+    home = Path(os.environ.get("HOME") or Path.home()).expanduser().resolve()
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+        return (base / "dragon-quant").resolve()
+    if sys.platform == "darwin":
+        return (home / "Library" / "Application Support" / "dragon-quant").resolve()
+    xdg = os.environ.get("XDG_DATA_HOME") or home / ".local" / "share"
+    return (Path(xdg) / "dragon-quant").resolve()
+
+
+def _safe_temp_roots() -> set[Path]:
+    import os
+    import tempfile
+
+    roots = {Path(tempfile.gettempdir()).resolve()}
+    for raw in (os.environ.get("TMPDIR"), os.environ.get("TEMP"),
+                os.environ.get("TMP"), "/tmp", "/private/tmp"):
+        if raw:
+            roots.add(Path(raw).resolve())
+    return roots
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _assert_isolated_path(value, *, label: str, isolated_root: Path,
+                          real_root: Path) -> Path:
+    path = Path(value).expanduser().resolve()
+    if (path == real_root or _is_within(path, real_root)
+            or _is_within(real_root, path)):
+        raise RuntimeError(
+            f"测试辅助函数拒绝访问真实数据路径（{label}={path}）；"
+            "只能在显式隔离的 pytest/temp 数据根运行")
+    if not (path == isolated_root or _is_within(path, isolated_root)):
+        raise RuntimeError(
+            f"测试辅助函数拒绝隔离根之外的路径（{label}={path}；"
+            f"isolated_root={isolated_root}）")
+    return path
+
+
+def _explicit_test_patch_target(fn, label: str) -> Path:
+    """仅接受显式隔离测试 seam 标记；其他连接补丁 fail-closed。"""
+    from unittest.mock import NonCallableMock
+
+    if isinstance(fn, NonCallableMock):
+        target = getattr(fn, "side_effect", None)
+    else:
+        target = fn
+    path = getattr(target, TEST_DB_PATH_ATTR, None)
+    if not isinstance(path, (str, Path)) or not str(path):
+        raise RuntimeError(
+            f"测试连接入口 {label} 被未验证的补丁替换；拒绝执行")
+    return Path(path)
+
+
+def _require_isolated_test_storage() -> None:
+    """fail-closed 守卫：阻止非 pytest 调用把夹具写入真实 DB。
+
+    pytest conftest 设置 ``DQ_TEST_ISOLATED_DATA_DIR`` 指向一次性临时根；守卫要求
+    实际 paths 常量、模块绑定路径与连接目标全部位于该同一隔离根内，且根不在真实
+    数据路径下。连接入口只接受捕获的原始函数或显式隔离 ``patch_storage_dbs`` seam；
+    任意其他补丁一律 fail-closed，不做通用 callable/闭包目标推断。
+    """
+    import os
+    from dragon_quant.infra.storage import paths as storage_paths
+
+    real_root = _real_data_root_for_guard()
+    temp_roots = _safe_temp_roots()
+    raw_isolated = os.environ.get("DQ_TEST_ISOLATED_DATA_DIR", "").strip()
+    if not raw_isolated:
+        raise RuntimeError(
+            "测试辅助函数需要显式隔离的 pytest/temp 根"
+            "（缺少 DQ_TEST_ISOLATED_DATA_DIR），拒绝执行")
+    isolated_root = Path(raw_isolated).expanduser().resolve()
+    if (isolated_root == real_root or _is_within(isolated_root, real_root)
+            or _is_within(real_root, isolated_root)):
+        raise RuntimeError(
+            f"测试辅助函数拒绝真实数据路径隔离根：{isolated_root}")
+    if not any(isolated_root == root or _is_within(isolated_root, root)
+               for root in temp_roots):
+        raise RuntimeError(
+            f"测试辅助函数拒绝非临时隔离根：{isolated_root}")
+
+    for label, value in (
+            ("paths.DATA_DIR", storage_paths.DATA_DIR),
+            ("paths.DB_PATH", storage_paths.DB_PATH),
+            ("paths.ASSETS_DB_PATH", storage_paths.ASSETS_DB_PATH),
+            ("connection.DB_PATH", _storage_connection.DB_PATH),
+            ("assets_db.ASSETS_DB_PATH", _assets_db.ASSETS_DB_PATH)):
+        _assert_isolated_path(value, label=label,
+                              isolated_root=isolated_root, real_root=real_root)
+
+    if globals().get("_connect") is not _ORIGINAL_BASE_CONNECT:
+        raise RuntimeError("dragon._connect 被未验证的补丁替换；拒绝执行")
+    if _storage_connection._connect is _ORIGINAL_DRAGON_CONNECT:
+        dragon_target = Path(_storage_connection.DB_PATH)
+    else:
+        dragon_target = _explicit_test_patch_target(
+            _storage_connection._connect, "dragon._connect")
+    if _assets_db._connect is _ORIGINAL_ASSETS_CONNECT:
+        assets_target = Path(_assets_db.ASSETS_DB_PATH)
+    else:
+        assets_target = _explicit_test_patch_target(
+            _assets_db._connect, "assets_db._connect")
+    for label, target in (("dragon._connect", dragon_target),
+                          ("assets_db._connect", assets_target)):
+        _assert_isolated_path(target, label=label,
+                              isolated_root=isolated_root, real_root=real_root)
+
+
 def _clear() -> None:
+    _require_isolated_test_storage()
     conn = _connect()
     try:
         _ensure_schema(conn)
@@ -57,6 +186,7 @@ def _history(day=DAY, price=10.0, rising=True):
 
 
 def _seed_prep() -> None:
+    _require_isolated_test_storage()
     from dragon_quant.infra.assets import db as assets_db
     payload = {
         "version": "0.8",
@@ -2453,3 +2583,85 @@ def test_residual_prep_cancel_summary_flow_and_candidate_failures(monkeypatch):
         data=FakeLiveData(opening=10.0, minute_path=lambda i, ts: 10.0),
         broker=broker_empty, prep_fn=empty_prep, once=True)
     assert payload_empty["ok"] is True
+
+
+def test_seed_helpers_refuse_outside_isolated_pytest_root(monkeypatch):
+    """直接调用测试辅助函数时必须 fail-closed，不能把夹具写入真实库。"""
+    import os
+    import dragon_quant.tests.test_sim_trade_live as tsl
+    from dragon_quant.infra.storage import paths as storage_paths
+    from dragon_quant.infra.storage import connection as storage_connection
+    from dragon_quant.infra.assets import db as assets_db
+
+    real_root = tsl._real_data_root_for_guard()
+    safe_isolated = Path(os.environ["DQ_TEST_ISOLATED_DATA_DIR"]).resolve()
+
+    # 1) 缺少隔离环境标记：即便连接函数可访问，也必须在 _connect 前拒绝
+    calls: list[str] = []
+    with monkeypatch.context() as m:
+        m.delenv("DQ_TEST_ISOLATED_DATA_DIR", raising=False)
+        m.setattr(tsl, "_connect", lambda *a, **k: calls.append("connect"))
+        with pytest.raises(RuntimeError, match="DQ_TEST_ISOLATED_DATA_DIR"):
+            tsl._clear()
+    assert calls == []
+
+    # 2) 隔离标记安全（pytest 临时根），但实际路径常量指向真实数据根：
+    #    仍必须拒绝，证明不只依赖环境变量；且 _seed_prep 在 save 前终止。
+    saved: list = []
+    with monkeypatch.context() as m:
+        m.setattr(storage_paths, "DATA_DIR", real_root)
+        m.setattr(storage_paths, "DB_PATH", real_root / "dragon.db")
+        m.setattr(storage_paths, "ASSETS_DB_PATH", real_root / "assets.db")
+        m.setattr(storage_connection, "DB_PATH", real_root / "dragon.db")
+        m.setattr(assets_db, "ASSETS_DB_PATH", real_root / "assets.db")
+        m.setattr(assets_db, "save_prep_snapshot",
+                  lambda *a, **k: saved.append((a, k)))
+        with pytest.raises(RuntimeError, match="真实数据路径|隔离"):
+            tsl._clear()
+        with pytest.raises(RuntimeError, match="真实数据路径|隔离"):
+            tsl._seed_prep()
+    assert saved == []
+
+    # 3) 连接入口被未验证补丁替换（非 patch_storage_dbs 显式 seam）：fail-closed
+    with monkeypatch.context() as m:
+        def _arbitrary_connect(*_a, **_k):
+            calls.append("connect")
+            raise AssertionError("guard must stop before connection")
+        m.setattr(storage_connection, "_connect", _arbitrary_connect)
+        with pytest.raises(RuntimeError, match="未验证的补丁|拒绝"):
+            tsl._clear()
+    with monkeypatch.context() as m:
+        def _arbitrary_assets_connect(*_a, **_k):
+            calls.append("assets_connect")
+            raise AssertionError("guard must stop before connection")
+        m.setattr(assets_db, "_connect", _arbitrary_assets_connect)
+        m.setattr(assets_db, "save_prep_snapshot",
+                  lambda *a, **k: saved.append((a, k)))
+        with pytest.raises(RuntimeError, match="未验证的补丁|拒绝"):
+            tsl._seed_prep()
+    assert calls == []
+    assert saved == []
+
+
+def test_seed_helpers_run_under_pytest_isolated_root():
+    """普通 pytest 隔离根下夹具仍可正常使用（不削弱现有 suite）。"""
+    import os
+    from dragon_quant.infra.storage import paths as storage_paths
+
+    isolated = Path(os.environ["DQ_TEST_ISOLATED_DATA_DIR"]).resolve()
+    assert Path(storage_paths.DATA_DIR).resolve().is_relative_to(isolated)
+    _clear()
+    _seed_prep()
+    from dragon_quant.infra.assets import db as assets_db
+    try:
+        assert assets_db.get_prep_snapshot(PREV, source="v2") is not None
+    finally:
+        # 共享 pytest assets 库：本用例自行清理夹具，避免污染后续候选池用例
+        conn = assets_db._connect()
+        try:
+            conn.execute(
+                "DELETE FROM prep_snapshots WHERE trade_date=? AND source='v2'",
+                (PREV,))
+            conn.commit()
+        finally:
+            conn.close()

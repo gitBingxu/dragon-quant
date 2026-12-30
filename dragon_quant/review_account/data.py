@@ -12,6 +12,22 @@ from dragon_quant.review_account.market import (
 from dragon_quant.review_account.models import (
     MarketEvent, UNAVAILABLE_DAILY_MISSING, UNAVAILABLE_SUSPENDED,
 )
+from dragon_quant.review_account.cached_market import close_gate_stage
+
+#: 普通 ``MarketData.daily`` 快照的显式阶段命名空间：盘前/未收盘写入的当日
+#: 日K 可能包含尚未完成的 provisional 当前 bar，只允许 preclose 自身消费；
+#: 15:05 后生成的 finalized 快照使用独立命名空间。旧的无阶段命名空间
+#: ``account`` 是历史 ambiguous 缓存，两种阶段都不读取（文件不迁移/不删除）。
+DAILY_CACHE_NAMESPACE_PRECLOSE = "account-preclose"
+DAILY_CACHE_NAMESPACE_POSTCLOSE = "account-postclose"
+
+
+def _daily_cache_namespace(phase: str) -> str:
+    if phase == "preclose":
+        return DAILY_CACHE_NAMESPACE_PRECLOSE
+    if phase == "postclose":
+        return DAILY_CACHE_NAMESPACE_POSTCLOSE
+    raise ValueError(f"未知日K缓存阶段：{phase!r}")
 
 
 class MarketData:
@@ -46,16 +62,27 @@ class MarketData:
         return base
 
     def daily(self, code: str, start: str, refresh=False) -> list:
-        days = max(260, (clock.now(SHANGHAI).date() - datetime.fromisoformat(start).date()).days + 90)
-        today = clock.now(SHANGHAI).strftime("%Y-%m-%d")
-        key = (code, days)
+        """普通日K缓存：按上海自然日 + 15:05 阶段隔离读取/写入。
+
+        时间只在入口捕获一次；provider 请求跨越 15:05 或跨日时仍按捕获时
+        的日期/阶段归类，不把 preclose 请求标成 postclose。
+        """
+        now = clock.now(SHANGHAI)
+        today = now.strftime("%Y-%m-%d")
+        phase = close_gate_stage(now)
+        namespace = _daily_cache_namespace(phase)
+        days = max(260, (now.date() - datetime.fromisoformat(start).date()).days + 90)
+        # 同一实例跨日期/跨 15:05 必须重新解析，不能把 preclose 结果当 postclose。
+        key = (code, days, today, phase)
         if key not in self._daily or refresh:
             cache_key = f"{self._cache_prefix('day', 'normal')}:{code}:{days}"
-            bars = None if refresh else self.cache.load_for_trade_date(cache_key, today, namespace="account")
+            bars = None if refresh else self.cache.load_for_trade_date(
+                cache_key, today, namespace=namespace)
             if bars is None and not self.offline:
                 bars = self.provider.get_kline(code, days=days, fq_type="normal")
                 if bars:
-                    self.cache.set_for_trade_date(cache_key, bars, today, namespace="account")
+                    self.cache.set_for_trade_date(
+                        cache_key, bars, today, namespace=namespace)
             if not bars:
                 raise DataCoverageError(f"{code} 缺少日K，无法验证交易日历/指标")
             self._daily[key] = sorted(bars, key=lambda b: b.timestamp)
@@ -66,13 +93,15 @@ class MarketData:
         today = now.strftime("%Y-%m-%d")
         dates = {event_date(b.timestamp) for b in self.daily("SH000001", start)}
         if include_today and end == today and today not in dates and not self.offline:
-            dates = {event_date(b.timestamp) for b in self.daily("SH000001", start, refresh=True)}
+            dates = {event_date(b.timestamp)
+                     for b in self.daily("SH000001", start, refresh=True)}
         if min(dates) > start:
             from datetime import timedelta
             if datetime.fromisoformat(min(dates)) - datetime.fromisoformat(start) > timedelta(days=10):
                 raise DataCoverageError("日K历史不足以覆盖请求区间，禁止截短回测")
+        closed = close_gate_stage(now) == "postclose"
         result = sorted(d for d in dates if start <= d <= end
-                        and (d < today or (d == today and (include_today or now.strftime("%H:%M") >= "15:05"))))
+                        and (d < today or (d == today and (include_today or closed))))
         if not result:
             raise DataCoverageError("请求区间没有可验证的交易日历，不生成空回测")
         return result

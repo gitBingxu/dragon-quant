@@ -8,7 +8,8 @@ from dragon_quant.review_account.data import historical_events
 from dragon_quant.review_account.engine import TradingEngine
 from dragon_quant.review_account.strategy.execution import break_even_price, buy_quantity, fee, fill_price
 from dragon_quant.review_account.market import (
-    DataCoverageError, at, bar_times, build_row, collect_candidates, validate_bars,
+    DataCoverageError, at, bar_times, build_row, collect_candidates, event_date,
+    validate_bars,
 )
 from dragon_quant.review_account.models import AccountState, MarketEvent, Position, StrategyConfig
 from dragon_quant.review_account.simulator import AccountSimulator
@@ -550,7 +551,8 @@ class TestMarketAndSimulator(unittest.TestCase):
 
             # 新 key 已落盘且 DataCache 仍能识别类型（registry 前缀匹配）
             new_key = f"kline:day:tdx:normal:turnover-v2:600001:{days}"
-            assert cache._trade_date_path(new_key, today, namespace="account").exists()
+            assert cache._trade_date_path(
+                new_key, today, namespace="account-postclose").exists()
 
             # 离线（全新 cache 实例，清空内存）：只从新 key 复用，不再触网
             fresh_cache = DataCache(cache_dir=Path(tmp))
@@ -573,6 +575,331 @@ class TestMarketAndSimulator(unittest.TestCase):
             offline2.provider.name = "tdx"
             with self.assertRaises(DataCoverageError):
                 offline2.daily("600001", "2026-05-01")
+
+
+class _MutableClock:
+    def __init__(self, moment):
+        self.moment = moment
+
+    def _at(self, tz=None):
+        if tz is None:
+            return self.moment
+        return self.moment.astimezone(tz)
+
+    def now(self, tz=None):
+        return self._at(tz)
+
+    def today(self, tz=None):
+        return self._at(tz).date()
+
+    def stamp(self, fmt="%Y%m%d_%H%M%S", tz=None):
+        return self._at(tz).strftime(fmt)
+
+    def monotonic(self):
+        return 0.0
+
+
+class _PhaseProvider:
+    name = "tdx"
+
+    def __init__(self, factory):
+        self.factory = factory
+        self.calls = []
+
+    def get_kline(self, code, days=90, fq_type="normal"):
+        self.calls.append((code, days, fq_type))
+        return list(self.factory(code, len(self.calls)))
+
+
+def _phase_bars(close_today=None, *, base_day="2026-12-18"):
+    """历史 bars（不含 base_day）+ 可选当日收盘（模拟 preclose 未完成 bar）。"""
+    out = history(base_day, 10.0)
+    if close_today is not None:
+        out.append(KBar(at(base_day, "00:00"), 1000, close_today,
+                        close_today, close_today, close_today,
+                        0, 0, 1.0, 100000))
+    return out
+
+
+def _cache_files(cache_dir):
+    root = cache_dir / "provider"
+    return sorted(root.rglob("*.json")) if root.exists() else []
+
+
+class TestOrdinaryDailyCachePhase(unittest.TestCase):
+    def _clock(self, moment):
+        from dragon_quant.infra import clock as runtime_clock
+        clock = (runtime_clock.FixedClock(moment)
+                 if isinstance(moment, datetime) else moment)
+        previous = runtime_clock.set_clock(clock)
+        self.addCleanup(runtime_clock.set_clock, previous)
+        return previous
+
+    def _tid(self):
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    def test_preclose_and_postclose_same_instance_and_disk_are_isolated(self):
+        from dragon_quant.infra.storage.cache import DataCache
+        from dragon_quant.review_account.data import MarketData
+
+        root = self._tid()
+        sh = ZoneInfo("Asia/Shanghai")
+        self._clock(datetime(2026, 12, 18, 14, 59, tzinfo=sh))
+        provider = _PhaseProvider(
+            lambda code, n: _phase_bars(9.99 if n == 1 else 10.50))
+        data = MarketData(provider=provider, cache=DataCache(cache_dir=root))
+
+        pre = data.daily("600002", "2026-11-01")
+        self.assertEqual(event_date(pre[-1].timestamp), "2026-12-18")
+        self.assertAlmostEqual(pre[-1].close, 9.99)
+        self.assertEqual(len(provider.calls), 1)
+        files_1 = _cache_files(root)
+        self.assertEqual(len(files_1), 1)
+        self.assertTrue(files_1[0].name.endswith("__account-preclose.json"))
+        pre_bytes = files_1[0].read_bytes()
+
+        # 同一实例跨过 15:05：内存键含 today+phase，不得把 preclose 当 postclose
+        from dragon_quant.infra import clock as runtime_clock
+        runtime_clock.set_clock(runtime_clock.FixedClock(
+            datetime(2026, 12, 18, 15, 5, tzinfo=sh)))
+        post = data.daily("600002", "2026-11-01")
+        self.assertAlmostEqual(post[-1].close, 10.50)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(files_1[0].read_bytes(), pre_bytes)
+        files_2 = _cache_files(root)
+        self.assertEqual(len(files_2), 2)
+        self.assertTrue(any(f.name.endswith("__account-postclose.json")
+                            for f in files_2))
+
+        # 新实例 postclose 磁盘命中（不再调用 provider）
+        provider2 = MagicMock(name="tdx")
+        provider2.name = "tdx"
+        data2 = MarketData(provider=provider2,
+                           cache=DataCache(cache_dir=root))
+        post_disk = data2.daily("600002", "2026-11-01")
+        self.assertAlmostEqual(post_disk[-1].close, 10.50)
+        provider2.get_kline.assert_not_called()
+
+        # 新实例 offline postclose 只读 finalized 命名空间
+        offline_provider = MagicMock(name="tdx")
+        offline_provider.name = "tdx"
+        offline = MarketData(provider=offline_provider,
+                             cache=DataCache(cache_dir=root), offline=True)
+        offline_bars = offline.daily("600002", "2026-11-01")
+        self.assertAlmostEqual(offline_bars[-1].close, 10.50)
+        offline_provider.get_kline.assert_not_called()
+
+    def test_legacy_unqualified_ordinary_cache_is_never_read(self):
+        from dragon_quant.infra.storage.cache import DataCache
+        from dragon_quant.review_account.data import MarketData
+
+        sh = ZoneInfo("Asia/Shanghai")
+        # postclose: 只有旧 namespace="account" 时离线必须失败；在线重新采集
+        root = self._tid()
+        self._clock(datetime(2026, 12, 18, 15, 6, tzinfo=sh))
+        cache = DataCache(cache_dir=root)
+        days = max(260, (date(2026, 12, 18) - date(2026, 11, 1)).days + 90)
+        cache_key = f"kline:day:tdx:normal:turnover-v2:600002:{days}"
+        sentinel = _phase_bars(99.0)
+        cache.set_for_trade_date(cache_key, sentinel, "2026-12-18",
+                                 namespace="account")
+        legacy_file = cache._trade_date_path(cache_key, "2026-12-18",
+                                             namespace="account")
+        legacy_bytes = legacy_file.read_bytes()
+        offline_provider = MagicMock(name="tdx")
+        offline_provider.name = "tdx"
+        with self.assertRaises(DataCoverageError):
+            MarketData(provider=offline_provider, cache=DataCache(cache_dir=root),
+                       offline=True).daily("600002", "2026-11-01")
+        offline_provider.get_kline.assert_not_called()
+
+        online_provider = MagicMock(name="tdx")
+        online_provider.name = "tdx"
+        online_provider.get_kline.return_value = _phase_bars(10.50)
+        online = MarketData(provider=online_provider,
+                            cache=DataCache(cache_dir=root))
+        got = online.daily("600002", "2026-11-01")
+        self.assertAlmostEqual(got[-1].close, 10.50)
+        online_provider.get_kline.assert_called_once()
+        self.assertEqual(legacy_file.read_bytes(), legacy_bytes)
+
+        # preclose: 旧 ambiguous 缓存也不消费（必须显式 provisional 命名空间）
+        root_pre = self._tid()
+        self._clock(datetime(2026, 12, 18, 14, 58, tzinfo=sh))
+        pre_cache = DataCache(cache_dir=root_pre)
+        pre_cache.set_for_trade_date(cache_key, sentinel, "2026-12-18",
+                                     namespace="account")
+        p = MagicMock(name="tdx")
+        p.name = "tdx"
+        with self.assertRaises(DataCoverageError):
+            MarketData(provider=p, cache=DataCache(cache_dir=root_pre),
+                       offline=True).daily("600002", "2026-11-01")
+        p.get_kline.assert_not_called()
+
+    def test_offline_postclose_never_reads_preclose_cache(self):
+        from dragon_quant.infra.storage.cache import DataCache
+        from dragon_quant.review_account.data import MarketData
+
+        sh = ZoneInfo("Asia/Shanghai")
+        root = self._tid()
+        clock = _MutableClock(datetime(2026, 12, 18, 14, 59, tzinfo=sh))
+        self._clock(clock)
+        provider = _PhaseProvider(lambda code, n: _phase_bars(9.99))
+        data = MarketData(provider=provider, cache=DataCache(cache_dir=root))
+        pre = data.daily("600002", "2026-11-01")
+        self.assertAlmostEqual(pre[-1].close, 9.99)
+        clock.moment = datetime(2026, 12, 18, 15, 6, tzinfo=sh)
+        off_provider = MagicMock(name="tdx")
+        off_provider.name = "tdx"
+        with self.assertRaises(DataCoverageError):
+            MarketData(provider=off_provider, cache=DataCache(cache_dir=root),
+                       offline=True).daily("600002", "2026-11-01")
+        off_provider.get_kline.assert_not_called()
+
+    def test_phase_captured_before_provider_fetch_when_gate_passes_in_flight(self):
+        from dragon_quant.infra.storage.cache import DataCache
+        from dragon_quant.review_account.data import MarketData
+
+        sh = ZoneInfo("Asia/Shanghai")
+        root = self._tid()
+        clock = _MutableClock(datetime(2026, 12, 18, 14, 59, tzinfo=sh))
+        self._clock(clock)
+
+        def factory(code, n):
+            if n == 1:
+                # provider 请求期间跨过 15:05；本次请求仍必须按 preclose 归类
+                clock.moment = datetime(2026, 12, 18, 15, 6, tzinfo=sh)
+                return _phase_bars(9.99)
+            return _phase_bars(10.50)
+
+        provider = _PhaseProvider(factory)
+        data = MarketData(provider=provider, cache=DataCache(cache_dir=root))
+        pre = data.daily("600002", "2026-11-01")
+        self.assertAlmostEqual(pre[-1].close, 9.99)
+        files = _cache_files(root)
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].name.endswith("__account-preclose.json"))
+        self.assertEqual(len(provider.calls), 1)
+
+        # clock 已在 postclose；同实例下一次请求走 postclose 并重新取 final
+        post = data.daily("600002", "2026-11-01")
+        self.assertAlmostEqual(post[-1].close, 10.50)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertTrue(any(f.name.endswith("__account-postclose.json")
+                            for f in _cache_files(root)))
+
+    def test_preclose_live_today_calendar_and_overnight_invalidation(self):
+        from dragon_quant.infra.storage.cache import DataCache
+        from dragon_quant.review_account.data import MarketData
+
+        sh = ZoneInfo("Asia/Shanghai")
+        root = self._tid()
+        clock = _MutableClock(datetime(2026, 12, 18, 14, 59, tzinfo=sh))
+        self._clock(clock)
+
+        def factory(code, n):
+            if code == "SH000001":
+                # preclose 第一轮 source 缺当日；第二次 refresh 返回含当日 partial
+                if n == 1:
+                    return _phase_bars(None)
+                return _phase_bars(3600.0)
+            # 普通历史查询（无当日）
+            return _phase_bars(None)
+
+        provider = _PhaseProvider(factory)
+        data = MarketData(provider=provider, cache=DataCache(cache_dir=root))
+        cal_no_today = data.calendar("2026-12-14", "2026-12-18")
+        self.assertNotIn("2026-12-18", cal_no_today)
+        self.assertEqual(len(provider.calls), 1)
+        # include_today=True 且缺当日：触发 refresh，仍写 preclose provisional 命名空间
+        cal_with_today = data.calendar("2026-12-14", "2026-12-18",
+                                       include_today=True)
+        self.assertIn("2026-12-18", cal_with_today)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertTrue(all("__account-preclose.json" in f.name
+                            for f in _cache_files(root)))
+        # historical daily 正常返回历史，不含无关 phase 污染
+        hist = data.daily("600002", "2026-11-01")
+        self.assertEqual(event_date(hist[-1].timestamp), "2026-12-17")
+        preclose_count = len(provider.calls)
+
+        # overnight: 新自然日同实例/新实例不得复用旧日快照
+        clock.moment = datetime(2026, 12, 21, 9, 30, tzinfo=sh)
+        hist2 = data.daily("600002", "2026-11-01")
+        self.assertEqual(event_date(hist2[-1].timestamp), "2026-12-17")
+        self.assertEqual(len(provider.calls), preclose_count + 1)
+        files = _cache_files(root)
+        self.assertTrue(any("2026-12-21" in f.as_posix()
+                            and f.name.endswith("__account-preclose.json")
+                            for f in files))
+        self.assertTrue(any("2026-12-18" in f.as_posix()
+                            and f.name.endswith("__account-preclose.json")
+                            for f in files))
+
+    def test_postclose_final_calendar_never_reads_preclose_and_final_distinct(self):
+        from dragon_quant.infra.storage.cache import DataCache
+        from dragon_quant.review_account.data import MarketData
+
+        sh = ZoneInfo("Asia/Shanghai")
+        root = self._tid()
+        clock = _MutableClock(datetime(2026, 12, 18, 14, 59, tzinfo=sh))
+        self._clock(clock)
+        # preclose: source 返回部分当日
+        pre_provider = _PhaseProvider(
+            lambda code, n: _phase_bars(3600.0 if n == 1 else 3600.0))
+        pre = MarketData(provider=pre_provider, cache=DataCache(cache_dir=root))
+        pre.daily("SH000001", "2026-11-01")
+        self.assertTrue(_cache_files(root)[0].name.endswith(
+            "__account-preclose.json"))
+
+        # postclose: final distinct 值；新实例只读 finalized 命名空间
+        clock.moment = datetime(2026, 12, 18, 15, 6, tzinfo=sh)
+        post_provider = _PhaseProvider(lambda code, n: _phase_bars(3650.0))
+        post = MarketData(provider=post_provider, cache=DataCache(cache_dir=root))
+        bars = post.daily("SH000001", "2026-11-01")
+        self.assertAlmostEqual(bars[-1].close, 3650.0)
+        self.assertEqual(len(post_provider.calls), 1)
+        cal = post.calendar("2026-12-14", "2026-12-18")
+        self.assertIn("2026-12-18", cal)
+        self.assertEqual(len(post_provider.calls), 1)
+        # 5min namespace remains unchanged "account" (only daily phase changes)
+        self.assertFalse(any("5min" in f.name and "preclose" in f.name
+                             for f in _cache_files(root)))
+
+    def test_calendar_uses_overridable_daily_including_refresh_path(self):
+        from dragon_quant.infra.storage.cache import DataCache
+        from dragon_quant.review_account.data import MarketData
+        sh = ZoneInfo("Asia/Shanghai")
+        clock = _MutableClock(datetime(2026, 12, 18, 10, 0, tzinfo=sh))
+        self._clock(clock)
+        root = self._tid()
+        calls = []
+
+        class RecordingMarketData(MarketData):
+            def daily(self, code, start, refresh=False):
+                calls.append((code, start, refresh))
+                # 普通 preclose 源缺当日；仅 refresh 才返回含当日 partial 的 bars
+                return _phase_bars(3600.0 if refresh else None)
+
+        provider = MagicMock(name="tdx")
+        provider.name = "tdx"
+        data = RecordingMarketData(provider=provider,
+                                   cache=DataCache(cache_dir=root))
+        cal = data.calendar("2026-12-14", "2026-12-18")
+        self.assertNotIn("2026-12-18", cal)
+        self.assertEqual(calls, [("SH000001", "2026-12-14", False)])
+        cal_refresh = data.calendar("2026-12-14", "2026-12-18",
+                                    include_today=True)
+        self.assertIn("2026-12-18", cal_refresh)
+        self.assertEqual(calls, [
+            ("SH000001", "2026-12-14", False),
+            ("SH000001", "2026-12-14", False),
+            ("SH000001", "2026-12-14", True),
+        ])
 
 
 if __name__ == "__main__":

@@ -370,7 +370,8 @@ def execute(*, env: Mapping[str, str] | None = None,
                 cli_overrides=None, env=env_map, as_json=False,
                 out=safe_emit, clock_obj=clock_obj, max_iterations=max_iterations,
                 data=data, prep_fn=prep_fn, broker_factory=broker_factory,
-                lifecycle=session, account_config=cfg, observer=observer)
+                lifecycle=session, account_config=cfg, observer=observer,
+                astra_shadow=bool(frozen.get("astra_shadow")))
         except Exception as exc:  # noqa: BLE001
             message = lifecycle.redact_text(
                 f"{type(exc).__name__}: {exc}", secrets_values)

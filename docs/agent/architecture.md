@@ -66,6 +66,9 @@ dragon_quant/
 │   ├── lifecycle.py / worker.py # 账户级运行记录/握手/协作停止/只读 check 支持
 │   ├── jimeng_sidecar.py        # 独立脚本（stdlib + gm SDK；不 import dragon_quant）
 │   ├── gm_strategy_stub.py / storage.py
+│   └── astra_shadow/            # Astra 影子观察旁路（显式 --astra-shadow；独立 worker/只读查询）
+│       ├── __init__.py / identity.py / models.py / capture.py / observer.py
+│       └── worker.py / market.py / variants.py / accounts.py / store.py / query.py
 ├── vpa/                         # 量价分析
 │   ├── __init__.py / main.py / engine.py / types.py / report.py / storage.py
 │   └── factors/                 # vol_amount / trend_verify / breakout / divergence

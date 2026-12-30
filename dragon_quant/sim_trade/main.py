@@ -1582,6 +1582,12 @@ class _Session:
         self._last_tick_error_len = 0
         self._clock_ref: Optional[tuple[int, int]] = None
         self._observer_closed = False
+        self.astra_shadow_requested = False
+        self.astra_shadow_dryrun_info: dict = {}
+        self.astra_shadow_health: Optional[dict] = None
+        self.shadow_observer_factory = None
+        self._astra_shadow_observer = None
+        self._astra_shadow_capture = None
         self._run_order_ids: set[int] = set()
         self._run_fill_ids: set[int] = set()
         self._run_filled_qty: float = 0.0
@@ -2929,6 +2935,13 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
     calendar = resolve_trading_day(session.data, day, broker=broker, now=now)
     session.calendar_status = calendar
     time_str = now.strftime("%H:%M:%S")
+    _cap = _shadow_capture(session)
+    if _cap is not None:
+        try:
+            _cap.begin_tick(now_ms=int(now.timestamp() * 1000), day=day,
+                            time_str=time_str, calendar=calendar)
+        except Exception:  # noqa: BLE001
+            pass
     result = {
         "type": "tick", "time": time_str, "trade_date": day, "as_of": now_ms,
         "dry_run": session.dry_run, "phase": session_phase(now),
@@ -2967,6 +2980,8 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
         _report_lifecycle(session, calendar=calendar,
                           stop_requested=_stop_requested(session),
                           phase="waiting", time_str=time_str, result=result)
+        _shadow_finish_tick(session, result, view=session.last_view,
+                            calendar=calendar)
         return result
     if _stop_requested(session):
         result["stopped"] = True
@@ -2979,6 +2994,8 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
         _report_lifecycle(session, calendar=calendar, stop_requested=True,
                           phase=session_phase(now), time_str=time_str,
                           result=result)
+        _shadow_finish_tick(session, result, view=session.last_view,
+                            calendar=calendar)
         return result
     # 1) 前置（后台非阻塞启动/收取；失败不阻断卖出）
     _session_set_stage(session, "prep", now)
@@ -3006,6 +3023,9 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                           stop_requested=_stop_requested(session),
                           phase="closed", time_str=final_result.get("time") or "",
                           result=final_result)
+        _shadow_finish_tick(session, final_result, view=session.last_view,
+                            refresh_error=session.refresh_error, final=True,
+                            calendar=calendar)
         return final_result
     # 3) 券商刷新/启动恢复
     _session_set_stage(session, "reconcile", now)
@@ -3090,6 +3110,9 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                           phase="closed",
                           time_str=final_result.get("time") or "",
                           result=final_result)
+        _shadow_finish_tick(session, final_result, view=session.last_view,
+                            refresh_error=session.refresh_error, final=True,
+                            calendar=calendar)
         return final_result
     # 4) 每分钟卖出（独立于买入/前置）
     if _stop_requested(session):
@@ -3099,6 +3122,9 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                           calendar=calendar, stop_requested=True,
                           phase=result.get("phase") or "",
                           time_str=result.get("time") or "", result=result)
+        _shadow_finish_tick(session, result, view=view,
+                            refresh_error=session.refresh_error,
+                            calendar=calendar)
         return result
     _session_set_stage(session, "sell", now)
     sell_intents: list[dict] = []
@@ -3186,6 +3212,9 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                           calendar=calendar, stop_requested=True,
                           phase=result.get("phase") or "",
                           time_str=result.get("time") or "", result=result)
+        _shadow_finish_tick(session, result, view=view,
+                            refresh_error=session.refresh_error,
+                            calendar=calendar)
         return result
     prep_status = _prep_status(session)
     result["prep"] = _prep_summary(prep_status)
@@ -3236,6 +3265,11 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                     "pool_empty": True, "factor_mode": "degraded"}
                 result["diagnostics"].append(f"live_context_error: {exc}")
             result["diagnostics"].extend(context.get("degraded") or [])
+            if _cap is not None:
+                try:
+                    _cap.note_context(context)
+                except Exception:  # noqa: BLE001
+                    pass
             _emit_candidate_diagnostic(session, context, result)
             if (context.get("pool_source") == "unavailable"
                     or context.get("fallback_reason") == "candidate_pool_error"
@@ -3369,6 +3403,9 @@ def _execute_tick(session, broker, now: datetime, *, final: bool = False) -> dic
                       stop_requested=_stop_requested(session),
                       phase=result.get("phase") or "",
                       time_str=result.get("time") or "", result=result)
+    _shadow_finish_tick(session, result, view=view,
+                        refresh_error=session.refresh_error,
+                        calendar=calendar)
     session.cycles += 1
     session.cycle_results.append(result)
     return result
@@ -3627,6 +3664,236 @@ def startup_validate_account(session, broker, cfg_acc) -> dict:
     return result
 
 
+# ── Astra 影子观察旁路（显式 --astra-shadow；默认关闭零副作用）─────────────
+
+def query_shadow(*args, **kwargs) -> dict:
+    """命令层公共只读入口（惰性转 astra_shadow.query，不加载重模块）。"""
+    from dragon_quant.sim_trade.astra_shadow.query import query_shadow as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def format_shadow_human(payload: dict) -> str:
+    from dragon_quant.sim_trade.astra_shadow.query import format_shadow_human as _impl
+
+    return _impl(payload)
+
+
+def _shadow_precheck(selection, strategy_params, *, cfg=None) -> dict:
+    """只读配置预检（固定 A 身份/参数）；不创建目录/DB/不触网。"""
+    from dragon_quant.sim_trade.astra_shadow import identity as shadow_identity
+
+    if cfg is None:
+        try:
+            cfg = build_live_config("v2", strategy_params, selection)
+        except Exception:  # noqa: BLE001
+            cfg = None
+    return shadow_identity.validate_shadow_request(
+        selection, strategy_ref=None, cfg=cfg,
+        strategy_params=strategy_params)
+
+
+def _shadow_capture(session):
+    return getattr(session, "_astra_shadow_capture", None)
+
+
+def _shadow_finish_tick(session, result: dict, *, view=None,
+                        refresh_error=None, final: bool = False,
+                        calendar=None) -> None:
+    capture = _shadow_capture(session)
+    if capture is None or getattr(session, "dry_run", False):
+        return
+    try:
+        capture.note_result(
+            result, view=view,
+            refresh_error=refresh_error if refresh_error is not None else getattr(
+                session, "refresh_error", None),
+            final=bool(final),
+            meta={"calendar": calendar if calendar is not None else getattr(
+                session, "calendar_status", None)})
+    except Exception:  # noqa: BLE001 - 观察旁路绝不抛出影响 A
+        pass
+
+
+def _start_shadow_observer(session, *, selection, run_id: str,
+                           source: str, factory=None) -> None:
+    """启动影子观察旁路（异步、绝不等待）；设施异常只降级影子。"""
+    if getattr(session, "dry_run", False):
+        return
+    if getattr(session, "_astra_shadow_observer", None) is not None:
+        return
+    try:
+        from dragon_quant.sim_trade.astra_shadow import capture as shadow_capture
+        from dragon_quant.sim_trade.astra_shadow import identity as shadow_identity
+        from dragon_quant.sim_trade.astra_shadow import observer as shadow_observer
+
+        ref = dict(getattr(session, "runtime_strategy_ref", {}) or {})
+        validation = shadow_identity.validate_shadow_request(
+            selection, strategy_ref=ref or None, cfg=session.cfg)
+        if not validation.get("ok"):
+            session.astra_shadow_health = {
+                "enabled": True, "state": "degraded", "status": "degraded",
+                "a_only_running": True,
+                "degraded_reasons": [str(validation.get("code") or "shadow_invalid")],
+                "last_error_code": str(validation.get("code") or "shadow_invalid"),
+            }
+            return
+        account_key = observability.account_key(str(session.account_id))
+        scope_id = str(validation.get("scope_id") or "")
+        cfg_effective = shadow_identity.effective_shadow_cfg(session.cfg)
+        init_payload = {
+            "account_key": account_key,
+            "run_id": str(run_id),
+            "scope_id": scope_id,
+            "source": str(source),
+            "schema_version": 1,
+            "target_identity_digest": validation.get("target_identity_digest"),
+            "program_identity_digest": validation.get("program_identity_digest"),
+            "effective_cfg_digest": validation.get("effective_cfg_digest"),
+            "shadow_program_version": "astra-shadow-1",
+            "strategy_ref": json.loads(json.dumps(
+                ref, ensure_ascii=False, default=str)),
+            "shadow_cfg": json.loads(json.dumps(
+                cfg_effective, ensure_ascii=False, default=str)),
+            "variant_rule_versions": dict(
+                shadow_identity.VARIANT_RULE_VERSIONS),
+            "worker_ready_timeout_ms": 1500,
+            "worker_heartbeat_ms": 2000,
+        }
+        token = str(getattr(getattr(session, "account_cfg", None), "token", "") or "")
+        if factory is not None:
+            obs = factory(account_key=account_key, run_id=str(run_id),
+                          scope_id=scope_id, init_payload=init_payload,
+                          secret_values=[token] if token else [])
+        else:
+            obs = shadow_observer.AstraShadowObserver(
+                account_key=account_key, run_id=str(run_id),
+                scope_id=scope_id, init_payload=init_payload,
+                secret_values=[token] if token else [])
+        session._astra_shadow_observer = obs
+        capture = shadow_capture.TickCapture(
+            obs, account_key=account_key, run_id=str(run_id),
+            program_identity_digest=str(validation.get("program_identity_digest") or ""),
+            scope_id=scope_id,
+            target_identity_digest=str(validation.get("target_identity_digest") or ""))
+        session._astra_shadow_capture = capture
+        original_data = session.data
+        try:
+            session.data = shadow_capture.ShadowCapturingMarketData(
+                session.data, capture)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            obs.start_async(init_payload)
+        except Exception as exc:  # noqa: BLE001
+            session._astra_shadow_capture = None
+            try:
+                session.data = original_data
+            except Exception:  # noqa: BLE001
+                pass
+            session.astra_shadow_health = {
+                "enabled": True, "state": "degraded", "status": "degraded",
+                "a_only_running": True,
+                "degraded_reasons": [f"shadow_start_error:{type(exc).__name__}"],
+                "last_error_code": f"shadow_start_error:{type(exc).__name__}",
+            }
+    except Exception as exc:  # noqa: BLE001 - 设施故障只降级影子
+        session.astra_shadow_health = {
+            "enabled": True, "state": "degraded", "status": "degraded",
+            "a_only_running": True,
+            "degraded_reasons": [f"shadow_init_error:{type(exc).__name__}"],
+            "last_error_code": f"shadow_init_error:{type(exc).__name__}",
+        }
+
+
+def _shadow_output(session, requested: bool, dry_run: bool) -> dict:
+    """构造 A 输出/状态中的可选 ``astra_shadow`` 字段（默认关闭不追加）。"""
+    if not requested:
+        return {}
+    if dry_run:
+        info = getattr(session, "astra_shadow_dryrun_info", None) or {}
+        out = {"requested": True, "started": False,
+               "reason": "dry_run_readonly"}
+        if isinstance(info, dict) and info:
+            out.update({"eligible": bool(info.get("ok")),
+                        "code": str(info.get("code") or ""),
+                        "reason_detail": str(info.get("reason") or "")})
+            if info.get("target_identity_digest"):
+                out["target_identity_digest"] = info.get("target_identity_digest")
+        return out
+    obs = getattr(session, "_astra_shadow_observer", None)
+    health = None
+    if obs is not None:
+        try:
+            health = obs.health()
+        except Exception:  # noqa: BLE001
+            health = None
+    if not isinstance(health, dict):
+        health = getattr(session, "astra_shadow_health", None) or {}
+    enabled = bool(health.get("enabled", True))
+    state = str(health.get("state") or health.get("status") or "starting")
+    closed = bool(health.get("closed", state == "closed"))
+    a_only = bool(health.get(
+        "a_only_running",
+        state in ("starting", "degraded", "unavailable")))
+    shutdown_state = str(health.get("shutdown_state") or (
+        "clean" if closed and state == "closed"
+        and health.get("close_ack") and not health.get("final_incomplete")
+        else "interrupted" if closed else
+        "running" if state == "ready" else
+        "a_only" if enabled and a_only else "unknown"))
+    return {
+        "enabled": enabled,
+        "state": state,
+        "closed": closed,
+        "shutdown_state": shutdown_state,
+        "a_only_running": a_only,
+        "close_ack": bool(health.get("close_ack")),
+        "final_incomplete": bool(health.get("final_incomplete")),
+        "degraded_reasons": list(health.get("degraded_reasons") or []),
+        "last_error_code": str(health.get("last_error_code") or ""),
+        "dropped_frames": int(health.get("dropped_frames") or 0),
+        "restarts": int(health.get("restarts") or 0),
+    }
+
+
+def _shadow_human_note(shadow: dict) -> str:
+    if not shadow:
+        return ""
+    if shadow.get("reason") == "dry_run_readonly":
+        return "  [dry-run] 影子观察未启动（只读预演，不建库/不启 worker）"
+    state = str(shadow.get("state") or "")
+    shutdown_state = str(shadow.get("shutdown_state") or "")
+    closed = bool(shadow.get("closed", state == "closed"))
+    if state == "ready" and shadow.get("a_only_running") is False:
+        return "  Astra 影子观察：已就绪（观察旁路，不影响唯一券商发单资格）"
+    if shutdown_state == "clean" or (
+            closed and shadow.get("close_ack")
+            and not shadow.get("final_incomplete")
+            and (shutdown_state != "interrupted")):
+        return "  Astra 影子观察：已正常关闭（收盘收尾完成；本进程不再运行影子）"
+    if shutdown_state == "interrupted" or closed:
+        reasons = "、".join(shadow.get("degraded_reasons") or []) or str(
+            shadow.get("last_error_code") or "尾帧/确认不完整")
+        return f"  Astra 影子观察：影子已中断关闭（非正常运行，未确认完整收尾：{reasons}）"
+    if shadow.get("a_only_running") is True or state in (
+            "starting", "degraded", "unavailable"):
+        reasons = "、".join(shadow.get("degraded_reasons") or []) or str(
+            shadow.get("last_error_code") or "未就绪")
+        return f"  Astra 影子观察：仅 A 运行，影子未就绪/已降级（{reasons}）"
+    return f"  Astra 影子观察：状态未知/未运行（{state}）"
+
+
+def _close_shadow_observer(session, reason: str = "closed") -> None:
+    obs = getattr(session, "_astra_shadow_observer", None)
+    if obs is None:
+        return
+    try:
+        obs.close(reason, timeout=0.2)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                   poll_seconds: int = 60,
                   strategy_params: dict | None = None,
@@ -3639,7 +3906,9 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                   max_iterations: int | None = None,
                   data=None, prep_fn=None, broker_factory=None,
                   lifecycle=None, account_config=None,
-                  observer=None, observer_factory=None) -> dict:
+                  observer=None, observer_factory=None,
+                  astra_shadow: bool = False,
+                  shadow_observer_factory=None) -> dict:
     """sim-trade 用例入口（run / --once / dry-run 共用同一 tick 策略门禁）。
 
     真实运行在本地配置/时间、账户锁与生命周期控制校验后，先连接券商并严格
@@ -3655,10 +3924,53 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                    else load_config(env=env, overrides=cli_overrides))
         validate_for_run(cfg_acc)
         account_id = cfg_acc.account_id
+    shadow_requested = bool(astra_shadow)
+    shadow_dryrun_info: dict = {}
+    if shadow_requested:
+        shadow_dryrun_info = _shadow_precheck(
+            selection, strategy_params, cfg=None)
+        if not dry_run and not shadow_dryrun_info.get("ok"):
+            raise ValueError(
+                f"{shadow_dryrun_info.get('code') or 'astra_shadow_target_mismatch'}: "
+                f"{shadow_dryrun_info.get('reason') or '影子观察目标不是固定 A'}")
     if dry_run and selection is not None and getattr(
             selection.descriptor, "source", None) == "user":
-        raise ValueError(
-            "dry-run 不写入用户策略冻结快照（请使用内建策略，或显式隔离 workspace 后执行）")
+        if not shadow_requested:
+            raise ValueError(
+                "dry-run 不写入用户策略冻结快照（请使用内建策略，或显式隔离 workspace 后执行）")
+        # 固定 A 影子只读预检：不连接券商/不运行用户策略/不发布快照
+        pre_ok = bool(shadow_dryrun_info.get("ok"))
+        code = str(shadow_dryrun_info.get("code") or "")
+        reason = str(shadow_dryrun_info.get("reason") or "")
+        now_dry = _now(clock_obj)
+        shadow_field = {
+            "requested": True, "started": False,
+            "reason": "dry_run_readonly", "eligible": pre_ok,
+            "code": code, "reason_detail": reason,
+            "target_identity_digest": str(
+                shadow_dryrun_info.get("target_identity_digest") or ""),
+        }
+        dry_payload = {
+            "ok": pre_ok, "mode": "dry_run", "dry_run": True,
+            "trade_date": now_dry.strftime("%Y-%m-%d"),
+            "time": now_dry.strftime("%H:%M:%S"),
+            "shadow_precheck_only": True,
+            "astra_shadow": shadow_field,
+            "orders": [], "buys": [], "sells": [], "errors": [],
+            "diagnostics": [
+                "dry_run_shadow_precheck_only:未连接券商/未运行用户策略/未发布策略快照"],
+        }
+        if not pre_ok:
+            msg = f"{code}: {reason}" if code else "影子观察目标不是固定 A"
+            dry_payload["errors"] = [{"code": code, "error": msg}]
+            dry_payload["error"] = msg
+            dry_payload["error_code"] = code or "astra_shadow_target_mismatch"
+        if as_json:
+            out(json.dumps(dry_payload, ensure_ascii=False, indent=2, default=str))
+        else:
+            out("  [dry-run] 固定 A 影子只读预检（不连接券商/不运行用户策略/不发布快照）")
+            out(_shadow_human_note(shadow_field))
+        return dry_payload
     market_data = _make_data(services, data, read_only=dry_run)
     prep_fn = prep_fn or prepare_live_inputs
     sleep_fn = sleep or time.sleep
@@ -3673,6 +3985,9 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
         lifecycle=lifecycle, observer=observer if not dry_run else None)
     errors: list[dict] = []
     session.once = bool(once)
+    session.astra_shadow_requested = bool(shadow_requested)
+    session.astra_shadow_dryrun_info = shadow_dryrun_info
+    session.shadow_observer_factory = shadow_observer_factory
     strategy_holder: dict = {"runtime": None, "resolver": None,
                              "close": None, "identity": None}
 
@@ -3729,8 +4044,9 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                     f"{day} 交易日历尚未确认（等待交易日确认），未下单")
             session.calendar_status = cal
         started_mono = time.monotonic()
+        once_run_id = "once-" + secrets.token_hex(6)
         if not dry_run and not getattr(_observer_of(session), "enabled", False):
-            run_id = "once-" + secrets.token_hex(6)
+            run_id = once_run_id
             obs = None
             if observer_factory is not None:
                 try:
@@ -3775,6 +4091,11 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                             raise ValueError(
                                 f"{day} 交易日历尚未确认（等待交易日确认），未下单")
                         session._startup_prefetch = startup
+                        if shadow_requested:
+                            _start_shadow_observer(
+                                session, selection=selection,
+                                run_id=once_run_id, source="once",
+                                factory=shadow_observer_factory)
                         _observer_of(session).emit(
                             "run.ready", kind="control", level="info",
                             data={"stage": "starting", "owner_kind": "once",
@@ -3806,6 +4127,9 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                     _close_resolver()
             payload = {**final_summary, "tick": result,
                        "bar_ts": result.get("as_of")}
+            shadow_fields = _shadow_output(session, shadow_requested, dry_run)
+            if shadow_fields:
+                payload["astra_shadow"] = shadow_fields
             if result.get("final"):
                 payload["final"] = True
                 payload["positions"] = result.get("positions")
@@ -3827,6 +4151,9 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                     f"{_STATUS_LABEL.get(k, k)}={v}" for k, v in counts.items()) or "无"
                 out(f"【模拟交易摘要 · {day}】委托 {payload.get('order_count', 0)}"
                     f"（{detail}）｜对账{'通过' if payload.get('reconciliation_ok') else '存在未解决项'}")
+                note = _shadow_human_note(shadow_fields)
+                if note:
+                    out(note)
             return payload
         except BaseException as exc:
             error_code = str(getattr(exc, "code", "") or "once_error")
@@ -3842,6 +4169,8 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
             raise
         finally:
             _close_prep_job(session)
+            _close_shadow_observer(
+                session, "closed" if time_str >= "15:00:00" else "once_finished")
             _observer_of(session).flush(0.2)
             _observer_of(session).close(0.3)
 
@@ -3896,8 +4225,16 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                         strategy_params=dict(strategy_params)
                         if strategy_params else None,
                         secret_token=str(getattr(cfg_acc, "token", "") or ""),
-                        account_config=cfg_acc)
+                        account_config=cfg_acc,
+                        astra_shadow=bool(shadow_requested))
                     session.lifecycle = lifecycle_obj
+                if not dry_run and lifecycle_obj is not None:
+                    shadow_run_id = str(lifecycle_obj.run_id)
+                    owner_kind = str(getattr(lifecycle_obj, "owner_kind", "foreground"))
+                    shadow_source = "worker" if owner_kind == "managed" else "foreground"
+                else:
+                    shadow_run_id = "loop-" + secrets.token_hex(6)
+                    shadow_source = "foreground"
                 if not dry_run and not getattr(_observer_of(session), "enabled", False):
                     if lifecycle_obj is not None:
                         run_id = str(lifecycle_obj.run_id)
@@ -4002,6 +4339,11 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                                                 "运行记录已失效或被停止，拒绝继续交易")
                             session._startup_prefetch = startup
                             session.progress["loop_started_at"] = _iso_now(start_now)
+                if shadow_requested and not dry_run and not stopped_by_user and not control_lost:
+                    _start_shadow_observer(
+                        session, selection=selection,
+                        run_id=shadow_run_id, source=shadow_source,
+                        factory=shadow_observer_factory)
                 if not stopped_by_user and not control_lost:
                     loop_start_mono = time.monotonic()
                     _observer_of(session).emit(
@@ -4030,6 +4372,11 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                                 _session_set_stage(session, "final", now)
                                 final_res = _final_tick_payload(
                                     session, broker, now, force=True)
+                                _shadow_finish_tick(
+                                    session, final_res, view=session.last_view,
+                                    refresh_error=session.refresh_error,
+                                    final=True,
+                                    calendar=session.calendar_status)
                                 _report_lifecycle(
                                     session, view=session.last_view,
                                     calendar=session.calendar_status,
@@ -4371,6 +4718,7 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                 pass
             finally:
                 session._observer_closed = True
+        _close_shadow_observer(session, "observer_closed")
         raise
     payload = _summary_payload(session, start_day, "loop", errors=errors)
     if stopped_by_user and not control_lost:
@@ -4381,6 +4729,9 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
         payload["lifecycle_finish_failed"] = True
         payload["ok"] = False
     payload["observability"] = _observer_of(session).stats()
+    shadow_fields = _shadow_output(session, shadow_requested, dry_run)
+    if shadow_fields:
+        payload["astra_shadow"] = shadow_fields
     _emit_run_summary(session, payload, started_mono=loop_start_mono,
                       mode="loop")
     if as_json:
@@ -4408,6 +4759,11 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
             out(f"  ⛔ 未解决 {item.get('code')}: {item.get('reason')}")
         for err in payload.get("errors") or []:
             out(f"  ❌ 错误 {err}")
+        note = _shadow_human_note(shadow_fields)
+        if note:
+            out(note)
+    _close_shadow_observer(
+        session, "closed" if session.final_done else "observer_closed")
     _observer_of(session).flush(0.2)
     _observer_of(session).close(0.3)
     session._observer_closed = True
@@ -4428,7 +4784,8 @@ def run_check(*, env: Mapping[str, str] | None = None,
               cli_overrides: Mapping[str, str | None] | None = None,
               clock_obj=None, broker_factory=None,
               selection=None, strategy_params: dict | None = None,
-              workspace: str | None = None, strategy: str | None = None) -> dict:
+              workspace: str | None = None, strategy: str | None = None,
+              astra_shadow: bool = False) -> dict:
     """``sim-trade check``：锁内只读登录 + 原始字段/账户身份/仿真证据/当前策略校验，
     不写账本/不发单。"""
     from dragon_quant.sim_trade import lifecycle as lifecycle_mod
@@ -4446,6 +4803,16 @@ def run_check(*, env: Mapping[str, str] | None = None,
     current_identity = (
         {"local_strategy_id": "", "strategy_params_hash": ""}
         if selection_error else strategy_identity(current_selection, strategy_params))
+    shadow_info = None
+    if astra_shadow:
+        info = _shadow_precheck(current_selection, strategy_params)
+        shadow_info = {
+            "requested": True,
+            "eligible": bool(info.get("ok")),
+            "reason": str(info.get("reason") or ""),
+            "code": str(info.get("code") or ""),
+            "target_identity_digest": str(info.get("target_identity_digest") or ""),
+        }
     lock = _lock_for(cfg.account_id)
     raw_payload: dict = {}
     snapshot_error = None
@@ -4479,21 +4846,27 @@ def run_check(*, env: Mapping[str, str] | None = None,
     except SimTradeBusy as exc:
         lifecycle_payload = lifecycle_mod.status_account(
             cfg.account_id, configured=True)
-        return {
+        payload = {
             "ok": False, "mode": "check", "state": "busy",
             "account_id": cfg.account_id, "identity_ok": False,
             "verified": False, "error": _safe_runtime_error(exc),
             "lifecycle": lifecycle_payload,
         }
+        if astra_shadow and shadow_info is not None:
+            payload["astra_shadow"] = shadow_info
+        return payload
     except BrokerError as exc:
         token = getattr(cfg, "token", "")
         message = lifecycle_mod.redact_text(str(exc), [token] if token else [])
-        return {
+        payload = {
             "ok": False, "mode": "check", "state": "failed",
             "account_id": cfg.account_id, "identity_ok": False,
             "verified": False, "error": message[:500],
             "error_code": getattr(exc, "code", "broker_error"),
         }
+        if astra_shadow and shadow_info is not None:
+            payload["astra_shadow"] = shadow_info
+        return payload
 
     issues: list[str] = []
     diagnostics: list[dict] = []
@@ -4516,6 +4889,10 @@ def run_check(*, env: Mapping[str, str] | None = None,
         issues.append(simulation_reason or "simulation_evidence_unverified")
     if selection_error:
         issues.append(f"strategy_selection_invalid:{selection_error}")
+    if astra_shadow and shadow_info is not None and not shadow_info.get("eligible"):
+        code = shadow_info.get("code") or "shadow_check_ineligible"
+        issues.append("shadow_check_ineligible")
+        issues.append(f"shadow_check_ineligible:{code}")
     lifecycle_payload = lifecycle_mod.status_account(
         cfg.account_id, configured=True)
     ok = bool(identity_ok and simulation_ok and not issues)
@@ -4527,7 +4904,7 @@ def run_check(*, env: Mapping[str, str] | None = None,
         trust_basis = "confirmed_config_with_known_sdk_limitation"
     else:
         trust_basis = "unverified"
-    return {
+    payload = {
         "ok": ok, "mode": "check",
         "state": "verified" if ok else "failed",
         "account_id": cfg.account_id,
@@ -4556,6 +4933,9 @@ def run_check(*, env: Mapping[str, str] | None = None,
             "pending_stop": lifecycle_payload.get("pending_stop"),
         },
     }
+    if astra_shadow and shadow_info is not None:
+        payload["astra_shadow"] = shadow_info
+    return payload
 
 
 # ── 精确 ID 审计恢复入口 ─────────────────────────────────────────────────

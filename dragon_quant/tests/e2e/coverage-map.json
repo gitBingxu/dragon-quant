@@ -864,7 +864,9 @@
       {
         "command": "sim-trade start",
         "flags": [
+          "--astra-shadow",
           "--config",
+          "--detach",
           "--help",
           "--json",
           "--poll-seconds",
@@ -903,6 +905,9 @@
           "--level",
           "--order-id",
           "--run-id",
+          "--shadow",
+          "--shadow-account",
+          "--shadow-scope",
           "--tail",
           "-h"
         ]
@@ -910,6 +915,7 @@
       {
         "command": "sim-trade check",
         "flags": [
+          "--astra-shadow",
           "--config",
           "--help",
           "--json",
@@ -922,6 +928,7 @@
         "command": "sim-trade run",
         "flags": [
           "--account-id",
+          "--astra-shadow",
           "--config",
           "--dry-run",
           "--endpoint",

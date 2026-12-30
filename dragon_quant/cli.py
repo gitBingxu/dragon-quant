@@ -917,6 +917,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                            help="等待检查间隔秒数（默认60，≥5）")
     sim_start.add_argument("--detach", action="store_true",
                            help="启动成功后立即返回（不进入实时终端监控；后台受管交易继续）")
+    sim_start.add_argument("--astra-shadow", action="store_true",
+                           help="显式开启 Astra 影子观察旁路（固定冻结 A；默认关闭）")
     sim_start.add_argument("--json", dest="json", action="store_true",
                            help="机器可读输出")
     sim_status = sim_subs.add_parser(
@@ -968,6 +970,12 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                           help="返回尾部 N 条（1-1000，默认 100）")
     sim_logs.add_argument("--follow", action="store_true",
                           help="持续跟踪新事件（JSON 为 NDJSON 事件行+summary）")
+    sim_logs.add_argument("--shadow", action="store_true",
+                          help="只读查询 Astra 影子观察独立账本（与事件日志过滤互斥）")
+    sim_logs.add_argument("--shadow-account", default="all",
+                          help="影子虚拟账户过滤 all|virtual_a|h_plus|s|r（默认 all）")
+    sim_logs.add_argument("--shadow-scope", default=None,
+                          help="影子 scope_id（默认最新 scope）")
     sim_logs.add_argument("--json", dest="json", action="store_true",
                           help="机器可读输出（非 follow 为 JSON，follow 为 NDJSON）")
     sim_check = sim_subs.add_parser(
@@ -979,6 +987,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     sim_check.add_argument("--strategy", default=None,
                            help="本地策略 ID（builtin:... / user:...；核对当前有效策略）")
     sim_check.add_argument("--config", help="共享策略参数 JSON 文件")
+    sim_check.add_argument("--astra-shadow", action="store_true",
+                           help="只读预检 Astra 影子观察目标（固定冻结 A；不建库/不启动）")
     sim_check.add_argument("--json", dest="json", action="store_true",
                            help="机器可读输出")
     sim_run = sim_subs.add_parser(
@@ -1002,6 +1012,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     sim_run.add_argument("--workspace", default=None, help="workspace 路径")
     sim_run.add_argument("--strategy", default=None,
                          help="本地策略 ID（builtin:... / user:...；不同于掘金策略 ID --strategy-id）")
+    sim_run.add_argument("--astra-shadow", action="store_true",
+                         help="显式开启 Astra 影子观察旁路（固定冻结 A；默认关闭）")
     sim_run.add_argument("--json", dest="json", action="store_true",
                          help="机器可读输出")
     sim_run.add_argument("--account-id", default=None,

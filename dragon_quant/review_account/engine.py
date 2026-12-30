@@ -18,12 +18,28 @@ from dragon_quant.review_account.strategy.main import (
 
 class TradingEngine:
     def __init__(self, cfg: StrategyConfig, state: AccountState, runtime=None,
-                 runtime_resolver=None):
+                 runtime_resolver=None, buy_selector=None):
         self.cfg, self.state = cfg, state
         # runtime=None 时逐位复用既有内建规则（默认行为不变）。
         self.runtime = runtime or build_builtin_runtime(cfg)
         # 混合归属：按持仓冻结归属解析退出运行时（旧/未知归属回退内建）。
         self.runtime_resolver = runtime_resolver
+        # 可选影子择优钩子：默认 None 严格走原排序取第一逻辑。
+        self.buy_selector = buy_selector
+
+    def _pick_signal(self, signals):
+        if self.buy_selector is None:
+            return 0
+        try:
+            index = self.buy_selector(signals, self.cfg)
+        except Exception:  # noqa: BLE001 - 选择钩子失败保守回退原首选
+            return 0
+        if isinstance(index, bool) or not isinstance(index, int):
+            return 0
+        if index < 0 or index >= len(signals):
+            return 0
+        return index
+
 
     def step(self, event: MarketEvent) -> dict:
         state, cfg = self.state, self.cfg
@@ -143,9 +159,12 @@ class TradingEngine:
                     x[0], x[1], cfg.auction_ranking_enabled,
                     getattr(cfg, "factor_ranking_enabled", False)))
                 if signals:
-                    sig, cand = signals[0]
+                    chosen_index = self._pick_signal(signals)
+                    sig, cand = signals[chosen_index]
                     state.pending.append(self._order(cand["code"], cand.get("name", ""), sig, event.timestamp))
-                    for position, (other_sig, other) in enumerate(signals[1:], start=2):
+                    others = [item for idx, item in enumerate(signals)
+                              if idx != chosen_index]
+                    for position, (other_sig, other) in enumerate(others, start=2):
                         result["details"].append(
                             self._ranked_out_detail(
                                 other, other_sig, position, cfg,

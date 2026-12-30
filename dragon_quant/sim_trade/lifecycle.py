@@ -706,6 +706,58 @@ def _record_identity(record: Optional[dict]) -> dict:
     }
 
 
+def _shadow_public(account_id: str, record: Optional[dict]) -> Optional[dict]:
+    """只读汇总影子观察状态（仅 enabled 时出现；不创建任何路径）。"""
+    frozen = (record.get("frozen") if isinstance(record, dict) else None)
+    frozen = frozen if isinstance(frozen, dict) else {}
+    if not bool(frozen.get("astra_shadow")):
+        return None
+    health: dict = {}
+    try:
+        from dragon_quant.sim_trade.astra_shadow.store import health_path
+        path = health_path(account_key(account_id))
+        if path.is_file() and not path.is_symlink():
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                health = payload
+    except Exception:  # noqa: BLE001
+        health = {}
+    state = str(health.get("state") or health.get("status") or "")
+    if not state:
+        rec_state = str((record or {}).get("state") or "")
+        state = "starting" if rec_state in ("starting", "running") else "unavailable"
+    closed = bool(health.get("closed", state == "closed"))
+    close_ack = health.get("close_ack")
+    final_incomplete = health.get("final_incomplete")
+    shutdown_state = health.get("shutdown_state")
+    if not shutdown_state:
+        if closed:
+            shutdown_state = (
+                "clean" if state == "closed" and close_ack
+                and not final_incomplete else "interrupted")
+        elif state == "ready":
+            shutdown_state = "running"
+        elif state in ("starting", "degraded", "unavailable"):
+            shutdown_state = "a_only"
+        else:
+            shutdown_state = "unknown"
+    a_only = health.get("a_only_running")
+    if not isinstance(a_only, bool):
+        a_only = state in ("starting", "degraded", "unavailable")
+    return {
+        "enabled": True,
+        "state": state,
+        "closed": closed,
+        "shutdown_state": str(shutdown_state),
+        "a_only_running": bool(a_only),
+        "close_ack": bool(close_ack) if close_ack is not None else False,
+        "final_incomplete": (bool(final_incomplete)
+                             if final_incomplete is not None else False),
+        "degraded_reasons": list(health.get("degraded_reasons") or []),
+        "last_error_code": str(health.get("last_error_code") or ""),
+    }
+
+
 def _public_payload(account_id: str, record: Optional[dict],
                     *, configured: bool = True, corrupt: Optional[str] = None,
                     action: str = "status") -> dict:
@@ -886,6 +938,9 @@ def _public_payload(account_id: str, record: Optional[dict],
     base["health"] = observability.build_health(
         record, account_id=account_id, effective=health_effective,
         legacy_log_path=str(record.get("log_path") or "") or None)
+    shadow_public = _shadow_public(account_id, record)
+    if shadow_public is not None:
+        base["astra_shadow"] = shadow_public
     return base
 
 
@@ -1424,7 +1479,8 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
               launcher: Optional[Callable[..., Any]] = None,
               startup_timeout: float = STARTUP_TIMEOUT,
               sleep: Optional[Callable[[float], None]] = None,
-              clock_obj=None) -> dict:
+              clock_obj=None,
+              astra_shadow: bool = False) -> dict:
     """创建受管运行记录并启动独立子进程；仅就绪握手后返回 running。"""
     account_id = str(getattr(cfg, "account_id", "") or "").strip()
     if not account_id:
@@ -1441,6 +1497,37 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
     time_str = now.strftime("%H:%M:%S")
     if time_str >= "15:00:00":
         raise LifecycleError("当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
+    shadow_requested = bool(astra_shadow)
+    if shadow_requested:
+        try:
+            from dragon_quant.sim_trade.astra_shadow.identity import (
+                validate_shadow_request,
+            )
+            shadow_info = validate_shadow_request(
+                selection, strategy_ref=None, cfg=None,
+                strategy_params=strategy_params)
+        except Exception as exc:  # noqa: BLE001
+            shadow_info = {"ok": False,
+                           "code": "astra_shadow_target_mismatch",
+                           "reason": f"{type(exc).__name__}: {exc}",
+                           "target_identity_digest": ""}
+        if not shadow_info.get("ok"):
+            code = str(shadow_info.get("code") or "astra_shadow_target_mismatch")
+            reason = str(shadow_info.get("reason") or "影子观察目标不是固定 A")
+            payload = _start_blocked_payload(
+                account_id, state="failed", error=f"{code}: {reason}")
+            payload["error_code"] = code
+            payload["error_kind"] = "config_error"
+            payload["astra_shadow"] = {
+                "enabled": True, "requested": True, "eligible": False,
+                "state": "rejected", "closed": False,
+                "shutdown_state": "a_only", "a_only_running": True,
+                "degraded_reasons": [code], "last_error_code": code,
+                "code": code, "reason": reason,
+                "target_identity_digest": str(
+                    shadow_info.get("target_identity_digest") or ""),
+            }
+            return payload
     current_authorization = simulation_authorization_identity(cfg)
     frozen = {
         "poll_seconds": poll,
@@ -1456,6 +1543,7 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
         },
         "simulation_authorization": current_authorization,
         "trade_date": now.strftime("%Y-%m-%d"),
+        "astra_shadow": shadow_requested,
     }
     token = str(getattr(cfg, "token", "") or "")
     if token and _contains_text(frozen, token):
@@ -1514,6 +1602,8 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                 existing_auth = normalize_authorization_identity(
                     existing_frozen.get("simulation_authorization"))
                 auth_same = existing_auth == current_authorization
+                existing_shadow = bool(existing_frozen.get("astra_shadow"))
+                shadow_same = existing_shadow == shadow_requested
                 source_ok = True
                 source_mismatch = False
                 source_unverified = False
@@ -1562,9 +1652,26 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                             source_ok = False
                             source_unverified = True
                             source_reason = verify_reason or "snapshot_unverifiable"
-                if not same_strategy or not config_same or not source_ok or not auth_same:
+                if (not same_strategy or not config_same or not source_ok
+                        or not auth_same or not shadow_same):
                     payload["ok"] = False
                     payload["ready"] = False
+                    payload["shadow_mismatch"] = not shadow_same
+                    payload["existing_astra_shadow"] = existing_shadow
+                    payload["requested_astra_shadow"] = shadow_requested
+                    payload["existing_run"] = str(record.get("run_id") or "")
+                    if not shadow_same:
+                        payload["error_code"] = "shadow_mismatch"
+                        payload["astra_shadow"] = {
+                            "enabled": shadow_requested,
+                            "existing": existing_shadow,
+                            "requested": shadow_requested,
+                            "state": "mismatch",
+                            "closed": False, "shutdown_state": "a_only",
+                            "a_only_running": True,
+                            "degraded_reasons": ["shadow_mismatch"],
+                            "last_error_code": "shadow_mismatch",
+                        }
                     payload["strategy_mismatch"] = not same_strategy
                     payload["config_mismatch"] = not (config_same and auth_same)
                     payload["authorization_mismatch"] = not auth_same
@@ -1586,7 +1693,12 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                     payload["current_source_snapshot_id"] = str(
                         requested_source.get("source_snapshot_id") or "")
                     payload["source_reason"] = source_reason
-                    if not same_strategy:
+                    if not shadow_same:
+                        payload["message"] = (
+                            "同账户已有运行实例的影子观察开关不一致（"
+                            f"existing={existing_shadow}, requested={shadow_requested}），"
+                            "拒绝替换/新开进程")
+                    elif not same_strategy:
                         payload["message"] = (
                             "同账户已有不同策略/参数的运行实例，未新开进程；旧实例未生效新策略")
                     elif not config_same or not auth_same:
@@ -2219,7 +2331,8 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
                      selection: Mapping[str, Any] | None = None,
                      strategy_params: Mapping[str, Any] | None = None,
                      secret_token: str = "",
-                     account_config: Any = None) -> ActiveRun:
+                     account_config: Any = None,
+                     astra_shadow: bool = False) -> ActiveRun:
     """为常驻前台 run 创建生命周期记录（在已持有账户交易锁后调用）。
 
     绝不覆盖活跃 managed 预留/停止控制损坏记录；新运行持有专属租约。
@@ -2317,6 +2430,7 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
                     "simulation_authorization": (
                         simulation_authorization_identity(account_config)),
                     "trade_date": trade_date,
+                    "astra_shadow": bool(astra_shadow),
                 },
             }
             record["progress"] = _initial_progress(

@@ -228,8 +228,9 @@ def _stdout_is_tty() -> bool:
 def _run_human_monitor(*, account_id, run_id, date, status_provider,
                        min_level="info", events=None, order_id=None,
                        tail=20, filtered=False, startup_payload=None):
-    from dragon_quant.sim_trade import monitor
+    from dragon_quant.sim_trade import main as sim_main
 
+    monitor = sim_main.monitor
     return monitor.run_follow_monitor(
         account_id=account_id, run_id=run_id, date=date,
         min_level=min_level, events=events, order_id=order_id, tail=tail,
@@ -242,8 +243,8 @@ def _handle_start(args, as_json: bool) -> None:
     from dragon_quant.commands import _shared
     from dragon_quant.infra import clock as runtime_clock
     from dragon_quant.sim_trade import main as sim_main
-    from dragon_quant.sim_trade import monitor
 
+    monitor = sim_main.monitor
     try:
         poll_seconds = int(getattr(args, "poll_seconds", 60))
         if poll_seconds < 5:
@@ -271,7 +272,8 @@ def _handle_start(args, as_json: bool) -> None:
         payload = sim_main.lifecycle.start_run(
             cfg, poll_seconds=poll_seconds, workspace=workspace,
             strategy=strategy, strategy_params=strategy_params,
-            selection=selection_dict, clock_obj=None)
+            selection=selection_dict, clock_obj=None,
+            astra_shadow=bool(getattr(args, "astra_shadow", False)))
         ok = bool(payload.get("ok"))
         if as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
@@ -312,6 +314,11 @@ def _handle_start(args, as_json: bool) -> None:
             note = "（已存在就绪运行，未新开进程）" if payload.get("already_running") else ""
             print(f"✅ 模拟交易已就绪运行{note}：账户 {payload.get('account_id')} "
                   f"run_id={payload.get('run_id')} pid={payload.get('pid')}")
+            shadow = payload.get("astra_shadow") if isinstance(
+                payload.get("astra_shadow"), dict) else None
+            if shadow and shadow.get("enabled"):
+                from dragon_quant.sim_trade.main import _shadow_human_note
+                print(_shadow_human_note(shadow).strip())
             if payload.get("log_path"):
                 print(f"  日志: {payload.get('log_path')}")
             if account_id and run_id:
@@ -405,7 +412,8 @@ def _handle_check(args, as_json: bool) -> None:
         payload = sim_main.run_check(
             workspace=getattr(args, "workspace", None),
             strategy=getattr(args, "strategy", None),
-            strategy_params=strategy_params)
+            strategy_params=strategy_params,
+            astra_shadow=bool(getattr(args, "astra_shadow", False)))
     except (ValueError, sim_main.SimConfigError, sim_main.BrokerError,
             sim_main.SimTradeBusy) as exc:
         message = sim_main.lifecycle.redact_text(str(exc))
@@ -424,6 +432,11 @@ def _handle_check(args, as_json: bool) -> None:
                 print(f"  本地策略 {payload.get('local_strategy_id')}"
                       f" 参数指纹 {payload.get('strategy_params_hash') or '—'}"
                       f" 掘金策略ID {payload.get('jimeng_strategy_id') or '—'}")
+            shadow = payload.get("astra_shadow")
+            if isinstance(shadow, dict) and shadow.get("requested"):
+                print("  Astra 影子观察预检：" + (
+                    "eligible" if shadow.get("eligible") else
+                    f"不匹配（{shadow.get('code') or shadow.get('reason')}）"))
         else:
             print(f"⏸ 模拟账户验证未通过：{payload.get('error') or '未知错误'}",
                   file=sys.stderr)
@@ -461,6 +474,7 @@ def _handle_run(args, services, as_json: bool) -> None:
             selection=selection,
             cli_overrides=overrides,
             as_json=as_json,
+            astra_shadow=bool(getattr(args, "astra_shadow", False)),
         )
         if isinstance(payload, dict) and payload.get("ok") is False:
             if not as_json:
@@ -560,7 +574,14 @@ def _handle_logs(args, as_json: bool) -> None:
                         if getattr(args, "date", None) else None)
         run_id = (observability.validate_run_id(args.run_id)
                   if getattr(args, "run_id", None) else None)
-        level = str(getattr(args, "level", "info") or "info").lower()
+        raw_level = getattr(args, "level", None)
+        raw_level_present = (
+            raw_level is not None and str(raw_level) != "info"
+        ) or any(
+            a == "--level" or str(a).startswith("--level=")
+            for a in sys.argv[1:]
+        )
+        level = str(raw_level or "info").lower()
         if level not in observability.LEVELS:
             raise ValueError("level 必须为 debug/info/warn/error")
         events = list(getattr(args, "event", None) or [])
@@ -573,9 +594,46 @@ def _handle_logs(args, as_json: bool) -> None:
         if tail < 1 or tail > 1000:
             raise ValueError("--tail 范围 1-1000")
         follow = bool(getattr(args, "follow", False))
+        shadow_mode = bool(getattr(args, "shadow", False))
+        shadow_account = str(getattr(args, "shadow_account", "all") or "all")
+        shadow_scope = getattr(args, "shadow_scope", None)
+        if shadow_mode:
+            conflicts = []
+            if follow:
+                conflicts.append("--follow")
+            if raw_level_present:
+                conflicts.append("--level")
+            if events:
+                conflicts.append("--event")
+            if order_id is not None:
+                conflicts.append("--order-id")
+            if run_id is not None:
+                conflicts.append("--run-id")
+            if conflicts:
+                raise ValueError(
+                    "--shadow 与 " + "/".join(conflicts) + " 互斥")
+        elif shadow_account != "all" or shadow_scope is not None:
+            raise ValueError("--shadow-account/--shadow-scope 仅与 --shadow 同时使用")
     except (ValueError, observability.ObservabilityError) as exc:
         _logs_fail(str(exc), as_json, 2)
         return
+    if shadow_mode:
+        from dragon_quant.sim_trade import main as sim_main
+        try:
+            shadow_result = sim_main.query_shadow(
+                account_id or "", trade_date=(args.date if getattr(args, "date", None)
+                                              else None),
+                shadow_account=shadow_account, scope_id=shadow_scope,
+                tail=tail)
+        except ValueError as exc:
+            _logs_fail(str(exc), as_json, 2)
+            return
+        if as_json:
+            print(json.dumps(shadow_result, ensure_ascii=False, indent=2,
+                             default=str))
+        else:
+            print(sim_main.format_shadow_human(shadow_result))
+        sys.exit(0 if shadow_result.get("ok", True) else 1)
     if not account_id:
         empty = {
             "ok": True, "account_id": None,

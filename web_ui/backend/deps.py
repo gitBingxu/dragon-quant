@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 
+from fastapi import Depends
 from starlette.requests import Request
 
 
@@ -33,6 +34,28 @@ def evaluation_module():
     from dragon_quant.review_account import evaluation
 
     return evaluation
+
+
+def position_chart_market_source():
+    """单票买卖点图行情来源（命名缓存只读优先 + 普通行情回退）。"""
+    from .presenters.position_chart_market import PositionChartMarketSource
+
+    def provider_factory():
+        from dragon_quant.infra.provider.tdx import TdxProvider
+
+        return TdxProvider()
+
+    return PositionChartMarketSource(provider_factory=provider_factory)
+
+
+def position_chart_service(
+    account=Depends(account_repository),
+    market_source=Depends(position_chart_market_source),
+):
+    """账户单票买卖点图只读读取/投影服务。"""
+    from .presenters.position_chart import AccountPositionChartService
+
+    return AccountPositionChartService(account, market_source)
 
 
 def run_account_backtest():

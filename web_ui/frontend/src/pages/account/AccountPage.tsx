@@ -1687,7 +1687,7 @@ export function AccountPage() {
               }}
             >
               <TradesTable trades={filteredTrades} />
-              <PositionsTable positions={filteredPositions} />
+              <PositionsTable positions={filteredPositions} runId={runId ?? 0} />
               <AccountTimeline
                 events={filteredEvents}
                 positions={filteredPositions}

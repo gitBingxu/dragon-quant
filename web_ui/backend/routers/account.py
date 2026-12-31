@@ -20,6 +20,7 @@ from ..deps import (
     benchmark_provider,
     dashboard_settings,
     evaluation_module,
+    position_chart_service,
     run_account_backtest,
     run_incremental_account_backtest,
     workspace_module,
@@ -204,3 +205,21 @@ def account_summary(request: Request, account=Depends(account_repository),
 @frozen_500
 def account_events(request: Request, account=Depends(account_repository)):
     return compat.account_events(account, request.query_params)
+
+
+@router.get("/api/account/position-chart", response_model=None)
+def account_position_chart(
+    request: Request,
+    service=Depends(position_chart_service),
+):
+    """单票生命周期日K、买卖点与覆盖/来源（只读，先验证持仓身份）。"""
+    return service.daily_response(request.query_params)
+
+
+@router.get("/api/account/position-chart/intraday", response_model=None)
+def account_position_chart_intraday(
+    request: Request,
+    service=Depends(position_chart_service),
+):
+    """选中交易日的完整 5 分钟K与买卖点（无完整数据显式不可用）。"""
+    return service.intraday_response(request.query_params)

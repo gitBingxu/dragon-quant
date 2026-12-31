@@ -861,3 +861,280 @@ class TestTdxStockTurnover(unittest.TestCase):
         bars = out["002728"]
         self.assertAlmostEqual(bars[0].turnover, 7.87643457, places=5)
         self.assertLess(bars[0].turnover, 100.0)     # 不是 787.6%
+
+
+# ─── 真实历史 1 分钟（MIN_1）有界定位 / 网格归一 / 显式状态 ───────────────────
+class TestTdxHistorical1Min(unittest.TestCase):
+    def _provider(self, client):
+        p = TdxProvider()
+        p._client = client
+        return p
+
+    @staticmethod
+    def _minute_times(grid: str):
+        if grid == "endpoint":
+            ranges = ((9, 31, 120), (13, 1, 120))
+        else:
+            ranges = ((9, 30, 120), (13, 0, 120))
+        out = []
+        for hour, minute, count in ranges:
+            base = datetime(2026, 12, 1, hour, minute)
+            out.extend(base + timedelta(minutes=i) for i in range(count))
+        return out
+
+    def _minute_records(self, day: str, *, grid: str = "endpoint", count: int = 240):
+        records = []
+        for index, moment in enumerate(self._minute_times(grid)[:count]):
+            price = round(10.0 + 0.01 * (index % 17), 2)
+            records.append({
+                "datetime": datetime(
+                    int(day[:4]), int(day[5:7]), int(day[8:10]),
+                    moment.hour, moment.minute,
+                ),
+                "open": price,
+                "high": round(price + 0.02, 2),
+                "low": round(price - 0.02, 2),
+                "close": price,
+                "vol": 100.0,
+                "amount": price * 100.0,
+            })
+        return records
+
+    def _clock(self):
+        from dragon_quant.infra import clock
+        return clock.set_clock(clock.FixedClock(datetime(
+            2026, 12, 30, 15, 30, tzinfo=timezone(timedelta(hours=8))
+        )))
+
+    def test_normalize_exact_start_and_endpoint_grids_only(self):
+        from dragon_quant.infra.provider.tdx import normalize_1min_day_bars
+        day = "2026-12-29"
+        end_bars = _to_kbars(self._minute_records(day, grid="endpoint"))
+        out, status, error, grid = normalize_1min_day_bars(day, end_bars)
+        self.assertEqual((status, error, grid), ("ok", None, "endpoint"))
+        self.assertEqual(len(out), 240)
+        start_bars = _to_kbars(self._minute_records(day, grid="start"))
+        out2, status2, error2, grid2 = normalize_1min_day_bars(day, start_bars)
+        self.assertEqual((status2, error2, grid2), ("ok", None, "start_shifted"))
+        self.assertEqual(out2[0].timestamp - start_bars[0].timestamp, 60_000)
+        self.assertEqual(datetime.fromtimestamp(out2[0].timestamp / 1000, timezone(timedelta(hours=8))).strftime("%H:%M"), "09:31")
+        self.assertEqual(datetime.fromtimestamp(out2[-1].timestamp / 1000, timezone(timedelta(hours=8))).strftime("%H:%M"), "15:00")
+        self.assertEqual([bar.open for bar in out2], [bar.open for bar in start_bars])
+        # 部分/混合网格/非法 OHLC/重复时间戳拒绝
+        out_p, status_p, _, grid_p = normalize_1min_day_bars(day, end_bars[:100])
+        self.assertEqual((status_p, out_p, grid_p), ("incomplete", [], None))
+        mixed = end_bars[:120] + start_bars[120:]
+        out_m, status_m, err_m, _ = normalize_1min_day_bars(day, mixed)
+        self.assertEqual(status_m, "malformed")
+        self.assertEqual(out_m, [])
+        dup = end_bars[:-1] + [end_bars[0]]
+        self.assertEqual(normalize_1min_day_bars(day, dup)[1], "malformed")
+        bad = list(end_bars)
+        bad[5] = bad[5].__class__(**{**bad[5].__dict__, "high": 1.0})
+        self.assertEqual(normalize_1min_day_bars(day, bad)[1], "malformed")
+
+    def test_endpoint_grid_success_and_sdk_arguments(self):
+        day = "2026-12-29"
+        frame = _FakeDataFrame(self._minute_records(day, grid="endpoint"))
+        client = _FakeMacClient(frame)
+        p = self._provider(client)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                result = p.get_1min_kline_for_date(
+                    "600519", day,
+                    raw_daily_dates=["2026-12-28", "2026-12-29"],
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["bars"]), 240)
+        self.assertEqual(result["grid_detected"], "endpoint")
+        self.assertEqual(result["normalized_grid"], "endpoint")
+        self.assertEqual(result["requests"], 1)
+        self.assertEqual(client.calls[0]["period"], "MIN_1")
+        self.assertEqual(client.calls[0]["adjust"], "NONE")
+        self.assertEqual(client.calls[0]["count"], 700)
+        self.assertEqual(client.calls[0]["start"], 0)
+        self.assertEqual(result["bars"][0].price_basis, "none")
+
+    def test_start_grid_is_shifted_to_endpoint_without_blind_plus_one(self):
+        day = "2026-12-29"
+        frame = _FakeDataFrame(self._minute_records(day, grid="start"))
+        client = _FakeMacClient(frame)
+        p = self._provider(client)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                result = p.get_1min_kline_for_date(
+                    "600519", day, raw_daily_dates=["2026-12-29"]
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["grid_detected"], "start")
+        self.assertEqual(result["normalized_grid"], "endpoint")
+        timestamps = [bar.timestamp for bar in result["bars"]]
+        self.assertEqual(timestamps, sorted(timestamps))
+        self.assertEqual(len(set(timestamps)), 240)
+        self.assertEqual(
+            timestamps,
+            [int(datetime.fromisoformat(f"{day}T09:31").replace(
+                tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000) + i * 60_000
+             for i in range(120)]
+            + [int(datetime.fromisoformat(f"{day}T13:01").replace(
+                tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000) + i * 60_000
+               for i in range(120)],
+        )
+
+    def test_bounded_offset_correction_and_missing_date_and_caps(self):
+        day = "2026-12-24"
+        newer_frame = _FakeDataFrame(self._minute_records("2026-12-25", grid="endpoint"))
+        target_frame = _FakeDataFrame(self._minute_records(day, grid="endpoint"))
+        client = _FakeMacClient(newer_frame, target_frame)
+        p = self._provider(client)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                result = p.get_1min_kline_for_date(
+                    "600519", day,
+                    raw_daily_dates=[
+                        "2026-12-23", "2026-12-24", "2026-12-25",
+                        "2026-12-28", "2026-12-29",
+                    ],
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["requests"], 2)
+        self.assertEqual(len(client.calls), 2)
+        starts = [call["start"] for call in client.calls]
+        self.assertGreater(starts[1], starts[0])
+        # 窗口跨越目标日但目标日无数据 -> missing_date，不猜
+        client2 = _FakeMacClient(
+            _FakeDataFrame(
+                self._minute_records("2026-12-25", grid="endpoint")[:120]
+                + self._minute_records("2026-12-29", grid="endpoint")[:120]
+            )
+        )
+        p2 = self._provider(client2)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                missing = p2.get_1min_kline_for_date(
+                    "600519", "2026-12-27",
+                    raw_daily_dates=["2026-12-24", "2026-12-25",
+                                     "2026-12-28", "2026-12-29"],
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertEqual(missing["status"], "missing_date")
+        self.assertEqual(missing["bars"], [])
+        # 连续偏移仍不命中：max_requests/offset 有界停止
+        frames = [
+            _FakeDataFrame(self._minute_records("2026-12-25", grid="endpoint"))
+            for _ in range(4)
+        ]
+        client3 = _FakeMacClient(*frames)
+        p3 = self._provider(client3)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                capped = p3.get_1min_kline_for_date(
+                    "600519", "2026-12-23",
+                    raw_daily_dates=["2026-12-24", "2026-12-25"],
+                    max_requests=2,
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertIn(capped["status"], ("not_found", "offset_limit"))
+        self.assertEqual(capped["requests"], 2)
+        self.assertEqual(len(client3.calls), 2)
+
+    def test_incomplete_malformed_empty_error_unavailable_stop(self):
+        day = "2026-12-29"
+        # incomplete: 部分 bar 不伪造
+        client = _FakeMacClient(
+            _FakeDataFrame(self._minute_records(day, grid="endpoint", count=120))
+        )
+        p = self._provider(client)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                incomplete = p.get_1min_kline_for_date(
+                    "600519", day, raw_daily_dates=[day], max_requests=1
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertEqual(incomplete["status"], "incomplete")
+        self.assertEqual(incomplete["bars"], [])
+        # malformed mixed grid
+        mixed_records = (
+            self._minute_records(day, grid="endpoint")[:120]
+            + self._minute_records(day, grid="start")[120:]
+        )
+        client_m = _FakeMacClient(_FakeDataFrame(mixed_records))
+        pm = self._provider(client_m)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                malformed = pm.get_1min_kline_for_date(
+                    "600519", day, raw_daily_dates=[day], max_requests=1
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertEqual(malformed["status"], "malformed")
+        self.assertEqual(malformed["bars"], [])
+        # empty stops immediately, no retry
+        client_e = _FakeMacClient(_FakeDataFrame([]), _FakeDataFrame([]))
+        pe = self._provider(client_e)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                empty = pe.get_1min_kline_for_date(
+                    "600519", day, raw_daily_dates=[day], max_requests=3
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertEqual(empty["status"], "empty")
+        self.assertEqual(len(client_e.calls), 1)
+        # exception stops -> error
+        client_err = _FakeMacClient(RuntimeError("transport down"))
+        perr = self._provider(client_err)
+        previous = self._clock()
+        try:
+            with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                       return_value=_fake_et()):
+                errored = perr.get_1min_kline_for_date(
+                    "600519", day, raw_daily_dates=[day], max_requests=3
+                )
+        finally:
+            from dragon_quant.infra import clock
+            clock.set_clock(previous)
+        self.assertEqual(errored["status"], "error")
+        self.assertIn("transport down", errored["error"] or "")
+        self.assertEqual(len(client_err.calls), 1)
+        # client/easytdx unavailable
+        with patch("dragon_quant.infra.provider.tdx._import_easytdx",
+                   return_value=None):
+            unavailable = self._provider(_FakeMacClient()).get_1min_kline_for_date(
+                "600519", day
+            )
+        self.assertEqual(unavailable["status"], "unavailable")
+        self.assertEqual(unavailable["requests"], 0)

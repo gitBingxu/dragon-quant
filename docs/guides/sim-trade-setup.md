@@ -1,4 +1,4 @@
-# sim-trade sidecar 部署与排错指南（Windows 原生 / macOS SSH / Docker 回退）
+# sim-trade sidecar 部署与排错指南（Windows 原生 / macOS SSH）
 
 > 适用：`dragon-quant sim-trade` 的 gm SDK sidecar 部署、首次安装、只读核对与排错。
 > 稳定链接（错误提示/Agent 引用）：<https://github.com/gitBingxu/dragon-quant/blob/main/docs/guides/sim-trade-setup.md>
@@ -10,10 +10,10 @@
 
 | 场景 | 行为 |
 |------|------|
-| 任意平台显式非空 `sidecar_cmd`（CLI/env/文件） | **始终优先**，沿用原有 `shlex` 解析；跳过本地安装检查与探测（包含旧 SSH/Docker 命令、测试注入、自定义命令） |
+| 任意平台显式非空 `sidecar_cmd`（CLI/env/文件） | **始终优先**，沿用原有 `shlex` 解析；跳过本地安装检查与探测（包含 SSH、自定义命令、测试注入） |
 | Windows x64 无显式 `sidecar_cmd` | 使用 `%LOCALAPPDATA%\dq-gm-sidecar` 独立 `.venv\Scripts\python.exe -X utf8 -u ...\jimeng_sidecar.py` 直接 argv 启动（不经 cmd.exe/shlex）；本地子进程随 broker 生命周期关闭，**无需常驻服务/SSH** |
 | Windows ARM64 / 32 位无显式 `sidecar_cmd` | 明确拒绝（`sidecar_platform_unsupported`）；如自行提供显式 `sidecar_cmd` 则交给用户自行验证 |
-| macOS 无显式 `sidecar_cmd` | 不再默认使用本机 Python：返回结构化错误 `sidecar_setup_required` 与本文档链接，提示配置 Windows 主机 SSH（可让 Agent 按文档协助）或显式 Docker 回退；不隐式改 `sidecar_cmd`/`endpoint`/授权绑定 |
+| macOS 无显式 `sidecar_cmd` | 不再默认使用本机 Python：返回结构化错误 `sidecar_setup_required` 与本文档链接，提示配置 Windows 主机 SSH（可让 Agent 按文档协助）或显式自定义 `sidecar_cmd`；不隐式改 `sidecar_cmd`/`endpoint`/授权绑定 |
 | Linux 等其他平台无显式 `sidecar_cmd` | 保留既有默认：当前 CLI 解释器 + `jimeng_sidecar.py`（gm 需自行兼容该解释器） |
 
 `sim-trade start`（以及非 `--dry-run` 的 `sim-trade run`）会在进入既有生命周期/账户锁门禁前运行同一个 preflight：
@@ -91,7 +91,7 @@ dragon-quant sim-trade run --yes --json          # 仅非 dry-run 生效
 
 ## macOS 通过 SSH 使用 Windows 主机（推荐跨机形态）
 
-Mac 侧不安装 Docker、不 `import gm`；`JimengSidecarBroker` 通过 SSH 的 stdin/stdout 驱动 Windows `run-sidecar.cmd`。
+Mac 侧不直接运行 gm、不 `import gm`；`JimengSidecarBroker` 通过 SSH 的 stdin/stdout 驱动 Windows `run-sidecar.cmd`。
 SSH 前置（Windows OpenSSH Server、端口/防火墙、用户公钥）需**人工另行获得授权配置**；安装器不会自动启用/修改。
 本指南提供的命令仅用于配置与只读核对，不自动修改系统服务/防火墙/网络。
 
@@ -135,7 +135,7 @@ dragon-quant sim-trade stop --json
 - 含空格安装路径的 `sidecar_cmd` 示例：
   `"cmd.exe /d /c call \"C:\Users\John Doe\AppData\Local\dq-gm-sidecar\run-sidecar.cmd\""`。
 - 不通过 HTTP/TCP 暴露 sidecar 服务；token 仍只经 SSH 加密 stdin 的 `login` JSON 传输，不进命令行/环境变量/日志。
-- 如回到本地 Windows CLI 形态：**新配置**不写 `sidecar_cmd`（且未设置环境变量 `DQ_JIMENG_SIDECAR_CMD`）时自动走 Windows 本地默认自动准备。注意当前 `config set` 不接受空值，也没有单字段删除 CLI；**不要**用 `config clear` 试图清空 `sidecar_cmd`（它会删除整份配置，连带 token 与仿真账户确认绑定，需要重新配置/确认）。已有配置若已写死 SSH/Docker `sidecar_cmd`，可把 `sidecar_cmd` 显式改为本机默认安装的等价路径（含空格路径需保留引号，Windows PowerShell 示例）：
+- 如回到本地 Windows CLI 形态：**新配置**不写 `sidecar_cmd`（且未设置环境变量 `DQ_JIMENG_SIDECAR_CMD`）时自动走 Windows 本地默认自动准备。注意当前 `config set` 不接受空值，也没有单字段删除 CLI；**不要**用 `config clear` 试图清空 `sidecar_cmd`（它会删除整份配置，连带 token 与仿真账户确认绑定，需要重新配置/确认）。已有配置若已写死 SSH/旧自定义 `sidecar_cmd`，可把 `sidecar_cmd` 显式改为本机默认安装的等价路径（含空格路径需保留引号，Windows PowerShell 示例）：
   ```powershell
   $py = "$env:LOCALAPPDATA\dq-gm-sidecar\.venv\Scripts\python.exe"
   $script = "$env:LOCALAPPDATA\dq-gm-sidecar\jimeng_sidecar.py"
@@ -143,16 +143,13 @@ dragon-quant sim-trade stop --json
   ```
   之后 `config show --json` 核对；此变更只改 `sidecar_cmd`，token 与已确认三元组绑定不变（`endpoint` 不变时）。如环境变量 `DQ_JIMENG_SIDECAR_CMD` 仍设置，它会继续优先于默认（需在启动环境中取消该变量）。
 
-## 手工 ZIP 与显式 Docker 回退
+## 手工 ZIP、显式自定义 sidecar_cmd 与旧部署迁移
 
 - 手工 ZIP：解压后双击 `setup_jimeng_sidecar_windows.cmd`；或按上文 PowerShell 命令带 `-InstallDir` 安装。
-- 显式 Docker 回退：旧 Docker 镜像/命令仍是可选回退，不自动切换：
-  ```bash
-  ./scripts/setup_jimeng_sidecar.sh   # 产出 dq-gm-sidecar:gm-3.0.194（Docker 镜像）
-  dragon-quant sim-trade config set --sidecar-cmd "docker run --rm -i --pull=never dq-gm-sidecar:gm-3.0.194"
-  ```
-  任何平台只要显式设置 `sidecar_cmd` 就优先使用，不再触发默认路由/本地安装探测。
-- 切换/回退前先 `dragon-quant sim-trade stop --json` 确认 `verified_stopped=true`，禁止双实例；回退后再 `check --json`。
+- 显式自定义 `sidecar_cmd`：任何平台只要显式设置 `sidecar_cmd` 就优先使用（沿用 `shlex` 解析，支持带引号参数），不再触发默认路由/本地安装探测；例如 SSH 启动器或用户信任的自定义 sidecar 命令。该扩展点保持通用，不绑定特定实现。
+- 切换部署前先 `dragon-quant sim-trade stop --json` 确认 `verified_stopped=true`，禁止双实例；切换后再 `check --json`。
+
+> **迁移说明（旧 Docker 部署已退役）**：仓库不再提供 Docker 镜像定义或构建脚本，Docker 部署路径已退役且不提供可运行回退；既有用户配置不会被自动改写。若已有旧的 Docker `sidecar_cmd`，请先 `dragon-quant sim-trade stop --json` 确认 `verified_stopped=true`，再按本指南迁移到 Windows 原生安装 + macOS SSH（或你自行维护的受信任显式自定义命令），不要继续把旧 Docker 命令当作受支持路径。
 
 ## 非交互/`--yes` 与 stdout/stderr 契约
 
@@ -166,7 +163,7 @@ dragon-quant sim-trade stop --json
 
 | 错误码/现象 | 含义与处理 |
 |-------------|------------|
-| `sidecar_setup_required` | macOS 无显式 `sidecar_cmd`（按上文配置 Windows SSH 或显式 Docker），或 Windows 默认安装缺失/不完整（`start --yes` 自动准备或手工 ZIP；`check` 只读返回该诊断，不安装/不 login） |
+| `sidecar_setup_required` | macOS 无显式 `sidecar_cmd`（按上文配置 Windows SSH 或显式自定义 `sidecar_cmd`），或 Windows 默认安装缺失/不完整（`start --yes` 自动准备或手工 ZIP；`check` 只读返回该诊断，不安装/不 login） |
 | `sidecar_source_mismatch` | Windows 默认安装的 canonical 两条 sidecar 源内容/版本不一致（例如同 gm 3.0.194 的旧 stub 路径缺陷源码）；`start` 经交互/`--yes` 修复，`check` 只读拒绝且不 login/不安装 |
 | `sidecar_probe_timeout` / `sidecar_probe_failed` / `sidecar_source_unreadable` | 未知或临时性探测失败（超时、启动权限异常、无有效 hello、源不可读）；不会自动重装/修改，请检查安装目录权限、残留进程和重试或按文档手动排查 |
 | `sidecar_process_check_failed` / `sidecar_install_incomplete` | 无法确认是否有同用户进程在用默认安装，或上次安装被超时/中断仍有未完成标记；拒绝自动覆盖，按提示确认无残留并清理标记后重试或手动处理 |
@@ -194,7 +191,7 @@ dragon-quant sim-trade stop --json
 ```mermaid
 flowchart LR
   CLI["dragon-quant sim-trade start/run"] --> ROUTE{"sidecar_cmd 非空?"}
-  ROUTE -->|是| EXPLICIT["显式命令（shlex 解析）<br/>SSH / Docker / 测试注入"]
+  ROUTE -->|是| EXPLICIT["显式命令（shlex 解析）<br/>SSH / 自定义 / 测试注入"]
   ROUTE -->|否| PLAT{"平台"}
   PLAT -->|Windows x64| WINPRE["preflight: hello/shutdown 探测<br/>健康→直接启动；缺失/不兼容→授权后安装→复探测"]
   WINPRE --> LOCAL["%LOCALAPPDATA%\\dq-gm-sidecar<br/>.venv python 直接 argv"]

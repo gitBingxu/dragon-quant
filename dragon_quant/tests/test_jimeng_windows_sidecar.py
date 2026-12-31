@@ -225,7 +225,7 @@ def test_documented_ssh_command_shlex_and_shell_quoting():
         assert "ServerAliveInterval=15" in text
         assert "cmd.exe /d /c call" in text
         assert "127.0.0.1:7001" in text
-        assert "Docker" in text
+        assert "退役" in text
         assert "run-sidecar.cmd" in text
     assert "build_jimeng_sidecar_windows_bundle.py" in readme
     assert "artifacts/dragon-quant-windows-sidecar.zip" in readme
@@ -236,6 +236,70 @@ def test_documented_ssh_command_shlex_and_shell_quoting():
     # 文档不得声称真实 Windows 已实测
     assert "真实 Windows 尚未验证" in readme or "未在真实 Windows" in readme
     assert "尚未在本环境执行" in trading or "尚未" in trading
+
+
+def test_docker_deployment_retired_no_live_references():
+    removed = [
+        REPO / "docker" / "jimeng-sidecar" / "Dockerfile",
+        REPO / "scripts" / "setup_jimeng_sidecar.sh",
+    ]
+    for path in removed:
+        assert not path.exists(), path
+    assert not (REPO / "docker").exists()
+
+    runtime_and_skills = [
+        REPO / "dragon_quant" / "cli.py",
+        PACKAGE_DIR / "jimeng.py",
+        PACKAGE_DIR / "sidecar_setup.py",
+        REPO / "skills" / "dragon-quant" / "references" / "commands.md",
+        REPO / "skills" / "dragon-quant" / "references" / "safety.md",
+        REPO / "skills" / "dragon-quant" / "references" / "sim-trade.md",
+    ]
+    for path in runtime_and_skills:
+        text = path.read_text(encoding="utf-8")
+        for forbidden in ("Docker", "docker/", "setup_jimeng_sidecar.sh"):
+            assert forbidden not in text, (path, forbidden)
+
+    current_docs = [
+        README,
+        TRADING_DOC,
+        REPO / "docs" / "guides" / "sim-trade-setup.md",
+        REPO / "docs" / "agent" / "development.md",
+    ]
+    for path in current_docs:
+        text = path.read_text(encoding="utf-8")
+        for forbidden in (
+                "docker run", "setup_jimeng_sidecar.sh",
+                "docker/jimeng-sidecar", "Dockerfile", "重建镜像"):
+            assert forbidden not in text, (path, forbidden)
+        for line in text.splitlines():
+            if "docker" in line.lower():
+                assert "退役" in line, (path, line)
+    guide = (REPO / "docs" / "guides" / "sim-trade-setup.md").read_text(
+        encoding="utf-8")
+    assert "旧 Docker 部署已退役" in guide
+
+    bs_doc = (REPO / "dragon_quant" / "review_account" /
+              "BS_SIM_TRADE.md").read_text(encoding="utf-8")
+    assert "../../docker/jimeng-sidecar/Dockerfile" not in bs_doc
+    assert "Docker 部署路径已退役" in bs_doc
+
+    historical = [
+        REPO / "docs" / "solutions" / "2026-12-23-sim-trade-jimeng-design.md",
+        REPO / "docs" / "solutions" / "2026-12-25-sim-trade-agent-lifecycle-design.md",
+        REPO / "docs" / "solutions" / "2026-12-27-sim-trade-readiness.md",
+        REPO / "docs" / "research" / "2026-12-23-sim-account-broker-research.md",
+        REPO / "docs" / "research" / "workspace" / "sim-account-broker" /
+        "draft.md",
+        REPO / "docs" / "research" / "workspace" / "sim-account-broker" /
+        "notes" / "thread-b-jimeng.md",
+        REPO / "archived_md" / "review_account" /
+        "2026-12-24-sim-trade-execution-review.md",
+    ]
+    for path in historical:
+        text = path.read_text(encoding="utf-8")
+        assert "superseded" in text, path
+        assert "sim-trade-setup.md" in text, path
 
 
 def _write_fake_ssh(tmp_path: Path) -> Path:

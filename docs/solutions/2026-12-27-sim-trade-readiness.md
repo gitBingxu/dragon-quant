@@ -1,5 +1,7 @@
 # sim-trade 账户优先启动与显式仿真账户确认（2026-12-27）
 
+> **历史记录说明（superseded，2026-12-31）**：本文保留 2026-12-27 的方案与验收记录；其中按 Dockerfile 重建旧 Docker 镜像的步骤已随 Docker 部署路径退役，当前部署请遵循 [sim-trade sidecar 部署指南](../guides/sim-trade-setup.md)（Windows 原生自动安装 / macOS SSH）。
+
 ## 关键结果（KR）
 - **KR1 授权**：保持 fail-closed 与可信 SDK 渠道证据；为已知 SDK 限制
   （`sdk_no_trusted_channel_type_api`）增加操作者显式本地确认绑定

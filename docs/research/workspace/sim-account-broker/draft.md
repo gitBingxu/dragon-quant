@@ -3,6 +3,7 @@
 > 日期：2026-12-23｜类型：Full report｜Stakes：Medium（选型，影响后续实盘链路）
 > 证据截止：2026-12-23｜工作区：`docs/research/workspace/sim-account-broker/`
 > 说明：桌面调研 + 文档核对；本次**未开通、未连接任何真实/模拟账户实测**。开户门槛、收费、模拟账号政策以券商/平台客服为准。
+> **历史记录说明（superseded，2026-12-31）**：文中 Docker sidecar 运行建议为 2026-12-23 调研时的历史方案，Docker 部署路径已退役；当前部署请遵循 [sim-trade sidecar 部署指南](../../../guides/sim-trade-setup.md)（Windows 原生自动安装 / macOS SSH，显式自定义 `sidecar_cmd` 仍受支持）。
 
 ## 结论先行
 

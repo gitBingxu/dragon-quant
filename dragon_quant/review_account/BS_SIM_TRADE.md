@@ -59,12 +59,12 @@ flowchart TD
 
 ## 掘金 SDK 核查与实施约束
 
-2026-12-25 断网、只读检查本机 `dq-gm-sidecar:gm-3.0.194` 镜像（ID 前缀 `a1e21bec3c92`），未连接交易终端。项目使用的版本由 [Dockerfile](../../docker/jimeng-sidecar/Dockerfile) 固定。
+2026-12-25 断网、只读检查本机 `dq-gm-sidecar:gm-3.0.194` 镜像（ID 前缀 `a1e21bec3c92`），未连接交易终端。当时项目使用的版本由 Dockerfile 固定；**历史记录说明（superseded，2026-12-31）**：Docker 部署路径已退役且 Dockerfile 已删除，当前部署请遵循 [sim-trade sidecar 部署指南](../../docs/guides/sim-trade-setup.md)（Windows 原生自动安装 / macOS SSH，固定 `gm==3.0.194` 与当前 canonical sidecar 源仍由安装包保证）。
 
 - `gm/model/storage.py` 的 `_set_accounts` 从 Accounts 提取 ID 和名称，`gm/model/account.py` 的 Account 只保留 ID、名称、资金、持仓与连接状态。此对象不足以证明账户类型。
 - `gm/pb/account_pb2.py` 定义了 AccountChannel.Type 的 Type_Simulate 和 Type_Live。AccountStatus 带 channel_id，AccountInfo 带 properties。尚未验证运行时能否以账户 ID 唯一关联到可信渠道类型。不能把枚举存在、Stage_Simulation、channel_type 的整数、名称或用户可写属性直接当成证明。若平台不提供可靠字段，需要明确记录独立的终端核验方式与失效条件，不得伪造 SDK 认证。
 - `gm/api/query.py` 提供 get_trading_dates，返回按北京时间转换的日期字符串列表。优先用该接口核对盘前日历，保留已有可靠交易日证据。空结果、查询异常与假期需要区分，无法确认时禁止交易。尚未验证终端权限或盘前响应。
-- 镜像构建会复制两个脚本，源文件修复不会自动更新已构建的镜像。验收要核对实际 CLI、Skill 和 sidecar 版本及能力，旧镜像缺少必要能力时应明确提示。
+- 当时镜像构建会复制两个脚本，源文件修复不会自动更新已构建的镜像（历史记录；当前 Windows 原生安装包同样复制当前 canonical sidecar 源，更新源码后需重装，显式自定义 `sidecar_cmd` 需自行更新源）。验收要核对实际 CLI、Skill 和 sidecar 版本及能力，旧 sidecar 缺少必要能力时应明确提示。
 
 ## 进度与后续引用
 

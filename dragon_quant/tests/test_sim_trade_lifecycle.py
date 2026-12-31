@@ -1648,7 +1648,7 @@ def test_f9_read_only_account_identity_and_secret_in_frozen_config(
         for idx, extra in enumerate((
             {"strategy_params": {"x": f"pre-{TOKEN}-post"}},
             {"selection": {"parameters": {"note": TOKEN}}},
-            {"strategy_params": {"sidecar_cmd": f"docker {TOKEN}"}},
+            {"strategy_params": {"sidecar_cmd": f"custom-sidecar --token {TOKEN}"}},
         )):
             account = f"acct-lc-f9-secret-{idx}"
             with pytest.raises(lifecycle.LifecycleError, match="凭证") as exc:

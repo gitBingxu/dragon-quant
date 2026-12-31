@@ -176,7 +176,7 @@ def test_st6_config_set_show_clear_masks_token_and_permissions():
             "--token-stdin",
             "--strategy-id", "strat-eb773e",
             "--endpoint", "192.168.9.128:7001",
-            "--sidecar-cmd", "docker run --rm -i --pull=never dq-gm-sidecar:gm-3.0.194",
+            "--sidecar-cmd", 'custom-sidecar --label "quoted arg" --model gm-3.0.194',
             "--json",
         ], input_text="tok-secret-1234\n")
         assert saved.returncode == 0, saved.stderr
@@ -194,6 +194,7 @@ def test_st6_config_set_show_clear_masks_token_and_permissions():
         assert shown.returncode == 0, shown.stderr
         shown_payload = json.loads(shown.stdout)
         assert shown_payload["endpoint"] == "192.168.9.128:7001"
+        assert shown_payload["sidecar_cmd"] == 'custom-sidecar --label "quoted arg" --model gm-3.0.194'
         assert shown_payload["token_mask"] == "****1234"
         assert "tok-secret-1234" not in shown.stdout
         # config 动作不构造/调用数据 provider（call_log 只可能有 cli 启动的 tmdx 依赖自检）

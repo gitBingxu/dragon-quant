@@ -8,6 +8,8 @@ sources_found: 9
 acceptance_met: yes
 ---
 
+> **历史记录说明（superseded，2026-12-31）**：文中 Docker sidecar 建议为调研时的历史记录；Docker 部署路径已退役，当前部署请遵循 [sim-trade sidecar 部署指南](../../../../guides/sim-trade-setup.md)。
+
 ## Sources
 [13] 线上仿真 - 掘金量化 | https://www.myquant.cn/simulation | 官网产品页
 [14] 仿真交易 - 掘金量化 | https://www.myquant.cn/docs2/operatingInstruction/trading/仿真交易.html | 官方文档（2024 更新）

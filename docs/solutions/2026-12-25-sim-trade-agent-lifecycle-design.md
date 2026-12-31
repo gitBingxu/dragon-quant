@@ -2,6 +2,8 @@
 
 用户已确认实施（2026-12-25）。基线 `c75b8f4`，本任务沿用已完成的实时模拟交易与真实成交账本。启动/停止的操作范围仅为用户明确选择的掘金仿真账户。
 
+> **历史记录说明（superseded，2026-12-31）**：文中提及的 Docker 官方本地 sidecar 配置与镜像验证是当时记录；Docker 部署路径已退役且不提供可运行回退。当前部署与排错请遵循 [sim-trade sidecar 部署指南](../guides/sim-trade-setup.md)（Windows 原生自动安装 / macOS SSH，显式自定义 `sidecar_cmd` 仍受支持）。
+
 ## 验收目标
 
 | KR | 可验收结果 |

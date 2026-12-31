@@ -195,10 +195,12 @@ class TestSkillContent(unittest.TestCase):
                       "不重复", "check", "start", "status", "stop",
                       "verified_stopped", "pending", "starting", "stopping",
                       "stale", "unmanaged", "15:00", "不跨日", "不撤销",
-                      "不清仓", "sidecar_cmd", "官方本地 Docker", "叶子",
+                      "不清仓", "sidecar_cmd", "受信任", "显式自定义", "叶子",
                       "--account-id", "T0", "T1", "running", "ready",
                       "logs", "health", "permissions_stale"):
             self.assertIn(token, text, token)
+        for forbidden in ("Docker", "docker/", "setup_jimeng_sidecar.sh"):
+            self.assertNotIn(forbidden, text, forbidden)
         safety = (ROOT / "references" / "safety.md").read_text(encoding="utf-8")
         for token in ("sim-trade", "T0", "T1", "--token-stdin",
                       "verified_stopped"):

@@ -197,9 +197,9 @@ def test_platform_routing_explicit_priority_macos_error_linux_default(monkeypatc
         "-o", "ServerAliveInterval=15", "user@win-host",
         r'cmd.exe /d /c call "C:\Users\John Doe\AppData\Local\dq-gm-sidecar\run-sidecar.cmd"',
     ])
-    docker_like = "docker run --rm -i --pull=never dq-gm-sidecar:gm-3.0.194"
+    custom_like = 'custom-sidecar --flag "quoted value" --model gm-3.0.194'
     for plat in ("darwin", "win32", "linux"):
-        for command in (ssh_like, docker_like):
+        for command in (ssh_like, custom_like):
             assert sidecar_setup.resolve_sidecar_argv(
                 command, platform=plat) == shlex.split(command)
 
@@ -210,6 +210,8 @@ def test_platform_routing_explicit_priority_macos_error_linux_default(monkeypatc
     assert sidecar_setup.SETUP_DOC_URL in str(excinfo.value)
     assert "Agent" in str(excinfo.value)
     assert "Windows" in str(excinfo.value)
+    assert "Docker" not in str(excinfo.value)
+    assert "自定义" in str(excinfo.value)
 
     # 非 Windows/macOS 保留既有默认（当前解释器 + jimeng_sidecar.py）。
     linux_argv = sidecar_setup.resolve_sidecar_argv("", platform="linux")
@@ -226,7 +228,7 @@ def test_platform_routing_explicit_priority_macos_error_linux_default(monkeypatc
         assert "x64" in str(excinfo.value)
         assert sidecar_setup.SETUP_DOC_URL in str(excinfo.value)
         assert sidecar_setup.resolve_sidecar_argv(
-            docker_like, platform="win32", env=env) == shlex.split(docker_like)
+            custom_like, platform="win32", env=env) == shlex.split(custom_like)
 
     # Windows x64 默认未安装：结构化缺失错误，不自动安装。
     env = {"PROCESSOR_ARCHITECTURE": "AMD64", "PROCESSOR_ARCHITEW6432": "",
@@ -1502,7 +1504,7 @@ def test_check_windows_default_preserves_explicit_custom_and_busy(
 
     # 显式 sidecar_cmd 不进入默认本地健康/源验证（交给显式命令路径）
     assert sidecar_setup.check_windows_default_sidecar(
-        _cfg(sidecar_cmd="docker run --rm -i dq-gm-sidecar:gm-3.0.194")) is None
+        _cfg(sidecar_cmd='custom-sidecar --stdio "quoted arg"')) is None
 
     # 自定义 broker_factory 保留（不触发默认本地探测）
     monkeypatch.setattr(

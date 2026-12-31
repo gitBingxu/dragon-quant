@@ -16,13 +16,13 @@
 
 - 显式非空 `sidecar_cmd`（CLI/env/文件）始终优先并跳过本地安装检查；Windows x64 无显式配置默认使用 `%LOCALAPPDATA%\dq-gm-sidecar` 的独立 `.venv` Python 直接 argv 启动（无需 SSH/服务）；Linux 等保留既有默认。
 - Windows 本地默认安装缺失/不兼容/损坏时，`sim-trade start`（及非 dry-run `run`）会先只读探测（仅 `hello`/`shutdown`，无 token/login）；已在交互 TTY 且非 `--json` 时提示默认 Y，非交互或 `--json` 模式**必须显式 `--yes`**（可 `start --yes --json`）授权安装/修复。`start --yes` 是本 Skill 可路由的唯一安装授权，日志只到 stderr、stdout JSON 纯净；失败/拒绝/超时（含 UAC/网络/重启需求）稳定失败且不启动 worker，不假成功；安装不改 `endpoint`/`sidecar_cmd`/授权绑定，不索取/回显 token。
-- macOS 无显式 `sidecar_cmd` 会返回结构化 `sidecar_setup_required` 与部署文档链接 `docs/guides/sim-trade-setup.md`：向用户说明按文档配置 Windows 主机 SSH 作为 `sidecar_cmd`（可让 Agent 按文档协助，但**不要**在聊天中索取或回显 token），或使用显式旧 Docker 回退；不要擅自改配置/绑定。`status/stop/logs/config/help` 不探测/不安装；`check` 只读探测与账户验证、不安装。
+- macOS 无显式 `sidecar_cmd` 会返回结构化 `sidecar_setup_required` 与部署文档链接 `docs/guides/sim-trade-setup.md`：向用户说明按文档配置 Windows 主机 SSH 作为 `sidecar_cmd`（可让 Agent 按文档协助，但**不要**在聊天中索取或回显 token），或显式自定义受信任的 `sidecar_cmd`；不要擅自改配置/绑定。`status/stop/logs/config/help` 不探测/不安装；`check` 只读探测与账户验证、不安装。
 
 ## 执行前检查（含旧 CLI/旧 sidecar 降级）
 
 1. `dragon-quant -v` 满足 `min-cli-version`；再对本次叶子取 `-h`（如 `sim-trade start -h`、`sim-trade status -h`），**不要用父级 `-h` 推断叶子存在**。
 2. 旧 CLI 缺少新叶子时明确说明“该 CLI 版本暂不支持此新能力，可升级后使用”，只使用真实可用的旧能力；不要猜测参数或伪造 JSON 状态。`doctor` 的叶子探测只提示缺失，不代表旧能力失效或需要重装 Skill。
-3. sidecar 必须声明 `simulation_evidence_v1`/`trading_dates_v1` 能力；配置了显式仿真账户确认绑定时还必须声明 `configured_simulation_account_v1`。旧镜像/旧 sidecar 报 `sidecar_outdated` 时提示按当前 `docker/jimeng-sidecar/Dockerfile` 重建镜像并更新 `sidecar_cmd`，不要继续交易。
+3. sidecar 必须声明 `simulation_evidence_v1`/`trading_dates_v1` 能力；配置了显式仿真账户确认绑定时还必须声明 `configured_simulation_account_v1`。旧 sidecar 报 `sidecar_outdated` 时提示更新 Windows 原生 sidecar 安装包（重装以复制当前 `jimeng_sidecar.py`/`gm_strategy_stub.py`）或为显式 `sidecar_cmd` 更新到当前 sidecar 源，不要继续交易。
 
 ## 配置（T1，凭证安全）
 
@@ -31,7 +31,7 @@
 - 宿主提供安全 stdin/无回显输入时直接经其输入；若没有安全渠道，请用户在本地终端执行一次无回显输入（不要把 token 发给 Agent），完成后 Agent 继续用 `check` 核对。
 - 显式仿真账户确认（2026-12-27）：用户确认当前配置确为仿真账户后，可执行 `sim-trade config set --confirm-simulation-account --json`（无需重输已有 token）把生效的 `account_id`/`strategy_id`/`endpoint` 精确三元组写入本地非秘密绑定；不会自动确认旧配置或按账户名/ID 猜测，任一绑定字段变更若未在同次命令确认会原子清除绑定（token 修改不影响绑定）。`config show --json` 的 `simulation_account_confirmed`/`simulation_authorization`/`simulation_binding` 反映当前生效三元组是否匹配；env/CLI 覆盖导致不匹配时绑定不生效，需先核对或重新确认。
 - 环境变量 `DQ_JIMENG_*` 优先于配置文件；`status/check/start` 展示生效账户，worker 启动时再次复核生效配置与冻结配置/授权身份一致，重复 `start` 授权不一致报 `authorization_mismatch=true`（旧记录默认未确认）。
-- `sidecar_cmd` 只用既有官方本地 Docker 镜像配置，不把其当任意 shell 工具推荐；配置动作不构造行情 provider。
+- `sidecar_cmd` 只用于配置受信任的 sidecar 启动命令（如 Windows 原生 `run-sidecar.cmd` 的 SSH 启动器或用户受信任的自定义命令），不把其当任意 shell 工具推荐；配置动作不构造行情 provider。
 
 ## 只读核对 `check`（T0，可能较慢）
 

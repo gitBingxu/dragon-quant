@@ -185,7 +185,7 @@ def _setup_required_error_message(platform_label: str) -> str:
         return (
             "未配置 sidecar_cmd：macOS 默认不再使用本机 Python 启动 sidecar。"
             "请按部署文档配置 Windows 主机的 SSH sidecar_cmd（可让 Agent 按文档"
-            "协助配置），或显式设置 sidecar_cmd 使用旧 Docker 回退。文档："
+            "协助配置），或显式设置 sidecar_cmd 使用受信任的自定义 sidecar 命令。文档："
             + SETUP_DOC_URL
         )
     return (

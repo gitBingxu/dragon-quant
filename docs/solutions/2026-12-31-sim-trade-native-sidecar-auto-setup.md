@@ -3,14 +3,16 @@
 日期：2026-12-31；范围：`dragon_quant/sim_trade/sidecar_setup.py`、`jimeng.py`、`commands/sim_trade.py`、`cli.py`、包资源与发布测试。
 目标：在不改变既有显式 `sidecar_cmd`、生命周期门禁与 BrokerPort/JSONL Adapter 的前提下，让 Windows 本地默认自动准备隔离 gm sidecar，macOS 明确指向 Windows SSH 部署文档，非 Windows/macOS 保持原默认。
 
+> **2026-12-31 后续清理（Docker 部署路径退役）**：本方案落地后，用户确认清理仓库仍保留的 Docker 部署路径，故删除 `docker/jimeng-sidecar/Dockerfile` 与 `scripts/setup_jimeng_sidecar.sh`，并同步移除当前文档/Skill/运行时/错误与帮助文本中的 Docker 推荐，改为 Windows 原生安装/更新或 macOS SSH（通用显式 `sidecar_cmd` 与测试注入仍保留）。原因：仓库没有 Dedicated Docker 执行代码（只是通用命令示例），该路径长期未维护且与当前 Windows 原生自动安装重叠；历史日期文档保留实验记录并加 superseded 说明。
+
 ## KR 与实现
 
 | KR | 实现要点 |
 |----|----------|
-| KR1 平台路由 | 新增 `sidecar_setup.resolve_sidecar_argv` 在命令执行时路由（import 零 I/O）：显式非空 `sidecar_cmd` 始终优先并保持 POSIX `shlex` 行为；Windows 默认 `%LOCALAPPDATA%\dq-gm-sidecar` 独立 `.venv\Scripts\python.exe -X utf8 -u ...\jimeng_sidecar.py` 直接 argv（不拼接/不经 shlex）；macOS 无显式配置抛 `BrokerError(code=sidecar_setup_required)`（含稳定文档链接）；Linux 等保留 `sys.executable + jimeng_sidecar.py`；Windows ARM64/32 位默认拒绝、显式自定义仍交给用户。不新增 gm 硬依赖，不改 endpoint/授权绑定。 |
+| KR1 平台路由 | 新增 `sidecar_setup.resolve_sidecar_argv` 在命令执行时路由（import 零 I/O）：显式非空 `sidecar_cmd` 始终优先并保持 POSIX `shlex` 行为（通用 SSH/自定义/测试注入；后续清理已移除 Docker 推荐与构建文件）；Windows 默认 `%LOCALAPPDATA%\dq-gm-sidecar` 独立 `.venv\Scripts\python.exe -X utf8 -u ...\jimeng_sidecar.py` 直接 argv（不拼接/不经 shlex）；macOS 无显式配置抛 `BrokerError(code=sidecar_setup_required)`（含稳定文档链接）；Linux 等保留 `sys.executable + jimeng_sidecar.py`；Windows ARM64/32 位默认拒绝、显式自定义仍交给用户。不新增 gm 硬依赖，不改 endpoint/授权绑定。 |
 | KR2 Windows 探测/安装 | `preflight_sidecar_setup` 仅在 `start` / 非 dry-run `run` 由 CLI 调用：健康探测只发 `hello`/`shutdown`（无 token/login、有界超时、忽略非 JSON 噪声），校验 protocol=1、sdk_available、三项能力、gm==3.0.194；健康直接启动不重装；缺失/旧/损坏按交互 TTY 默认 Y 或非交互/`--json` 必须 `--yes` 授权，复用包内 PowerShell 安装器（固定 argv、无 shell、无 pause、stdin DEVNULL、环境剥离凭证、日志仅 stderr、有界超时）；返回码 0 后独立复探测才继续；按安装目录外资源锁串行并复探测避免重复下载/覆盖，检测其他账户活跃默认安装使用时拒绝修复；活跃同账户生命周期语义优先跳过探测；安装完成后 CLI 重载配置/策略/时间再进入既有 `start_run`/worker 账户锁、租约、身份、仿真、原始快照门禁；失败/超时/拒绝不 spawn worker；安装耗时位于 worker 75s 预算之外。`check`/`recover`/`buy/sell --live`/worker 只做纯命令解析与适当缺失错误，不安装/不弹交互；只读与 dry-run 无探测副作用。 |
 | KR3 单源发布 | CMD/PS1 canonical 源移至 `dragon_quant/sim_trade/` 并加入 `pyproject.toml` `package-data` 与 `MANIFEST.in`（与两条 sidecar 源同目录）；`scripts/setup_jimeng_sidecar_windows.{cmd,ps1}` 改为薄兼容 wrapper；`scripts/build_jimeng_sidecar_windows_bundle.py` 只读包资源重建 `artifacts/dragon-quant-windows-sidecar.zip`；运行时 `materialize_installer_bundle` 用 `importlib.resources` 落临时目录供 PowerShell 执行；ZIP 与 wheel/sdist 资源字节一致并有隔离 venv 验证。CLI 仅 `start`/`run` 两叶子新增 `--yes`，覆盖映射 flags 同步、91/22 节点不变。 |
-| KR4 文档/Skill | 新增 `docs/guides/sim-trade-setup.md` 与本文；README、`docs/agent/trading.md`、`docs/agent/development.md`、`skills/dragon-quant/references/{sim-trade,commands,safety}.md` 同步（T1 `start --yes` 明确安装授权；macOS 指向部署文档/Agent；不在聊天索取 token）。 |
+| KR4 文档/Skill | 新增 `docs/guides/sim-trade-setup.md` 与本文；README、`docs/agent/trading.md`、`docs/agent/development.md`、`skills/dragon-quant/references/{sim-trade,commands,safety}.md` 同步（T1 `start --yes` 明确安装授权；macOS 指向部署文档/Agent；不在聊天索取 token）；后续清理移除当前文档/Skill/运行时中的 Docker 回退指引，保留一条明确的退役迁移说明，历史记录补 superseded 注记。 |
 
 ## 设计取舍
 
@@ -57,7 +59,8 @@ flowchart TD
 
 | 验收点 | 覆盖测试（`dragon_quant/tests/test_sim_trade_sidecar_setup.py` 等） |
 |--------|------------------------------------------------------------|
-| 显式 `sidecar_cmd` 优先（SSH/Docker/跨平台）、macOS `sidecar_setup_required` + 文档链接、Linux 原默认、Windows ARM64/32 拒绝且显式放行 | `test_platform_routing_explicit_priority_macos_error_linux_default`、`test_broker_default_windows_healthy_and_macos_structured_error` |
+| 显式 `sidecar_cmd` 优先（SSH/自定义/跨平台，保留引号参数与注入）、macOS `sidecar_setup_required` + 文档链接、Linux 原默认、Windows ARM64/32 拒绝且显式放行 | `test_platform_routing_explicit_priority_macos_error_linux_default`、`test_broker_default_windows_healthy_and_macos_structured_error` |
+| Docker 部署路径退役（构建文件/脚本已删除；当前文档/技能/运行时无 Docker 推荐，历史文档有 superseded 说明且无悬空链接；显式自定义命令仍可用） | `test_docker_deployment_retired_no_live_references`、`test_sim_trade_skill_contract`、`test_documented_ssh_command_shlex_and_shell_quoting` |
 | Windows 含空格路径直接 argv（不被 shlex 拆碎） | `test_windows_spaced_path_argv_is_direct_argv_not_shlex` |
 | 探测 healthy/no login/无 token、缺失/旧能力/sdk 缺失/版本不符/损坏/噪声/超时 | `test_windows_probe_healthy_no_token_login_and_variants` |
 | 健康不安装不改配置、交互默认 Y/拒绝/EOF、非交互与 `--json` 需 `--yes`、`--yes --json` 日志仅 stderr 且脱敏 | `test_preflight_windows_healthy_skips_install_no_config_change`、`test_preflight_interactive_default_yes_decline_and_eof`、`test_preflight_noninteractive_json_requires_yes_then_allows_yes_with_stderr` |

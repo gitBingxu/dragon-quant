@@ -3,6 +3,8 @@
 状态：已实现（2026-12-24）· 日期：2026-12-23 · 作者：main
 相关：`docs/research/2026-12-23-sim-account-broker-research.md`、`docs/agent/trading.md`
 
+> **历史方案说明（superseded，2026-12-31）**：本文保留 2026-12-23 的方案与调研记录。文中 Docker sidecar 构建/运行和 `docker/jimeng-sidecar/Dockerfile`、`scripts/setup_jimeng_sidecar.sh` 已随 Docker 部署路径退役（相关文件已删除），不再可作为当前操作指引；当前部署请遵循 [sim-trade sidecar 部署指南](../guides/sim-trade-setup.md)（Windows 原生自动安装 / macOS SSH，显式自定义 `sidecar_cmd` 仍受支持）。
+
 > **实现落地说明（2026-12-24，以本节为准）**：
 > - 掘金接入最终采用 **gm SDK 3.0.194 sidecar + Windows 掘金终端 `HOST:7001`**（`gmtrade 3.0.6` 与当前终端不兼容：login 成功但 `get_cash` 报 1013；旧云地址 `api.myquant.cn:9000` 报 1001 不可用；gm 3.0.194 只读查询已实测正常）。文档后续 §4.3 的 JSON Lines 协议、`BrokerPort` 方法名不变，SDK 实现以 `dragon_quant/sim_trade/jimeng_sidecar.py` 为准（主线程 `gm.api.basic.run(strategy_id, filename=gm_strategy_stub, mode=MODE_LIVE, token, serv_addr)` + 后台线程 RPC；`order_volume` 市价单；`get_cash/get_position` 走 `gm.api.query`）。
 > - CLI 最终形态：`sim-trade {run,config}`；`config set` 字段为 `account_id/token/strategy_id/endpoint/sidecar_cmd`（局部更新、token 隐藏输入/`--token-stdin`、文件 0600、show 掩码）；`run` 支持 `--once/--dry-run/--poll-seconds/--config/--workspace/--strategy/--json/--account-id/--token/--strategy-id/--endpoint/--sidecar-cmd`。

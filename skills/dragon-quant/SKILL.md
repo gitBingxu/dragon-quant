@@ -4,8 +4,8 @@ description: Use when the user asks about A-share 个股行情, 真龙/龙头扫
 license: MIT
 compatibility: Requires dragon-quant CLI >=0.8.0 (Python >=3.10). Node >=22.20 is only needed for installation.
 metadata:
-  skill-version: "1.1.0"
-  min-cli-version: "0.8.3"
+  skill-version: "1.1.1"
+  min-cli-version: "0.9.0"
 ---
 
 # dragon-quant 交易日助手

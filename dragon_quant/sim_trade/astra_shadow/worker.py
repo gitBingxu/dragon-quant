@@ -33,15 +33,24 @@ class ShadowWorkerInitError(ValueError):
         super().__init__(message or code)
 
 
+def _readonly_factor_reader_factory(names, versions):
+    """影子 worker 的只读因子读取器（只读 factor_values；不写正式库/不发布快照）。"""
+    from dragon_quant.workspace.factors import FactorReader
+
+    return FactorReader(names, versions=versions)
+
+
 class ShadowWorker:
     def __init__(self, *, base_runtime_factory: Optional[Callable] = None,
                  market_factory: Optional[Callable] = None,
                  store_factory: Optional[Callable] = None,
+                 factor_reader_factory: Optional[Callable] = None,
                  data_dir: Optional[str] = None,
                  clock: Callable[[], float] = time.monotonic):
         self.base_runtime_factory = base_runtime_factory
         self.market_factory = market_factory
         self.store_factory = store_factory
+        self.factor_reader_factory = factor_reader_factory
         self.data_dir = data_dir
         self.clock = clock
         self.initialized = False
@@ -116,7 +125,10 @@ class ShadowWorker:
             from dragon_quant.review_account.strategy.runtime import (
                 FrozenRuntimeProvider,
             )
-            provider = FrozenRuntimeProvider(cfg)
+            provider = FrozenRuntimeProvider(
+                cfg,
+                factor_reader_factory=(self.factor_reader_factory
+                                       or _readonly_factor_reader_factory))
             try:
                 runtime = provider.build(ref, fresh=True)
                 resolver = provider.resolve

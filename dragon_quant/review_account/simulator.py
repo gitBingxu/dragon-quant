@@ -97,6 +97,11 @@ class AccountSimulator:
         if date_from > date_to:
             raise ValueError("开始日期不能晚于结束日期")
         self._calendar = self.data.calendar(calendar_start(date_from, self.cfg.candidate_lookback_days), date_to)
+        # 引擎权威交易日历注入活动运行时：证据因子严格 T-1 必须由该日历精确推算。
+        active_runtime = getattr(self.engine, "runtime", None)
+        setter = getattr(active_runtime, "set_trading_calendar", None)
+        if callable(setter):
+            setter(self._calendar)
         days = [d for d in self._calendar if date_from <= d <= date_to]
         from dragon_quant.review_account.market import DataCoverageError
         if not days:

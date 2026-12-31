@@ -178,6 +178,7 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 | `sim_trade_ledger_positions` | 真实成交驱动的账户持仓账本（成本/峰值/半仓腿/冻结策略归属） | [trading](trading.md) |
 | `sim_trade_account_state` | 每账户日状态与风险峰值/连亏 | [trading](trading.md) |
 | `sim_trade_recovery_audit` | 委托恢复审计记录 | [trading](trading.md) |
+| `sim_trade_continuous_days` | `--continuous` 跨交易日账本（completed/incomplete/failed/missed 去重与对账摘要） | [trading](trading.md) |
 | `bs_runs` | BS 回放批次元数据（策略/评测器版本、计数器、note） | [bs_eval](bs_eval.md) |
 | `bs_signals` | BS 假想买卖点一行一只龙头（双口径入场、买卖后 5 日窗口、半仓腿） | [bs_eval](bs_eval.md) |
 | `prep_assets` / `prep_snapshots` | 复盘原始资产与计算结果 | [prep-auction](prep-auction.md) |

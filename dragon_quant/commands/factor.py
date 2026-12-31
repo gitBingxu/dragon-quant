@@ -24,17 +24,22 @@ def handle(args, services):
              else None)
     try:
         if action == "build":
-            build_kwargs = dict(
-                date=args.date,
-                date_from=getattr(args, "from_date", None),
-                date_to=getattr(args, "to_date", None),
-                only=args.only,
-                all_factors=getattr(args, "all_factors", False),
-                services=services,
-            )
-            if specs is not None:
-                build_kwargs["specs"] = specs
-            payload = service.build(**build_kwargs)
+            evidence_strategy = getattr(args, "evidence_strategy", None)
+            if evidence_strategy:
+                payload = _build_strategy_evidence(
+                    args, evidence_strategy, workspace, specs, service)
+            else:
+                build_kwargs = dict(
+                    date=args.date,
+                    date_from=getattr(args, "from_date", None),
+                    date_to=getattr(args, "to_date", None),
+                    only=args.only,
+                    all_factors=getattr(args, "all_factors", False),
+                    services=services,
+                )
+                if specs is not None:
+                    build_kwargs["specs"] = specs
+                payload = service.build(**build_kwargs)
         elif action == "list":
             factors_payload = service.list_factors()
             if workspace is not None:
@@ -133,6 +138,38 @@ def handle(args, services):
         _print_factor_human(action, payload)
     if not payload.get("ok"):
         sys.exit(1)
+
+
+def _build_strategy_evidence(args, strategy_id, workspace, specs, service):
+    """``factor build --evidence-strategy``：按冻结 ref 增量构建证据因子（不发布快照）。"""
+    if args.only is not None or getattr(args, "all_factors", False):
+        raise ValueError("--evidence-strategy 与 --only/--all 互斥")
+    date_raw = getattr(args, "date", None)
+    from_raw = getattr(args, "from_date", None)
+    to_raw = getattr(args, "to_date", None)
+    if date_raw and (from_raw or to_raw):
+        raise ValueError("--date 不能与 --from/--to 同时使用")
+    if date_raw:
+        start = end = service.normalize_date(date_raw)
+    elif from_raw and to_raw:
+        start = service.normalize_date(from_raw)
+        end = service.normalize_date(to_raw)
+        if start > end:
+            raise ValueError(f"--from({start}) 不能晚于 --to({end})")
+    else:
+        raise ValueError("--evidence-strategy 需要 --date 或同时指定 --from/--to")
+    from dragon_quant.workspace.main import existing_frozen_ref, resolve_selection
+
+    selection = resolve_selection(
+        getattr(args, "workspace", None), strategy_id)
+    ref = existing_frozen_ref(selection)
+    if not ref.get("evidence_factors"):
+        raise ValueError(f"策略 {strategy_id} 未声明 evidence_factors")
+    if specs is None and selection.workspace is not None:
+        from dragon_quant.workspace.factors import combined_specs
+
+        specs = combined_specs(selection.workspace)
+    return service.ensure_evidence_factors(ref, start, end, specs=specs)
 
 
 def _cmd_factor_fin(args, services):

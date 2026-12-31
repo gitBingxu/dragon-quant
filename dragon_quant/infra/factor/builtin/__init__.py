@@ -11,11 +11,12 @@ from dragon_quant.infra.factor.builtin import (
     financial,
     five_dim,
     prep,
+    prep_evidence,
     prep_review,
     vpa,
 )
 
-BUILTIN_MODULES = (five_dim, vpa, financial, prep, auction, prep_review)
+BUILTIN_MODULES = (five_dim, vpa, financial, prep, auction, prep_review, prep_evidence)
 
 
 def all_specs():
@@ -27,4 +28,4 @@ def all_specs():
 
 
 __all__ = ["BUILTIN_MODULES", "all_specs", "five_dim", "vpa", "financial",
-           "prep", "auction", "prep_review"]
+           "prep", "auction", "prep_review", "prep_evidence"]

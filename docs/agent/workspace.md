@@ -80,3 +80,14 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 - **D2 参数变体**：`snapshots.publish_parameter_variant` 基于已冻结快照生成 **新 params_hash/snapshot_id** 的引用；provider 缓存前校验 `params` 与 `params_hash` 一致，伪造引用直接拒绝。基线/变体工厂统一由 `runtime.make_frozen_runtime_factories(provider, ref)` 产出（研究编排与回归测试共用），每个 split/成本压力各建独立实例（`build(fresh=True)`），禁止复用可变策略对象。
 - **D3 worker 闭环**：worker 生命周期内保留快照根以支持 lazy `import helpers`；用户 `print` 重定向到 stderr，协议 stdout 不被污染；CLI 用户策略与 Web 一样默认走 worker（内建不走）；父进程不永久改 sys.path；父进程在 run/live/experiment 的 finally 关闭 provider 与子进程。
 - **D4 因子不在父进程执行**：`freeze_strategy` 的用户因子版本改为静态 AST 元数据 + 模块/helpers 哈希（与 build 时版本公式一致），不 import 用户因子；Web 账户/实验路径父进程不加载因子模块，因子 build 仍在显式 CLI 路径执行。
+
+## 2026-12-31 证据因子通道（ASTRA-F01）
+
+- `StrategyDescriptor.evidence_factors`（默认空、旧 `strategy.json` 缺省兼容）：与 `required_factors` 独立；`freeze_strategy`/`existing_frozen_ref` 同时冻结 `ref.evidence_factors` 与覆盖 required+evidence 的 `ref.factor_versions`（重名去重且 required 优先；未注册明确失败）；`publish_parameter_variant` 保留字段；`ref_identity` 纳入 evidence 列表，旧 ref 缺字段视为 `[]`。
+- `FactorReader` 支持 `values_for(..., names=subset, versions=...)` 只返回请求名称且不修改实例 `self.versions`；严格冻结模式（调用时传 `versions` 或实例带冻结版本）下缺版本名称返回 `missing/version_not_frozen`，绝不回退注册表 latest；`invalidate(trade_date=None)` 清单日/全部缓存。
+- `UserStrategyRuntime` 证据通道：prep 因子按 `candidate.entry_priority.prep.source_date`（必须合法 ISO 且严格早于 T，否则整组 missing 不读库）读取，auction 因子按 T 读取，经 `FactorReader` 冻结版本；读取/解析异常降级为该组 missing（`factor_read_error:<Type>`，记录 `last_evidence_degraded`），不阻断买入评估；`evaluate_exit` 只读 `required_factors`，不访问证据通道，证据缺失/故障绝不阻断卖出。`FrozenRuntimeProvider`/worker/shadow worker 注入只读 FactorReader，continuous 每日新 runtime 使用新 reader 避免跨日缓存。
+
+## 2026-12-31 增量返修：证据读取故障与严格 T-1（ASTRA-F01）
+
+- `UserStrategyRuntime` 证据通道区分合法单票/单日缺失与基础设施故障：读取异常、`factor_reader=None`、证据冻结版本缺失/与注册表不一致、非法/错误因子状态（`version_not_frozen`/`factor_read_error`/`available_at 无法解析` 等）→ 抛 `EvidenceFactorError`（`StrategyRuntimeError` 子类，显式失败，不降级 MISSING）；仅正常缺失（无行/不可用）交策略按旧预算跳过双证据上限。`evaluate_exit` 仍不读取证据通道，卖出独立。
+- 证据 prep 读取日期必须等于“引擎权威交易日历”中严格早于决策日 T 的最近交易日，并与候选 `entry_priority.prep.source_date` 精确匹配；运行时通过 `set_trading_calendar`/构造参数接收权威日历（`AccountSimulator`、`LiveTrader`、`live_buy_intents`、影子账户帧注入）。日历缺失、首日无前交易日或 source_date 陈旧（T-2/T-N）时不读库（`prep_strict_prev_unavailable`/`prep_source_date_not_strict_prev`），不按自然日/最近快照替代。

@@ -619,6 +619,10 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                               help="输出完整 JSON（默认人读摘要）")
     factor_build.add_argument("--workspace", default=None,
                             help="workspace 路径（用户因子注册表覆盖）")
+    factor_build.add_argument(
+        "--evidence-strategy", default=None, dest="evidence_strategy",
+        help="仅增量构建指定策略冻结 ref 声明的证据因子（按已有 prep/auction 快照日期；"
+             "需 --from/--to 或 --date；版本与冻结 ref 不一致明确失败）")
 
     factor_list = factor_subs.add_parser(
         "list", help="列出注册表中的因子", usage="dragon-quant factor list [--json]")
@@ -923,6 +927,9 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                            help="启动成功后立即返回（不进入实时终端监控；后台受管交易继续）")
     sim_start.add_argument("--astra-shadow", action="store_true",
                            help="显式开启 Astra 影子观察旁路（固定冻结 A；默认关闭）")
+    sim_start.add_argument("--continuous", action="store_true",
+                           help="显式跨交易日连续运行（进程内休眠/唤醒/每日新会话；"
+                                "不做主机自启；非交易时段/周末/盘后可启动）")
     sim_start.add_argument("--yes", action="store_true",
                            help="非交互/--json 下显式授权自动安装/修复 Windows 本地 gm sidecar"
                                 "（仅 Windows 无显式 sidecar_cmd 时生效）")
@@ -1021,6 +1028,8 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                          help="本地策略 ID（builtin:... / user:...；不同于掘金策略 ID --strategy-id）")
     sim_run.add_argument("--astra-shadow", action="store_true",
                          help="显式开启 Astra 影子观察旁路（固定冻结 A；默认关闭）")
+    sim_run.add_argument("--continuous", action="store_true",
+                         help="显式跨交易日连续运行（仅进程内休眠；与 --once/--dry-run 互斥）")
     sim_run.add_argument("--yes", action="store_true",
                          help="非交互/--json 下显式授权自动安装/修复 Windows 本地 gm sidecar"
                               "（仅非 dry-run、Windows 无显式 sidecar_cmd 时生效）")

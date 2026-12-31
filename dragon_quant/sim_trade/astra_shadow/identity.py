@@ -25,9 +25,9 @@ ASTRA_SOURCE = "user"
 ASTRA_STRATEGY_PY_REL = "strategies/astra_with_data/strategy.py"
 ASTRA_STRATEGY_JSON_REL = "strategies/astra_with_data/strategy.json"
 ASTRA_STRATEGY_PY_SHA256 = (
-    "5bf358f38bcfea533af70270747f4ccc9afdac352caee4f2254be176e8512bed")
+    "378bb69acabc6d115f36e5c3aec3ad3b4d2f8b37a84e96f551e2a33cd73dbe53")
 ASTRA_STRATEGY_JSON_SHA256 = (
-    "04c2ab2a58ecd193b22642adc7bd312b92a28feb2e6e0fb08b6f019028092891")
+    "b6657045d64a80f269b1ae9daacd63840a16699cd901ea891be6f2512617e4fa")
 
 # 固定 A 基线参数（7 项 descriptor 参数；任何覆盖/缺失均为参数不匹配）
 ASTRA_DEFAULT_PARAMS = {
@@ -48,7 +48,7 @@ ASTRA_EXPECTED_FILES = {
 }
 
 VARIANT_RULE_VERSIONS = {
-    "virtual_a": "a-v1",
+    "virtual_a": "a-v2",
     "h_plus": "hplus-v1",
     "s": "s-v1",
     "r": "r-v1",

@@ -230,7 +230,7 @@ def test_f1_list_json_and_human_match_registry():
         assert payload["ok"] is True
         items = payload["factors"]
         assert [item["name"] for item in items] == list(fb.EXPECTED_FACTOR_NAMES)
-        assert len(items) == 58
+        assert len(items) == 65
         assert list(items[0]) == LIST_ITEM_KEYS
         for item in items:
             assert VERSION_RE.fullmatch(item["version"]), item
@@ -252,7 +252,7 @@ def test_f1_list_json_and_human_match_registry():
         lines = human.stdout.splitlines()
         assert lines[0].split() == ["因子", "版本", "源", "阶段", "PIT"]
         assert lines[1].startswith("------")
-        assert len(lines) == 2 + 58
+        assert len(lines) == 2 + 65
         assert lines[2].startswith("auction_dim_direction")
         assert re.fullmatch(
             r"five_dim_composite\s+v[0-9a-f]{12}\s+scan\s+close\s+recorded",
@@ -287,7 +287,7 @@ def test_f2_build_single_day_pit_rows_audit_and_reviewed_golden():
         assert report["sector_snapshot"] == {
             "status": "ok", "rows": 6, "skipped": 0,
             "by_category": {"hy": 6}, "scan_id": "v2_20260911_5"}
-        assert report["registry_inserted"] == 58
+        assert report["registry_inserted"] == 65
         assert sorted(report["warnings"]) == [
             "fin_net_profit_yoy: empty（源可用但当日无值）",
             "fin_revenue_yoy: empty（源可用但当日无值）",
@@ -300,7 +300,7 @@ def test_f2_build_single_day_pit_rows_audit_and_reviewed_golden():
         assert report["build_id"] == 1
 
         factors = report["factors"]
-        # 默认 build 构建当前注册表全部因子（内建 58 个）。
+        # 默认 build 构建当前注册表全部因子（内建 65 个）。
         assert list(factors) == list(fb.EXPECTED_FACTOR_NAMES)
         expected_rows = {**fb.FIVE_DIM_ROWS, **fb.VPA_ROWS}
         for name, rows in expected_rows.items():
@@ -486,7 +486,7 @@ def test_f5_all_builds_every_registered_factor_and_stays_offline():
         assert_exit(result, 0)
         report = json.loads(result.stdout)["reports"][0]
         assert list(report["factors"]) == list(fb.EXPECTED_FACTOR_NAMES)
-        assert report["registry_inserted"] == 58
+        assert report["registry_inserted"] == 65
         statuses = {name: entry["status"] for name, entry in report["factors"].items()}
         # 2026-09-10 has no vpa_analysis / prep / auction snapshots.
         assert {name for name, status in statuses.items() if status == "ok"} == \
@@ -609,7 +609,7 @@ def test_f7_status_counts_and_human_output():
         assert payload["factor_values"] == {
             "rows": 117, "dates": 3, "factors": 7,
             "first_date": "2026-09-08", "last_date": "2026-09-10"}
-        assert payload["factor_registry"] == {"rows": 58, "factors": 58}
+        assert payload["factor_registry"] == {"rows": 65, "factors": 65}
         assert payload["factor_sector_snapshots"] == {
             "rows": 18, "dates": 3, "by_category": {"hy": 18}}
         runs = payload["build_runs"]
@@ -625,7 +625,7 @@ def test_f7_status_counts_and_human_output():
         for version in registered.values():
             assert VERSION_RE.fullmatch(version)
         factors = payload["factors"]
-        assert len(factors) == 58
+        assert len(factors) == 65
         assert {item["name"] for item in factors
                 if item["registered_version"] is not None} == \
             set(fb.EXPECTED_FACTOR_NAMES)
@@ -634,7 +634,7 @@ def test_f7_status_counts_and_human_output():
         assert_exit(human, 0)
         assert human.stdout == (
             "因子值：117 行 / 7 因子 / 3 交易日 (2026-09-08 ~ 2026-09-10)\n"
-            "注册表快照：58 行 / 58 因子\n"
+            "注册表快照：65 行 / 65 因子\n"
             "主板块快照：18 行 / 3 交易日 {'hy': 18}\n"
             "build 审计：3 次，最近 build_id=3 @ 2026-09-10\n")
 

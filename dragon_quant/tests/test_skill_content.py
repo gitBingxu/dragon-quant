@@ -402,8 +402,8 @@ class TestFactorGroups(unittest.TestCase):
     def test_factor_group_counts(self):
         groups = _factor_groups()
         self.assertEqual(len(groups["scan"]), 7)
-        self.assertEqual(len(groups["prep"]), 23)
-        self.assertEqual(len(groups["auction"]), 17)
+        self.assertEqual(len(groups["prep"]), 28)
+        self.assertEqual(len(groups["auction"]), 19)
 
     def test_factor_groups_exclude_other_families(self):
         block = (ROOT / "references" / "operations.md").read_text(encoding="utf-8")

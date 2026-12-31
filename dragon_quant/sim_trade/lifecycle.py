@@ -799,6 +799,8 @@ def _public_payload(account_id: str, record: Optional[dict],
         "lease_busy": False,
         "startup_expired": False,
         "managed": True,
+        "continuous": False,
+        "continuous_state": {},
     }
     base["market"] = dict(base["business"].get("market") or {})
     base["warnings"] = dict(base["business"].get("warnings") or {})
@@ -879,6 +881,13 @@ def _public_payload(account_id: str, record: Optional[dict],
         "last_update": record.get("updated_at") or record.get("started_at"),
         "last_event": record.get("stage") or "",
         "owner": record.get("owner_kind") or "managed",
+        "continuous": bool((record.get("frozen") or {}).get("continuous")
+                           if isinstance(record.get("frozen"), dict) else False),
+        "continuous_state": (
+            (record.get("progress") or {}).get("continuous")
+            if isinstance(record.get("progress"), dict) and
+            isinstance((record.get("progress") or {}).get("continuous"), dict)
+            else {}),
         "account_lock_busy": bool(info["lock_busy"]),
         "lease_busy": bool(info["lease_busy"]),
         "startup_expired": bool(info.get("deadline_expired")),
@@ -1210,7 +1219,7 @@ class ActiveRun:
                            "buy_allowed", "sell_allowed", "local_strategy_id",
                            "strategy_params_hash", "jimeng_strategy_id",
                            "runtime_strategy_ref", "strategy_snapshot_id",
-                           "progress", "observability"}
+                           "progress", "observability", "continuous"}
                 changed = False
                 for key, value in fields.items():
                     if key in allowed:
@@ -1480,7 +1489,8 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
               startup_timeout: float = STARTUP_TIMEOUT,
               sleep: Optional[Callable[[float], None]] = None,
               clock_obj=None,
-              astra_shadow: bool = False) -> dict:
+              astra_shadow: bool = False,
+              continuous: bool = False) -> dict:
     """创建受管运行记录并启动独立子进程；仅就绪握手后返回 running。"""
     account_id = str(getattr(cfg, "account_id", "") or "").strip()
     if not account_id:
@@ -1495,7 +1505,8 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
     clock_source = clock_obj or runtime_clock
     now = clock_source.now(SHANGHAI)
     time_str = now.strftime("%H:%M:%S")
-    if time_str >= "15:00:00":
+    continuous_requested = bool(continuous)
+    if not continuous_requested and time_str >= "15:00:00":
         raise LifecycleError("当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
     shadow_requested = bool(astra_shadow)
     if shadow_requested:
@@ -1544,6 +1555,7 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
         "simulation_authorization": current_authorization,
         "trade_date": now.strftime("%Y-%m-%d"),
         "astra_shadow": shadow_requested,
+        "continuous": continuous_requested,
     }
     token = str(getattr(cfg, "token", "") or "")
     if token and _contains_text(frozen, token):
@@ -1604,6 +1616,8 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                 auth_same = existing_auth == current_authorization
                 existing_shadow = bool(existing_frozen.get("astra_shadow"))
                 shadow_same = existing_shadow == shadow_requested
+                existing_continuous = bool(existing_frozen.get("continuous"))
+                continuous_same = existing_continuous == continuous_requested
                 source_ok = True
                 source_mismatch = False
                 source_unverified = False
@@ -1653,13 +1667,25 @@ def start_run(cfg, *, poll_seconds: int = 60, workspace: str | None = None,
                             source_unverified = True
                             source_reason = verify_reason or "snapshot_unverifiable"
                 if (not same_strategy or not config_same or not source_ok
-                        or not auth_same or not shadow_same):
+                        or not auth_same or not shadow_same
+                        or not continuous_same):
                     payload["ok"] = False
                     payload["ready"] = False
                     payload["shadow_mismatch"] = not shadow_same
+                    payload["continuous_mismatch"] = not continuous_same
+                    payload["existing_continuous"] = existing_continuous
+                    payload["requested_continuous"] = continuous_requested
                     payload["existing_astra_shadow"] = existing_shadow
                     payload["requested_astra_shadow"] = shadow_requested
                     payload["existing_run"] = str(record.get("run_id") or "")
+                    if not continuous_same:
+                        payload["error_code"] = "continuous_mismatch"
+                        payload["message"] = (
+                            "同账户已有运行实例的连续运行开关不一致（"
+                            f"existing={existing_continuous}, "
+                            f"requested={continuous_requested}），拒绝替换/新开进程")
+                        payload["error"] = payload["message"]
+                        return payload
                     if not shadow_same:
                         payload["error_code"] = "shadow_mismatch"
                         payload["astra_shadow"] = {
@@ -2332,7 +2358,8 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
                      strategy_params: Mapping[str, Any] | None = None,
                      secret_token: str = "",
                      account_config: Any = None,
-                     astra_shadow: bool = False) -> ActiveRun:
+                     astra_shadow: bool = False,
+                     continuous: bool = False) -> ActiveRun:
     """为常驻前台 run 创建生命周期记录（在已持有账户交易锁后调用）。
 
     绝不覆盖活跃 managed 预留/停止控制损坏记录；新运行持有专属租约。
@@ -2431,6 +2458,7 @@ def begin_foreground(account_id: str, *, poll_seconds: int,
                         simulation_authorization_identity(account_config)),
                     "trade_date": trade_date,
                     "astra_shadow": bool(astra_shadow),
+                    "continuous": bool(continuous),
                 },
             }
             record["progress"] = _initial_progress(

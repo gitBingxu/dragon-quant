@@ -720,6 +720,76 @@ def save_day_prep(account_id: str, trade_date: str, identity: str,
             conn.close()
 
 
+def get_continuous_day(account_id: str, trade_date: str) -> Optional[dict]:
+    """读取跨日连续运行账本单日记录（缺失返回 None）。"""
+    with _lock:
+        conn = _connect()
+        try:
+            _ensure_schema(conn)
+            row = conn.execute(
+                "SELECT account_id, trade_date, status, run_id, started_at, "
+                "finished_at, reconciliation_ok, final_equity, detail_json "
+                "FROM sim_trade_continuous_days "
+                "WHERE account_id = ? AND trade_date = ?",
+                (str(account_id or ""), str(trade_date))).fetchone()
+        finally:
+            conn.close()
+    if not row:
+        return None
+    return {
+        "account_id": row[0], "trade_date": row[1], "status": row[2],
+        "run_id": row[3], "started_at": row[4], "finished_at": row[5],
+        "reconciliation_ok": (None if row[6] is None else bool(row[6])),
+        "final_equity": row[7],
+        "detail": _json_or_none(row[8]),
+    }
+
+
+def upsert_continuous_day(account_id: str, trade_date: str, status: str, *,
+                          run_id: str = "", started_at: Optional[str] = None,
+                          finished_at: Optional[str] = None,
+                          reconciliation_ok: Optional[bool] = None,
+                          final_equity: Optional[float] = None,
+                          detail: Optional[dict] = None) -> None:
+    """跨日连续运行账本幂等写入/更新（PRIMARY KEY(account_id, trade_date)）。"""
+    with _lock:
+        conn = _connect()
+        try:
+            _ensure_schema(conn)
+            conn.execute(
+                "INSERT INTO sim_trade_continuous_days("
+                "account_id, trade_date, status, run_id, started_at, "
+                "finished_at, reconciliation_ok, final_equity, detail_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(account_id, trade_date) DO UPDATE SET "
+                "status = excluded.status, "
+                "run_id = CASE WHEN excluded.run_id != '' "
+                "THEN excluded.run_id ELSE sim_trade_continuous_days.run_id END, "
+                "started_at = COALESCE(sim_trade_continuous_days.started_at, "
+                "excluded.started_at), "
+                "finished_at = CASE WHEN excluded.status = 'running' "
+                "THEN NULL ELSE COALESCE(excluded.finished_at, "
+                "sim_trade_continuous_days.finished_at) END, "
+                "reconciliation_ok = COALESCE(excluded.reconciliation_ok, "
+                "sim_trade_continuous_days.reconciliation_ok), "
+                "final_equity = COALESCE(excluded.final_equity, "
+                "sim_trade_continuous_days.final_equity), "
+                "detail_json = COALESCE(excluded.detail_json, "
+                "sim_trade_continuous_days.detail_json)",
+                (str(account_id or ""), str(trade_date), str(status),
+                 str(run_id or ""), started_at, finished_at,
+                 (None if reconciliation_ok is None else
+                  (1 if reconciliation_ok else 0)), final_equity,
+                 (None if detail is None else json.dumps(
+                     detail, ensure_ascii=False, default=str))))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
 def get_day_prep(account_id: str, trade_date: str,
                  identity: str) -> Optional[dict]:
     conn = _connect()

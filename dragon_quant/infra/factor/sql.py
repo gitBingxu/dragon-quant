@@ -220,6 +220,51 @@ def get_day_values(trade_date: str, *, names: Optional[Iterable[str]] = None,
     ]
 
 
+def get_day_rows(trade_date: str, *, names: Optional[Iterable[str]] = None,
+                 versions: Optional[dict] = None, codes: Optional[Iterable[str]] = None,
+                 db_path=None) -> list[dict]:
+    """按冻结版本读取某日因子行（含 source_meta_json，供证据来源校验）。"""
+    pairs = [(str(n), str(v)) for n, v in (versions or {}).items() if n and v]
+    if not pairs:
+        return []
+    conn = _open_read(db_path)
+    if conn is None:
+        return []
+    try:
+        assets_db._ensure_schema(conn, migrate=False)
+        sql = (
+            "SELECT trade_date, code, factor_name, factor_version, value, "
+            "available_at, source, source_scan_id, source_meta_json "
+            "FROM factor_values WHERE trade_date = ?"
+        )
+        params: list = [trade_date]
+        if names:
+            wanted = [str(n) for n in names if n]
+            if wanted:
+                sql += " AND factor_name IN (" + ",".join("?" * len(wanted)) + ")"
+                params.extend(wanted)
+        if codes:
+            wanted_codes = [str(c) for c in codes if c]
+            if wanted_codes:
+                sql += " AND code IN (" + ",".join("?" * len(wanted_codes)) + ")"
+                params.extend(wanted_codes)
+        sql += " AND (" + " OR ".join(
+            "(factor_name = ? AND factor_version = ?)" for _ in pairs) + ")"
+        for name, ver in pairs:
+            params.extend([name, ver])
+        sql += " ORDER BY code, factor_name, factor_version"
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+    return [
+        {"trade_date": r[0], "code": r[1], "factor_name": r[2],
+         "factor_version": r[3], "value": r[4], "available_at": r[5],
+         "source": r[6], "source_scan_id": r[7],
+         "source_meta_json": r[8]}
+        for r in rows
+    ]
+
+
 def get_series(name: str, codes: Optional[Iterable[str]], date_from: str, date_to: str, *,
                version: Optional[str] = None, db_path=None) -> list[dict]:
     """单因子时序（按 code + 日期区间）；``codes=None`` 表示全部 code。"""

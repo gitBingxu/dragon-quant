@@ -370,6 +370,8 @@ def _load_prep_source(trade_date: str, cache: dict) -> dict:
             "candidates_by_code": {}, "codes": (), "as_of": None,
             # M6：review 因子族的只读子块（缺失一律 None，由 compute fail-closed）。
             "review": None, "review_candidates": None, "feedback": None,
+            # 证据因子族：snapshot 自身 trade_date（用于日期不符 fail-closed）。
+            "payload_trade_date": None,
         }
 
     try:
@@ -417,6 +419,8 @@ def _load_prep_source(trade_date: str, cache: dict) -> dict:
         "review": snapshot.get("review"),
         "review_candidates": snapshot.get("review_candidates"),
         "feedback": snapshot.get("feedback"),
+        # 只增键，不改既有字段/行为；证据因子族据此校验日期一致。
+        "payload_trade_date": snapshot.get("trade_date"),
     }
     cache[key] = result
     return result
@@ -433,7 +437,7 @@ def _load_auction_source(trade_date: str, cache: dict) -> dict:
             "status": "missing_source", "reason": reason,
             "snapshot_date": trade_date, "snapshot_version": None,
             "snapshot_created_at": None, "rows_by_code": {}, "codes": (),
-            "corrupt_rows": [], "as_of": None,
+            "corrupt_rows": [], "duplicate_codes": [], "as_of": None,
         }
 
     try:
@@ -461,6 +465,12 @@ def _load_auction_source(trade_date: str, cache: dict) -> dict:
         cache[key] = result
         return result
 
+    code_counts: dict[str, int] = {}
+    for row in usable:
+        code = str(row["code"])
+        code_counts[code] = code_counts.get(code, 0) + 1
+    duplicate_codes = sorted(code for code, count in code_counts.items()
+                             if count > 1)
     rows_by_code = {str(row["code"]): row for row in usable}
     created = [str(row["created_at"]) for row in usable if row.get("created_at")]
     versions = [str(row["version"]) for row in usable if row.get("version")]
@@ -472,6 +482,7 @@ def _load_auction_source(trade_date: str, cache: dict) -> dict:
         "rows_by_code": rows_by_code,
         "codes": tuple(sorted(rows_by_code)),
         "corrupt_rows": corrupt,
+        "duplicate_codes": duplicate_codes,
         "as_of": None,
     }
     cache[key] = result
@@ -946,6 +957,7 @@ def build_date(trade_date: str, *, names: Optional[Iterable[str]] = None,
                             "rows_by_code": {},
                             "codes": (),
                             "corrupt_rows": [],
+                            "duplicate_codes": [],
                             "as_of": None,
                         }
                     }

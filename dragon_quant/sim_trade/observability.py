@@ -218,6 +218,9 @@ _ID_STR_KEYS = {
     "status_source", "owner_kind", "outcome", "action", "status_before",
     "status_after", "source", "data_quality", "state", "fill_date",
     "applied_date", "started_at", "last_error_at",
+    "current_day", "next_wake_at", "last_day_status", "trade_date",
+    "calendar_status", "next_trade_date", "wake_at", "continuous_phase",
+    "run_id",
     "pool_source", "data_state", "prep_snapshot_date",
     "prep_unavailable_reason", "prep_version", "market_state",
     "budget_status", "budget_source", "fallback_reason",
@@ -472,6 +475,8 @@ _DATA_KEYS = {
     "auction_mode", "auction_optional", "auction_collection_status",
     "auction_collection_reason", "gate_state", "auction_ranking_enabled",
     "auction_veto_enabled", "factor_ranking_enabled",
+    "continuous", "days_completed", "current_day", "next_wake_at",
+    "last_day_status", "trade_date", "next_trade_date",
 }
 _STR_KEYS = set(_FREE_TEXT_KEYS) | set(_ID_STR_KEYS)
 _INT_KEYS = {
@@ -484,7 +489,7 @@ _INT_KEYS = {
     "dropped_cycle_budget", "serialize_failed", "rotation_failed",
     "dropped_close", "dropped_fields", "retention_failed",
     "review_candidates_count", "review_eligible_count", "effective_count",
-    "excluded_count",
+    "excluded_count", "days_completed",
 }
 _NUMBER_KEYS = {"market_score", "market_budget_pct"}
 _BOOL_KEYS = {
@@ -495,7 +500,7 @@ _BOOL_KEYS = {
     "block_new_buys", "truncated", "retryable", "permanent", "permissions_stale",
     "healthy", "legacy_record", "filled", "pool_empty", "filter_enabled",
     "auction_optional", "auction_ranking_enabled", "auction_veto_enabled",
-    "factor_ranking_enabled",
+    "factor_ranking_enabled", "continuous",
 }
 _LIST_STR_KEYS = {"codes", "degraded", "diagnostics"}
 _NESTED_DICT_KEYS = {

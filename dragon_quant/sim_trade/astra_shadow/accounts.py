@@ -1527,6 +1527,10 @@ class ShadowAccountRunner:
         runtime.reset_frame(day=day)
         runtime.fallback_a = bool(fallback_a)
         runtime.calendar_days = list(info.get("calendar_days") or [])
+        # 基础 A 运行时证据严格 T-1 使用同一帧权威交易日历（缺失则清空，不沿用旧日）。
+        base_setter = getattr(self.base_runtime, "set_trading_calendar", None)
+        if callable(base_setter):
+            base_setter(list(info.get("calendar_days") or []))
         state_before = copy.deepcopy(state)
         event = MarketEvent(timestamp=as_of_ms, phase=phase, rows=rows,
                             candidates=candidates_for_engine,

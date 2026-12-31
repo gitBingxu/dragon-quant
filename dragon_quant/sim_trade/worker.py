@@ -288,14 +288,17 @@ def execute(*, env: Mapping[str, str] | None = None,
             return 1
 
         now = (clock_obj or runtime_clock).now(SHANGHAI)
+        continuous_requested = bool(frozen.get("continuous"))
         frozen_day = str(frozen.get("trade_date") or "")
-        if frozen_day and now.strftime("%Y-%m-%d") != frozen_day:
+        if (not continuous_requested and frozen_day
+                and now.strftime("%Y-%m-%d") != frozen_day):
             message = "启动日期已变化，拒绝沿用旧启动记录；请重新 start"
             finish_failed("date_changed", message)
             emit_start_failed("date_changed", message)
             safe_error(message)
             return 1
-        if now.strftime("%H:%M:%S") >= "15:00:00":
+        if (not continuous_requested
+                and now.strftime("%H:%M:%S") >= "15:00:00"):
             message = "当前已收盘（15:00 后不允许启动新模拟交易）"
             finish_failed("market_closed", message)
             emit_start_failed("market_closed", message)
@@ -371,7 +374,8 @@ def execute(*, env: Mapping[str, str] | None = None,
                 out=safe_emit, clock_obj=clock_obj, max_iterations=max_iterations,
                 data=data, prep_fn=prep_fn, broker_factory=broker_factory,
                 lifecycle=session, account_config=cfg, observer=observer,
-                astra_shadow=bool(frozen.get("astra_shadow")))
+                astra_shadow=bool(frozen.get("astra_shadow")),
+                continuous=continuous_requested)
         except Exception as exc:  # noqa: BLE001
             message = lifecycle.redact_text(
                 f"{type(exc).__name__}: {exc}", secrets_values)

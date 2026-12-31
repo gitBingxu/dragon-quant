@@ -131,3 +131,12 @@ python -m dragon_quant factor fin status
 ## 2026-12-25 增量修正 B1（purge 失效事务与竞价协调）
 
 - `assets purge-derived --apply` 持 `derived_guard` 独占；`auction` 采集/重算整轮持同一守护共享、`prep`/factor 写共享，形成共享-独占互斥。删除 `prep_snapshots` 与按请求 prep 日期失效关联 `auction_runs` 在同一 SQLite 事务内完成：任何回滚两者均不变，旧库无 `auction_runs` 兼容，非依赖批次与 `auction_assets`/`auction_snapshots`/历史行不动。只读 `plan_purge`/dry-run 仍无锁零副作用；不按日期逐个占句柄、不在 SQL 事务内等文件锁。
+
+## 2026-12-31 Astra 证据因子与历史增量准备（ASTRA-F01）
+
+- 新增 7 个默认关闭（`default_enabled=False`、`owner="factors"`、`pit_rule=derived`）证据因子：`prep_evidence_eligible/role/grade/position_pct/snapshot_written_at_ms`（source=prep，不经 `review.config_hash` 门禁，保留 v1 历史快照原始证据）与 `auction_evidence_level/written_at_ms`（source=auction，v2/无 error/unverified False/非明细缺失/`data_quality.status=="ok"`/日期==T；strength 非法类型拒绝）。`*_written_at_ms` 为源写入时刻 epoch 毫秒，供策略执行晚写守卫；因子 `available_at` 仍为 derived phase 时点。注册表内置因子 65 个（scan 7 + prep 28 + auction 19 + fin 6 + vpa 5）。`assets purge-derived` TARGET 随 prep source 自动纳入新增 5 个。
+- 新增 `infra/factor/evidence.py`：`check_evidence_versions`（冻结 `evidence_factors` 每名必须有冻结版本且当前注册表版本相等，否则 `version_not_frozen`/`version_mismatch`/`unknown_factor`/`unsupported_source` 显式失败，不回落 latest）、`evidence_build_plan`（auction→T、prep→严格 T-1）、`ensure_evidence_factors`（仅按已有源快照日期增量构建缺失冻结版本证据因子，幂等，返回 built/skipped/unbuilt_after 与版本复核）。`factor build --evidence-strategy <id> --from/--to|--date [--workspace]` 为显式增量入口（与 `--only/--all` 互斥）；只读查询入口不触发构建。
+- 历史回测写入口（`review-account` 全量与增量续算）在运行前对非空 `evidence_factors` 显式调用同一增量准备并校验版本，失败明确报 `evidence_factor_prepare_failed`（不静默忽略未构建证据）；只读检查/查询与冻结只读路径保持零构建副作用。
+- `review-account` 普通 CLI/Web 历史回测与隔离回放使用同一冻结 `factor_versions`；回放前已在隔离 `DQ_DATA_DIR` 复制冻结输入并逐日补建证据因子，未写正式库。
+
+- **2026-12-31 增量返修（F4）**：`ensure_evidence_factors` 不再以 `ok=true` 掩盖 `unbuilt_after`：对构建后无行的源日期调用 `_source_no_valid_reason` 核实——确实无可用源（如 2026-10-27 竞价仅 v1/未验证行；prep 缺快照/无 review 行/重复/写入时刻非法/空 candidates）写入 `no_valid_evidence`（含日期/来源/具体计数原因，不造数、不返回成功 `unbuilt_after`）；若源存在可用数据却实际无因子行（未建/异常）则 `ok=false`、`reason=evidence_unbuilt:<date>`、`unbuilt_after=[...]`。`review-account` 写入口失败抛 `evidence_factor_prepare_failed`，合法 `no_valid_evidence` 通过 `evidence_prepare` 暴露于结果/CLI JSON 并可读告警（不静默）。

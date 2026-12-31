@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import math
 from datetime import datetime
 from typing import Optional
@@ -32,7 +33,8 @@ from dragon_quant.review_account.strategy.execution import (
 from dragon_quant.review_account.strategy.priority import rank_key
 from dragon_quant.review_account.strategy.risk import risk_governor
 from dragon_quant.review_account.strategy.runtime import (
-    StrategyRuntimeError, build_legacy_builtin_runtime, ref_identity,
+    EvidenceFactorError, StrategyRuntimeError, build_legacy_builtin_runtime,
+    ref_identity,
 )
 from dragon_quant.workspace.factors import _parse_available_at
 
@@ -323,6 +325,12 @@ def _evaluate_buy_candidate(cand: dict, row: dict, cfg: StrategyConfig,
     except BuyRejected as exc:
         detail["reason_code"], detail["reason_text"] = _reason_from_rejection(exc)
         return detail
+    except EvidenceFactorError as exc:
+        detail["reason_code"] = "evidence_factor_error"
+        detail["reason_text"] = str(exc)
+        detail["error"] = True
+        detail["evidence_error"] = True
+        return detail
     except StrategyRuntimeError as exc:
         detail["reason_code"] = "strategy_runtime_error"
         detail["reason_text"] = str(exc)
@@ -406,6 +414,17 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
     details: list[dict] = []
     intents: list[dict] = []
     quote_evidence = _empty_quote_evidence()
+    # 注入权威交易日历（证据严格 T-1）；context 未带时回退到本次行情 data.calendar。
+    calendar_setter = getattr(runtime, "set_trading_calendar", None)
+    if callable(calendar_setter):
+        calendar = context.get("calendar")
+        if not isinstance(calendar, (list, tuple)) or not calendar:
+            try:
+                calendar = data.calendar(day)
+            except Exception:  # noqa: BLE001
+                calendar = None
+        if isinstance(calendar, (list, tuple)) and calendar:
+            calendar_setter(list(calendar))
     if has_sell_intent:
         quote_evidence["skipped_reason"] = "sell_priority"
         return {"intents": [], "details": [], "degraded": degraded,
@@ -484,6 +503,8 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
         plan_only or remaining_quota > 0) else 0
     blocked_codes = set(blocked_codes or ())
     qualified: list[dict] = []
+    evidence_blocked = False
+    evidence_error_text = ""
     for cand in candidates:
         code = cand.get("code", "")
         if not code:
@@ -605,6 +626,15 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
             intraday_bars=intraday)
         detail["observed_at"] = observed_at
         details.append(detail)
+        if detail.get("evidence_error"):
+            # 证据读取/版本/reader 基础设施故障：整批不下任何买单（可下轮重试），
+            # 卖出/对账在调用方独立执行。
+            evidence_blocked = True
+            evidence_error_text = str(detail.get("reason_text") or
+                                      "evidence_factor_error")
+            degraded.append(
+                f"evidence_factor_error:{code}:{evidence_error_text}")
+            break
         if not detail.get("passed"):
             continue
         signal = detail["signal"] or {}
@@ -624,6 +654,16 @@ def live_buy_intents(day: str, now_ms: int, cfg: StrategyConfig,
             "position_pct": position_pct, "strategy_ref": strategy_ref,
             "strategy_id": strategy_id,
         })
+    if evidence_blocked:
+        quote_evidence["skipped_reason"] = "evidence_factor_error"
+        return {
+            "intents": [], "details": details, "degraded": degraded,
+            "fired_gate": list(fired_gates),
+            "skipped_reason": "evidence_factor_error",
+            "evidence_blocked": True,
+            "evidence_error": evidence_error_text,
+            "quote_evidence": quote_evidence,
+        }
     # 先对所有策略通过的信号作共享排序；选出最优后才做实时资金/数量检查，
     # 最优不足一手时本轮不补买次优标的。
     qualified.sort(key=lambda item: rank_key(
@@ -1161,6 +1201,310 @@ def verify_factor_evidence(day: str, factor) -> dict:
 AUCTION_OPTIONAL_REQUIREMENT = "auction_optional"
 
 
+def _strict_prev_trade_day(day: str, services) -> Optional[str]:
+    """严格 T-1 交易日（与 market.prep_snapshot_for 同源）；日历不可用返回 None。"""
+    try:
+        from dragon_quant.review_account.market import candidate_dates
+        from dragon_quant.review_account.auction.collect import _trade_calendar
+
+        cal = list(_trade_calendar(services) or [])
+        dates = candidate_dates(cal, day, 1)
+        return dates[-1] if dates else None
+    except Exception:  # noqa: BLE001 - 日历失败 → 证据基础设施失败
+        return None
+
+
+def _current_source_meta(date: str, source: str) -> Optional[dict]:
+    """读取当前源快照的版本/写入时刻（供证据因子来源绑定校验）。"""
+    from dragon_quant.infra.assets import db as assets_db
+
+    if source == "prep":
+        try:
+            snap, meta = assets_db.get_prep_snapshot(
+                date, source="v2", with_meta=True)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(snap, dict):
+            return None
+        return {
+            "snapshot_created_at": (meta or {}).get("created_at"),
+            "snapshot_version": snap.get("version"),
+            "payload_trade_date": snap.get("trade_date"),
+        }
+    if source == "auction":
+        try:
+            rows = assets_db.list_auction_snapshots(
+                date, source="v2", with_meta=True)
+        except Exception:  # noqa: BLE001
+            return None
+        rows = [row for row in (rows or []) if isinstance(row, dict)]
+        usable = [row for row in rows
+                  if row.get("code") and "error" not in row]
+        if not usable:
+            return None
+        created = [str(row["created_at"]) for row in usable
+                   if row.get("created_at")]
+        versions = [str(row["version"]) for row in usable
+                    if row.get("version")]
+        return {
+            "snapshot_created_at": max(created) if created else None,
+            "snapshot_version": versions[0] if versions else "1",
+        }
+    return None
+
+
+def _evidence_failure(reason: str, *, retryable: bool = True) -> dict:
+    return {
+        "required": True, "ok": False, "reason": str(reason),
+        "degraded": False, "retryable": bool(retryable),
+        "strict_prev": None,
+    }
+
+
+def verify_evidence_factors(day: str, evidence, *, wait: bool = False) -> dict:
+    """二次校验证据因子：冻结版本、行仍在、来源 meta、竞价批次仍有效。"""
+    if not isinstance(evidence, dict):
+        return {"ok": False, "reason": "evidence_missing", "retryable": True}
+    if not evidence.get("required"):
+        return {"ok": True, "reason": ""}
+    if evidence.get("ok") is not True:
+        return {"ok": False,
+                "reason": str(evidence.get("reason") or "evidence_not_ok"),
+                "retryable": bool(evidence.get("retryable", True))}
+
+    def _fail(reason: str, *, retryable: bool = True) -> dict:
+        return {"ok": False, "reason": reason, "retryable": retryable}
+
+    versions = evidence.get("versions") or {}
+    sources = evidence.get("sources") or {}
+    names_by_date = evidence.get("names_by_date") or {}
+    builds = evidence.get("builds") or {}
+    if not isinstance(names_by_date, dict) or not names_by_date:
+        return _fail("evidence_build_plan_missing")
+    for date, names in sorted(names_by_date.items()):
+        build = (builds or {}).get(date) or {}
+        entries = build.get("factors") if isinstance(build, dict) else None
+        if not isinstance(entries, dict):
+            return _fail(f"evidence_build_report_missing:{date}")
+        source_meta_cache: dict[str, Optional[dict]] = {}
+        for name in names or ():
+            entry = entries.get(name) or {}
+            frozen = versions.get(name)
+            source = sources.get(name)
+            if not isinstance(frozen, str) or not frozen:
+                return _fail(f"version_not_frozen:{name}", retryable=False)
+            if entry.get("version") != frozen:
+                return _fail(f"version_mismatch:{name}", retryable=False)
+            status = entry.get("status")
+            if status == "error":
+                return _fail(f"factor_error:{name}@{date}")
+            try:
+                expected_rows = int(entry.get("rows") or 0)
+            except (TypeError, ValueError):
+                return _fail(f"factor_build_rows_invalid:{name}@{date}")
+            try:
+                rows = factor_store.get_day_rows(
+                    date, names=[name], versions={name: frozen})
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"factor_values_read_error:{type(exc).__name__}:{exc}")
+            rows = [row for row in rows
+                    if row.get("factor_name") == name
+                    and row.get("factor_version") == frozen]
+            if len(rows) < expected_rows:
+                return _fail(
+                    f"factor_values_missing:{name}@{date}="
+                    f"{len(rows)}/{expected_rows}")
+            if status != "ok" and rows:
+                return _fail(f"evidence_stale_rows:{name}@{date}")
+            if source not in source_meta_cache:
+                source_meta_cache[source] = _current_source_meta(
+                    date, str(source or ""))
+            current = source_meta_cache[source]
+            if current is None:
+                if rows:
+                    return _fail(
+                        f"evidence_source_missing:{name}@{date}")
+                continue
+            for row in rows:
+                try:
+                    meta = json.loads(row.get("source_meta_json") or "{}")
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    return _fail(f"evidence_source_meta_invalid:{name}@{date}")
+                if not isinstance(meta, dict):
+                    return _fail(f"evidence_source_meta_invalid:{name}@{date}")
+                if meta.get("snapshot_created_at") != current.get(
+                        "snapshot_created_at"):
+                    return _fail(
+                        f"evidence_source_changed:{name}@{date}:snapshot_created_at")
+                if meta.get("snapshot_version") != current.get(
+                        "snapshot_version"):
+                    return _fail(
+                        f"evidence_source_changed:{name}@{date}:snapshot_version")
+                if (source == "prep" and meta.get("payload_trade_date")
+                        not in (None, current.get("payload_trade_date"))):
+                    return _fail(
+                        f"evidence_source_changed:{name}@{date}:payload_trade_date")
+    # 竞价批次在构建期间可能被 --force 替代/失效：再次严格核验。
+    batch = {"batch_id": evidence.get("batch_id"),
+             "request_key": evidence.get("request_key")}
+    if not batch.get("batch_id"):
+        return _fail("auction_evidence_missing")
+    checked = verify_auction_evidence(
+        day, batch, request_key=evidence.get("request_key"), wait=wait)
+    if not checked.get("ok"):
+        return _fail("auction_" + str(checked.get("reason") or "evidence_invalid"))
+    return {"ok": True, "reason": ""}
+
+
+def _build_evidence_factors(day: str, *, names: list[str], versions: dict,
+                            services, workspace_config, cancel=None,
+                            batch_id: Optional[str] = None,
+                            request_key: Optional[str] = None,
+                            pool_nonempty: bool = False) -> dict:
+    """09:25 后定向增量构建证据因子（仅声明名称；auction@T + prep@严格 T-1）。"""
+    from dragon_quant.infra.factor import evidence as evidence_mod
+    from dragon_quant.infra.factor import registry as freg
+    from dragon_quant.infra.factor import service as fservice
+
+    evidence: dict = {
+        "required": True, "ok": False, "reason": "",
+        "retryable": True, "degraded": False,
+        "names": list(names), "versions": dict(versions),
+        "expected_versions": {}, "sources": {},
+        "dates": [], "names_by_date": {}, "builds": {},
+        "produced_by": {}, "batch_id": batch_id,
+        "request_key": request_key, "strict_prev": None,
+        "build_ids": [],
+    }
+    try:
+        specs = list(freg.FACTOR_SPECS)
+        builtin_names = {spec.name for spec in specs}
+        # 证据因子默认全部为内建因子；只有声明了非内建证据因子时才加载 workspace
+        # 注册表（避免常规路径在父进程导入用户因子代码）。
+        if (workspace_config is not None
+                and any(name not in builtin_names for name in names)):
+            from dragon_quant.workspace.factors import combined_specs
+            specs = combined_specs(workspace_config)
+    except Exception as exc:  # noqa: BLE001
+        evidence["reason"] = f"workspace_factor_load:{type(exc).__name__}: {exc}"
+        return evidence
+    source_map = {spec.name: spec.source for spec in specs}
+    evidence["sources"] = {name: source_map.get(name) for name in names}
+    checked = evidence_mod.check_evidence_versions(
+        {"evidence_factors": names, "factor_versions": versions}, specs=specs)
+    evidence["expected_versions"] = checked.get("expected_versions") or {}
+    evidence["versions"] = dict(checked.get("versions") or {})
+    if not checked.get("ok"):
+        evidence["reason"] = str(checked.get("reason") or "version_invalid")
+        evidence["retryable"] = False
+        return evidence
+
+    def _cancelled() -> bool:
+        if cancel is None:
+            return False
+        checker = getattr(cancel, "is_set", None)
+        if callable(checker):
+            return bool(checker())
+        return bool(cancel() if callable(cancel) else cancel)
+
+    strict_prev = _strict_prev_trade_day(day, services)
+    evidence["strict_prev"] = strict_prev
+    if strict_prev is None:
+        evidence["reason"] = "strict_prev_calendar_unavailable"
+        return evidence
+    plan = evidence_mod.evidence_build_plan(
+        {"evidence_factors": names, "factor_versions": evidence["versions"]},
+        day, strict_prev=strict_prev, specs=specs)
+    if not plan.get("ok"):
+        evidence["reason"] = str(plan.get("reason") or "evidence_build_plan_invalid")
+        return evidence
+    names_by_date = plan.get("names_by_date") or {}
+    evidence["names_by_date"] = names_by_date
+    evidence["dates"] = sorted(names_by_date)
+    builds: dict = {}
+    evidence["builds"] = builds
+    all_build_ids = []
+    for date, date_names in sorted(names_by_date.items()):
+        if _cancelled():
+            evidence["reason"] = "cancelled"
+            return evidence
+        try:
+            build = fservice.build(
+                date=date, only=list(date_names), services=services, specs=specs)
+        except Exception as exc:  # noqa: BLE001
+            evidence["reason"] = (
+                f"evidence_build_error:{date}:{type(exc).__name__}: {exc}")
+            return evidence
+        report = (build.get("reports") or [{}])[0]
+        raw_factors = report.get("factors") or {}
+        factors = {}
+        for name in date_names:
+            entry = raw_factors.get(name) or {}
+            factors[name] = {
+                "status": entry.get("status"),
+                "rows": int(entry.get("rows") or 0),
+                "version": entry.get("version"),
+                "reason": entry.get("reason"),
+                "build_id": report.get("build_id"),
+            }
+        builds[date] = {
+            "ok": bool(build.get("ok")),
+            "build_ids": list(build.get("build_ids") or []),
+            "factors": factors,
+        }
+        all_build_ids.extend(build.get("build_ids") or [])
+        if not build.get("ok"):
+            evidence["reason"] = "evidence_build_failed"
+            return evidence
+        for name, entry in factors.items():
+            if entry.get("status") == "error":
+                evidence["reason"] = (
+                    f"evidence_factor_error:{name}:{entry.get('reason')}")
+                return evidence
+            source = evidence["sources"].get(name)
+            if source == "auction" and entry.get("status") == "missing_source":
+                evidence["reason"] = (
+                    f"auction_evidence_source_missing:{name}@{date}")
+                return evidence
+    if _cancelled():
+        evidence["reason"] = "cancelled"
+        return evidence
+    evidence["build_ids"] = all_build_ids
+    produced: dict[str, int] = {}
+    source_has_rows: dict[str, bool] = {}
+    for date, build in builds.items():
+        for name, entry in (build.get("factors") or {}).items():
+            source = evidence["sources"].get(name)
+            if entry.get("status") == "ok" and int(entry.get("rows") or 0) > 0:
+                produced[name] = produced.get(name, 0) + int(entry.get("rows") or 0)
+                # 写入时刻因子仅作 metadata，不能单独证明该来源证据批次有效；
+                # 需至少一个语义证据因子有行才算来源整批有效（F3）。
+                if not str(name).endswith("_written_at_ms"):
+                    source_has_rows[str(source)] = True
+            elif entry.get("status") in ("missing_source", "empty"):
+                evidence["degraded"] = True
+    # 非空候选池下：任一必需来源（prep/auction）整批无任何有效行 → 判失败禁新买，
+    # 绝不按单票缺失放行（F3）。仅来源整批有效时，单票无行才走旧预算退化。
+    if pool_nonempty:
+        for source in ("prep", "auction"):
+            source_names = [name for name in names
+                            if evidence["sources"].get(name) == source]
+            if source_names and not source_has_rows.get(source):
+                evidence["produced_by"] = produced
+                evidence["ok"] = False
+                evidence["reason"] = f"{source}_evidence_batch_empty"
+                evidence["retryable"] = True
+                return evidence
+    evidence["produced_by"] = produced
+    evidence["ok"] = True
+    verified = verify_evidence_factors(day, evidence, wait=True)
+    if not verified.get("ok"):
+        evidence["ok"] = False
+        evidence["reason"] = str(verified.get("reason") or "evidence_verify_failed")
+        evidence["retryable"] = bool(verified.get("retryable", True))
+    return evidence
+
+
 def _normalize_data_requirements(value) -> list[str]:
     """规范化策略 data_requirements 声明（仅保留非空字符串）。"""
     if not isinstance(value, (list, tuple, set)):
@@ -1175,7 +1519,8 @@ def _normalize_data_requirements(value) -> list[str]:
 def prepare_live_inputs(day: str, *, services=None,
                         workspace_config=None, cancel=None,
                         cfg=None, auction_enabled=None,
-                        factor_enabled=None, data_requirements=None) -> dict:
+                        factor_enabled=None, data_requirements=None,
+                        evidence_factors=None, factor_versions=None) -> dict:
     """实时前置公共入口：绑定协作取消上下文后调用实现（等待锁可中断）。"""
     from dragon_quant.infra.storage.resource_locks import cancellation_scope
 
@@ -1184,14 +1529,18 @@ def prepare_live_inputs(day: str, *, services=None,
             day, services=services, workspace_config=workspace_config,
             cancel=cancel, cfg=cfg, auction_enabled=auction_enabled,
             factor_enabled=factor_enabled,
-            data_requirements=data_requirements)
+            data_requirements=data_requirements,
+            evidence_factors=evidence_factors,
+            factor_versions=factor_versions)
 
 
 def _prepare_live_inputs_body(day: str, *, services=None,
                               workspace_config=None, cancel=None,
                               cfg=None, auction_enabled=None,
                               factor_enabled=None,
-                              data_requirements=None) -> dict:
+                              data_requirements=None,
+                              evidence_factors=None,
+                              factor_versions=None) -> dict:
     """实时前置：mandatory 竞价/因子增强与策略按需竞价采集分离。
 
     默认无 ``cfg`` 时保持旧行为（两项都必需）；传入 ``cfg`` 后按
@@ -1207,6 +1556,14 @@ def _prepare_live_inputs_body(day: str, *, services=None,
     """
     requirements = _normalize_data_requirements(data_requirements)
     declared_optional = AUCTION_OPTIONAL_REQUIREMENT in requirements
+    evidence_names: list[str] = []
+    for item in evidence_factors or ():
+        if isinstance(item, str) and item and item not in evidence_names:
+            evidence_names.append(item)
+    evidence_required = bool(evidence_names)
+    evidence_versions = {
+        str(k): str(v) for k, v in (factor_versions or {}).items()
+        if isinstance(k, str) and isinstance(v, str) and v}
     if auction_enabled is None:
         if cfg is None:
             need_auction = True
@@ -1221,11 +1578,13 @@ def _prepare_live_inputs_body(day: str, *, services=None,
             getattr(cfg, "factor_ranking_enabled", False))
     else:
         need_factor = bool(factor_enabled)
+    if evidence_required:
+        need_factor = True
     mandatory_auction = bool(need_auction)
     optional_auction = bool(declared_optional and not mandatory_auction)
-    collect_auction = bool(mandatory_auction or optional_auction)
+    collect_auction = bool(mandatory_auction or optional_auction or evidence_required)
     auction_mode = ("mandatory" if mandatory_auction else
-                    ("optional" if optional_auction else "off"))
+                    ("optional" if optional_auction or evidence_required else "off"))
     ranking_flag = bool(getattr(cfg, "auction_ranking_enabled", False)) \
         if cfg is not None else False
     veto_flag = bool(getattr(cfg, "auction_veto_enabled", False)) \
@@ -1249,6 +1608,16 @@ def _prepare_live_inputs_body(day: str, *, services=None,
         "auction_veto_enabled": veto_flag,
         "factor_ranking_enabled": factor_flag,
         "data_requirements": requirements,
+        "evidence_required": evidence_required,
+        "evidence": {"required": evidence_required,
+                     "ok": not evidence_required,
+                     "reason": "" if not evidence_required else "not_run",
+                     "names": list(evidence_names),
+                     "versions": dict(evidence_versions),
+                     "expected_versions": {}, "dates": [], "build_ids": [],
+                     "produced_by": {}, "builds": {},
+                     "names_by_date": {}, "sources": {},
+                     "degraded": False, "retryable": False},
         "degraded": [], "raw": {},
     }
     def _cancelled() -> bool:
@@ -1262,6 +1631,11 @@ def _prepare_live_inputs_body(day: str, *, services=None,
         result["ok"] = False
         result["buy_allowed"] = False
         result["cancelled"] = True
+        if evidence_required:
+            result["factor_ok"] = False
+            result["evidence"] = {
+                **result.get("evidence", {}), "required": True,
+                "ok": False, "reason": "cancelled", "retryable": True}
         if collect_auction:
             result["auction_collection_status"] = "cancelled"
             result["auction_collection_reason"] = str(stage)
@@ -1435,6 +1809,13 @@ def _prepare_live_inputs_body(day: str, *, services=None,
             "不构建依赖竞价的因子冒充成功")
         result["ok"] = False
         result["buy_allowed"] = False
+        if evidence_required:
+            reason_text = (result.get("auction_collection_reason")
+                           or "auction_unavailable")
+            result["evidence"] = {
+                **result.get("evidence", {}), "required": True,
+                "ok": False, "reason": "auction_" + str(reason_text),
+                "retryable": True}
         return result
     if not need_factor:
         result["factor_ok"] = True
@@ -1452,6 +1833,93 @@ def _prepare_live_inputs_body(day: str, *, services=None,
             result["ok"] = True
             result["buy_allowed"] = True
         if mandatory_auction and result["auction_ok"] and result["auction_empty"]:
+            result["degraded"].append(
+                "auction_empty: 当日无候选，不产生买入计划（明确空池，非数据损坏）")
+        return result
+
+    if evidence_required:
+        # KR2：策略声明的证据因子独立触发定向增量构建（仅证据因子，
+        # auction@T + prep@严格 T-1；不构建其他因子/不跑盘后 prep）。
+        if not result.get("auction_ok"):
+            reason_text = (result.get("auction_collection_reason")
+                           or "auction_unavailable")
+            ev = _evidence_failure("auction_" + str(reason_text),
+                                   retryable=True)
+            ev.update({
+                "names": list(evidence_names),
+                "versions": dict(evidence_versions),
+                "strict_prev": _strict_prev_trade_day(day, services),
+                "batch_id": result.get("batch_id"),
+                "request_key": result.get("request_key"),
+            })
+        else:
+            if _cancelled():
+                return _finish_cancelled("before_evidence")
+            pool_nonempty = bool(result.get("auction_ok")) and not bool(
+                result.get("auction_empty"))
+            ev = _build_evidence_factors(
+                day, names=evidence_names, versions=evidence_versions,
+                services=services, workspace_config=workspace_config,
+                cancel=cancel, batch_id=result.get("batch_id"),
+                request_key=result.get("request_key"),
+                pool_nonempty=pool_nonempty)
+            if _cancelled():
+                return _finish_cancelled("after_evidence")
+        result["evidence"] = ev
+        produced_by = ev.get("produced_by") or {}
+        result["factor"] = {
+            "ok": bool(ev.get("ok")), "evidence": True,
+            "dates": ev.get("dates") or [],
+            "build_ids": ev.get("build_ids") or [],
+            "produced": sum(produced_by.values()),
+            "produced_by": produced_by, "warnings": [],
+            "statuses": {
+                name: entry.get("status")
+                for date_build in (ev.get("builds") or {}).values()
+                for name, entry in (
+                    (date_build.get("factors") or {}).items())
+            },
+        }
+        result["factor_ok"] = bool(ev.get("ok"))
+        result["factor_empty"] = not bool(produced_by)
+        result["factor_dates"] = list(ev.get("dates") or [])
+        if ev.get("degraded"):
+            result["degraded"].append("evidence_legal_missing")
+        if not ev.get("ok"):
+            result["degraded"].append(
+                "evidence_failed: " + str(ev.get("reason") or "unknown"))
+        # 构建后再次校验竞价批次（防 --force/替代/摘要不符）
+        if collect_auction and result.get("auction_ok"):
+            try:
+                checked = verify_auction_evidence(
+                    day, {"batch_id": result.get("batch_id"),
+                          "request_key": result.get("request_key")},
+                    request_key=result.get("request_key"),
+                    wait=True, cancel=cancel)
+            except Exception as exc:  # noqa: BLE001
+                checked = {"ok": False,
+                           "reason": f"{type(exc).__name__}: {exc}"}
+            if not checked.get("ok"):
+                reason_text = str(
+                    checked.get("reason") or "auction_evidence_invalidated")
+                result["auction_ok"] = False
+                result["auction_collection_status"] = "invalidated"
+                result["auction_collection_reason"] = reason_text
+                result["degraded"].append(
+                    "auction_evidence_invalidated_during_prep: " + reason_text)
+                ev = {**result["evidence"], "required": True, "ok": False,
+                      "reason": "auction_" + reason_text,
+                      "retryable": True}
+                result["evidence"] = ev
+                result["factor"]["ok"] = False
+                result["factor_ok"] = False
+        ev_ok = (bool(result["evidence"].get("ok"))
+                 and bool(result.get("auction_ok")))
+        result["ok"] = ev_ok
+        result["buy_allowed"] = ev_ok
+        if not ev_ok:
+            result["factor_ok"] = False
+        if result.get("auction_ok") and result.get("auction_empty"):
             result["degraded"].append(
                 "auction_empty: 当日无候选，不产生买入计划（明确空池，非数据损坏）")
         return result

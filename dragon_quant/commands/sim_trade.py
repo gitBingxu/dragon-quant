@@ -280,8 +280,9 @@ def _handle_start(args, as_json: bool) -> None:
         if selection is not None:
             selection_dict = json.loads(json.dumps(
                 selection.to_dict(), ensure_ascii=False, default=str))
+        continuous = bool(getattr(args, "continuous", False))
         now = runtime_clock.now(sim_main.SHANGHAI)
-        if now.strftime("%H:%M:%S") >= "15:00:00":
+        if not continuous and now.strftime("%H:%M:%S") >= "15:00:00":
             raise ValueError(
                 "当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
         from dragon_quant.sim_trade import sidecar_setup
@@ -329,7 +330,7 @@ def _handle_start(args, as_json: bool) -> None:
                     selection_dict = json.loads(json.dumps(
                         selection.to_dict(), ensure_ascii=False, default=str))
                 now = runtime_clock.now(sim_main.SHANGHAI)
-                if now.strftime("%H:%M:%S") >= "15:00:00":
+                if not continuous and now.strftime("%H:%M:%S") >= "15:00:00":
                     raise ValueError(
                         "当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
         track = (_stdout_is_tty() and not as_json
@@ -341,7 +342,8 @@ def _handle_start(args, as_json: bool) -> None:
             cfg, poll_seconds=poll_seconds, workspace=workspace,
             strategy=strategy, strategy_params=strategy_params,
             selection=selection_dict, clock_obj=None,
-            astra_shadow=bool(getattr(args, "astra_shadow", False)))
+            astra_shadow=bool(getattr(args, "astra_shadow", False)),
+            continuous=continuous)
         ok = bool(payload.get("ok"))
         if as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
@@ -520,6 +522,16 @@ def _handle_run(args, services, as_json: bool) -> None:
         BrokerError, SimConfigError, SimTradeBusy, run_sim_trade,
     )
 
+    continuous = bool(getattr(args, "continuous", False))
+    if continuous and (bool(getattr(args, "once", False))
+                       or bool(getattr(args, "dry_run", False))):
+        message = "--continuous 不能与 --once/--dry-run 同时使用"
+        if as_json:
+            print(json.dumps({"ok": False, "error": message},
+                             ensure_ascii=False))
+        else:
+            print(message, file=sys.stderr)
+        sys.exit(2)
     try:
         if getattr(args, "token", None) is not None:
             raise ValueError(
@@ -548,7 +560,8 @@ def _handle_run(args, services, as_json: bool) -> None:
                 poll_seconds=poll_seconds,
                 astra_shadow=bool(getattr(args, "astra_shadow", False)),
                 selection=selection, strategy_params=strategy_params,
-                now=runtime_clock.now(sim_main.SHANGHAI))
+                now=runtime_clock.now(sim_main.SHANGHAI),
+                continuous=continuous)
             preflight = sidecar_setup.preflight_sidecar_setup(
                 cfg_pre, action="run",
                 assume_yes=bool(getattr(args, "yes", False)),
@@ -580,6 +593,7 @@ def _handle_run(args, services, as_json: bool) -> None:
             cli_overrides=overrides,
             as_json=as_json,
             astra_shadow=bool(getattr(args, "astra_shadow", False)),
+            continuous=continuous,
         )
         if isinstance(payload, dict) and payload.get("ok") is False:
             if not as_json:

@@ -439,6 +439,21 @@ CREATE TABLE IF NOT EXISTS sim_trade_day_prep (
     PRIMARY KEY (account_id, trade_date, identity)
 );
 
+CREATE TABLE IF NOT EXISTS sim_trade_continuous_days (
+    account_id          TEXT NOT NULL,
+    trade_date          TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    run_id              TEXT NOT NULL DEFAULT '',
+    started_at          TEXT,
+    finished_at         TEXT,
+    reconciliation_ok   INTEGER,
+    final_equity        REAL,
+    detail_json         TEXT,
+    PRIMARY KEY (account_id, trade_date)
+);
+CREATE INDEX IF NOT EXISTS idx_sim_cont_days_status
+    ON sim_trade_continuous_days(status, trade_date);
+
 CREATE TABLE IF NOT EXISTS sim_trade_recovery_audit (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id  TEXT NOT NULL,

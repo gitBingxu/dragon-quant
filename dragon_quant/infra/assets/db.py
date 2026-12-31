@@ -1194,18 +1194,20 @@ def save_prep_snapshot(trade_date: str, result: dict, source: str = "v2") -> Non
 
 @overload
 def get_prep_snapshot(trade_date: str, source: str = "v2",
-                      with_meta: Literal[False] = False) -> Optional[dict]: ...
+                      with_meta: Literal[False] = False, *,
+                      db_path=None) -> Optional[dict]: ...
 @overload
 def get_prep_snapshot(trade_date: str, source: str = "v2",
-                      with_meta: Literal[True] = True) -> tuple[Optional[dict], dict]: ...
+                      with_meta: Literal[True] = True, *,
+                      db_path=None) -> tuple[Optional[dict], dict]: ...
 def get_prep_snapshot(trade_date: str, source: str = "v2",
-                      with_meta: bool = False):
+                      with_meta: bool = False, *, db_path=None):
     """读取某复盘日的快照，无记录返回 None。
 
     ``with_meta=True`` 时返回 ``(result | None, {"created_at": ...})``；默认
     ``False`` 保持原返回值，既有调用方零影响（因子层血缘读取用，方案 §15.2）。
     """
-    conn = _connect(create=False)
+    conn = _connect(create=False, path=db_path)
     if conn is None:
         return (None, {"created_at": None}) if with_meta else None
     try:
@@ -1501,7 +1503,8 @@ def _snapshot_row(trade_date: str, code: str, analysis, error) -> dict:
 
 def list_auction_snapshots(trade_date: str, source: str = "v2",
                            with_meta: bool = False, *,
-                           readonly: bool = False) -> list[dict]:
+                           readonly: bool = False,
+                           db_path=None) -> list[dict]:
     """列出某日竞价强度快照，按 code 排序；逐行 JSON 损坏只标 ``error``，不中断整批。
 
     ``with_meta=True`` 时逐行追加 ``created_at`` 键（因子层血缘读取，方案 §15.2）；
@@ -1509,7 +1512,7 @@ def list_auction_snapshots(trade_date: str, source: str = "v2",
     （``mode=ro``、零 DDL、零 sidecar）；缺表等 ``sqlite3.Error`` 由调用方捕获。
     """
     if readonly:
-        conn = _connect_readonly()
+        conn = _connect_readonly(path=db_path) if db_path is not None else _connect_readonly()
         if conn is None:
             return []
         try:
@@ -1521,7 +1524,7 @@ def list_auction_snapshots(trade_date: str, source: str = "v2",
         finally:
             conn.close()
         return _auction_snapshot_rows(rows, with_meta)
-    conn = _connect(create=False)
+    conn = _connect(create=False, path=db_path)
     if conn is None:
         return []
     try:

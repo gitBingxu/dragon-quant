@@ -1736,7 +1736,62 @@ def _prep_auction_mode(session) -> str:
     return "off"
 
 
+def _session_evidence_factors(session) -> list[str]:
+    """当前冻结策略声明的证据因子（证据通道独立于 factor_ranking_enabled）。"""
+    ref = getattr(session, "runtime_strategy_ref", None)
+    raw = None
+    if isinstance(ref, dict) and ref.get("evidence_factors") is not None:
+        raw = ref.get("evidence_factors")
+    else:
+        descriptor = getattr(getattr(session, "runtime", None),
+                            "descriptor", None)
+        raw = getattr(descriptor, "evidence_factors", None) or []
+    out: list[str] = []
+    for item in raw or []:
+        if isinstance(item, str) and item and item not in out:
+            out.append(item)
+    return out
+
+
+def _session_evidence_versions(session) -> dict:
+    ref = getattr(session, "runtime_strategy_ref", None)
+    versions = (ref.get("factor_versions")
+                if isinstance(ref, dict) else None)
+    if not isinstance(versions, dict):
+        return {}
+    out: dict = {}
+    for name in _session_evidence_factors(session):
+        value = versions.get(name)
+        if isinstance(value, str) and value:
+            out[name] = value
+    return out
+
+
+def _invalidate_session_factor_cache(session, dates) -> None:
+    """证据构建/失效后清除会话级运行时 FactorReader 缓存（含跨日残留）。"""
+    runtime = getattr(session, "runtime", None)
+    reader = getattr(runtime, "factor_reader", None)
+    invalidate = getattr(reader, "invalidate", None)
+    if not callable(invalidate):
+        return
+    unique = []
+    for item in dates or ():
+        if isinstance(item, str) and item and item not in unique:
+            unique.append(item)
+    try:
+        if unique:
+            for day in unique:
+                invalidate(day)
+        else:
+            invalidate()
+    except Exception:  # noqa: BLE001 - 缓存失效失败不伪造成未发生
+        pass
+
+
 def _prep_factor_required(session) -> bool:
+    """因子前置要求：全局因子排序开启或策略声明证据因子（独立触发）。"""
+    if _session_evidence_factors(session):
+        return True
     cfg = getattr(session, "cfg", None)
     if cfg is None:
         return True
@@ -1830,6 +1885,12 @@ def _prep_meta(session, payload: dict | None = None) -> dict:
             status_value = "unknown"
     out.setdefault("auction_collection_status", status_value)
     out.setdefault("auction_collection_reason", "")
+    evidence_required = bool(_session_evidence_factors(session))
+    if evidence_required or isinstance(out.get("evidence"), dict):
+        out.setdefault("evidence_required", evidence_required)
+        out.setdefault("evidence", {
+            "required": evidence_required, "ok": False,
+            "reason": "not_run"})
     out["gate_state"] = _prep_gate_state(out, session=session)
     return out
 
@@ -1910,6 +1971,14 @@ def _prep_status(session) -> dict:
             "factor_skipped", not _prep_factor_required(session)),
         "degraded": list(last.get("degraded") or []),
         "last": last}
+    session_evidence = _session_evidence_factors(session)
+    evidence_block = last.get("evidence") if isinstance(last, dict) else None
+    if session_evidence or isinstance(evidence_block, dict):
+        base["evidence"] = (evidence_block if isinstance(evidence_block, dict)
+                            else {"required": bool(session_evidence),
+                                  "ok": False, "reason": "pending"})
+        base["evidence_required"] = bool(
+            session_evidence or (evidence_block or {}).get("required"))
     return _prep_meta(session, base)
 
 
@@ -1921,7 +1990,9 @@ def _prep_identity(session) -> str:
         "strategy_params": session.strategy_params or {},
         "selection": None,
         "data_requirements": sorted(_session_data_requirements(session)),
-        "prep_contract": 2,
+        "evidence_factors": sorted(_session_evidence_factors(session)),
+        "evidence_factor_versions": _session_evidence_versions(session),
+        "prep_contract": 3,
     }
     sel = session.selection
     if sel is not None:
@@ -1939,6 +2010,18 @@ def _prep_identity(session) -> str:
     return session.prep_identity
 
 
+def _prep_evidence_block(prep: dict):
+    if not isinstance(prep, dict):
+        return None
+    block = prep.get("evidence")
+    if isinstance(block, dict):
+        return block
+    last = prep.get("last")
+    if isinstance(last, dict) and isinstance(last.get("evidence"), dict):
+        return last.get("evidence")
+    return None
+
+
 def _validate_factor_evidence(day: str, prep: dict, *, session=None) \
         -> tuple[bool, str]:
     """当前会话实际要求因子或 prep 声明要求时，必须完整且可复核。
@@ -1951,6 +2034,28 @@ def _validate_factor_evidence(day: str, prep: dict, *, session=None) \
     """
     if not isinstance(prep, dict):
         return False, "factor_invalid"
+    session_evidence = (_session_evidence_factors(session)
+                        if session is not None else [])
+    evidence_block = _prep_evidence_block(prep)
+    evidence_declared = bool(isinstance(evidence_block, dict)
+                             and evidence_block.get("required") is True)
+    if session_evidence or evidence_declared:
+        if not isinstance(evidence_block, dict):
+            return False, "evidence_missing"
+        if evidence_block.get("required") is not True:
+            return False, "evidence_not_declared"
+        try:
+            from dragon_quant.review_account.live_trade.live_engine import (
+                verify_evidence_factors,
+            )
+
+            checked = verify_evidence_factors(day, evidence_block, wait=False)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"evidence_verify_error:{type(exc).__name__}:{exc}"
+        if not checked.get("ok"):
+            return False, "evidence:" + str(
+                checked.get("reason") or "not_ok")
+        return True, ""
     has_cfg = session is not None and getattr(session, "cfg", None) is not None
     session_required = bool(has_cfg and _prep_factor_required(session))
     declared_required = prep.get("factor_required") is True
@@ -2081,6 +2186,12 @@ def _run_prep_job(job: dict, day: str) -> None:
                 kwargs["cfg"] = session.cfg
             if _prep_accepts_named_arg(session.prep_fn, "data_requirements"):
                 kwargs["data_requirements"] = _session_data_requirements(session)
+            evidence_factors = _session_evidence_factors(session)
+            if evidence_factors:
+                if _prep_accepts_named_arg(session.prep_fn, "evidence_factors"):
+                    kwargs["evidence_factors"] = evidence_factors
+                if _prep_accepts_named_arg(session.prep_fn, "factor_versions"):
+                    kwargs["factor_versions"] = _session_evidence_versions(session)
             result = session.prep_fn(day, **kwargs)
             if stop.is_set() or _stop_requested(session):
                 result = _cancelled_prep_result("after_worker")
@@ -2119,17 +2230,27 @@ def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
             gate_allowed = False
             auction_invalid = str(reason).startswith("auction")
             factor_invalid = str(reason).startswith("factor")
-            if mode == "optional" and (auction_invalid or factor_invalid):
+            evidence_invalid = str(reason).startswith("evidence")
+            if evidence_invalid:
+                gate_allowed = False
+            elif mode == "optional" and (auction_invalid or factor_invalid):
                 factor_valid, _factor_reason = _validate_factor_evidence(
                     session.trade_day, result, session=session)
                 gate_allowed = (factor_valid if _prep_factor_required(session)
                                 or factor_invalid else True)
-            result = {
+            evidence_block = result.get("evidence")
+            if evidence_invalid and isinstance(evidence_block, dict):
+                clean = (str(reason)[len("evidence:"):]
+                         if str(reason).startswith("evidence:")
+                         else str(reason))
+                evidence_block = {**evidence_block, "ok": False,
+                                  "reason": clean, "retryable": True}
+            updated = {
                 **result, "ok": False, "buy_allowed": bool(gate_allowed),
                 "auction_ok": (False if auction_invalid
                                else bool(result.get("auction_ok"))),
-                "factor_ok": (False if factor_invalid or (
-                    _prep_factor_required(session) and not gate_allowed)
+                "factor_ok": (False if (factor_invalid or evidence_invalid or (
+                    _prep_factor_required(session) and not gate_allowed))
                     else bool(result.get("factor_ok"))),
                 "auction_collection_status": (
                     "invalidated" if auction_invalid
@@ -2141,7 +2262,9 @@ def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
                     *(result.get("degraded") or []),
                     f"prep_evidence_invalidated: {reason}"],
             }
-            result = _prep_meta(session, result)
+            if isinstance(evidence_block, dict):
+                updated["evidence"] = evidence_block
+            result = _prep_meta(session, updated)
     elif (result.get("buy_allowed") and not result.get("cancelled")
             and _prep_auction_mode(session) == "optional"):
         valid_factor, reason = _validate_factor_evidence(
@@ -2159,6 +2282,12 @@ def _poll_prep_job(session, *, wait_timeout: float = 0.0) -> bool:
                      "factor_ranking_enabled"):
             result.pop(flag, None)
         result = _prep_meta(session, result)
+    evidence_block = (result.get("evidence")
+                      if isinstance(result.get("evidence"), dict) else None)
+    evidence_dates = (list(evidence_block.get("dates") or [])
+                      if evidence_block else [])
+    if evidence_block and evidence_block.get("required"):
+        _invalidate_session_factor_cache(session, evidence_dates)
     session.last_prep = result
     session.prep_job = None
     if result.get("buy_allowed") and result.get("ok") and not result.get("cancelled"):
@@ -2242,19 +2371,30 @@ def _maybe_prep(session, now: datetime) -> dict:
         gate_allowed = False
         auction_invalid = str(reason).startswith("auction")
         factor_invalid = str(reason).startswith("factor")
-        if mode == "optional":
+        evidence_invalid = str(reason).startswith("evidence")
+        if evidence_invalid:
+            gate_allowed = False
+        elif mode == "optional":
             if _prep_factor_required(session) or factor_invalid:
                 factor_valid, _factor_reason = _validate_factor_evidence(
                     session.trade_day, session.prep, session=session)
                 gate_allowed = bool(factor_valid)
             else:
                 gate_allowed = True
-        session.last_prep = _prep_meta(session, {
+        evidence_block = session.prep.get("evidence")
+        if evidence_invalid and isinstance(evidence_block, dict):
+            clean = (str(reason)[len("evidence:"):]
+                     if str(reason).startswith("evidence:")
+                     else str(reason))
+            evidence_block = {**evidence_block, "ok": False,
+                              "reason": clean, "retryable": True}
+        old_evidence = session.prep.get("evidence")
+        updated = {
             **session.prep, "ok": False, "buy_allowed": bool(gate_allowed),
             "auction_ok": (False if auction_invalid
                            else bool(session.prep.get("auction_ok"))),
-            "factor_ok": (False if factor_invalid or (
-                _prep_factor_required(session) and not gate_allowed)
+            "factor_ok": (False if (factor_invalid or evidence_invalid or (
+                _prep_factor_required(session) and not gate_allowed))
                 else bool(session.prep.get("factor_ok"))),
             "auction_collection_status": (
                 "invalidated" if auction_invalid
@@ -2264,7 +2404,17 @@ def _maybe_prep(session, now: datetime) -> dict:
                 else session.prep.get("auction_collection_reason", "")),
             "degraded": [*(session.prep.get("degraded") or []),
                          f"prep_evidence_invalidated: {reason}"],
-        })
+        }
+        if isinstance(evidence_block, dict):
+            updated["evidence"] = evidence_block
+        session.last_prep = _prep_meta(session, updated)
+        if evidence_invalid:
+            dates = ((old_evidence or {}).get("dates")
+                     if isinstance(old_evidence, dict) else [])
+            _invalidate_session_factor_cache(session, dates)
+            if any(token in str(reason) for token in (
+                    "superseded", "invalidated", "source_changed")):
+                session.prep_attempts = 0
         session.prep = None
     if time_str < "09:25:00" or time_str >= "15:00:00":
         status = _prep_status(session)
@@ -2383,7 +2533,8 @@ def _prep_summary(prep_status: dict) -> dict:
                      "auction_collection_status",
                      "auction_collection_reason", "gate_state",
                      "auction_ranking_enabled", "auction_veto_enabled",
-                     "factor_ranking_enabled")}
+                     "factor_ranking_enabled", "evidence",
+                     "evidence_required", "request_key")}
 
 
 def _session_window_label(time_str: str) -> str:
@@ -2887,8 +3038,10 @@ def _final_tick_payload(session, broker, now: datetime, *, force: bool = False) 
                 "retryable": True, "permanent": False,
             })
     nonterminal = [o for o in orders if o["status"] in ledger.NONTERMINAL]
-    settled = (not nonterminal and not unresolved
-               and bool(rec.get("ok", True)) and not session.refresh_error)
+    settled = (account_ok and not nonterminal and not unresolved
+               and bool(rec.get("ok", True))
+               and not session.refresh_error
+               and not (view or {}).get("block_all"))
     session.final_settled = bool(settled)
     if settled or force or time_str >= "15:06:00":
         session.final_done = True
@@ -3729,16 +3882,21 @@ def _validate_run_window(*, once: bool, now: datetime) -> None:
 def validate_run_preflight(*, once: bool, poll_seconds: int,
                            astra_shadow: bool = False,
                            selection=None, strategy_params=None,
-                           now: datetime | None = None) -> None:
+                           now: datetime | None = None,
+                           continuous: bool = False) -> None:
     """run CLI 安装前置校验：参数/影子策略/时间窗口（明确不可启动则不安装）。"""
     if int(poll_seconds) < 5:
         raise ValueError("--poll-seconds 不能小于 5")
+    if bool(continuous) and bool(once):
+        raise ValueError("--once 与 --continuous 互斥")
     if astra_shadow:
         info = _shadow_precheck(selection, strategy_params, cfg=None)
         if not info.get("ok"):
             code = str(info.get("code") or "astra_shadow_target_mismatch")
             reason = str(info.get("reason") or "影子观察目标不是固定 A")
             raise ValueError(f"{code}: {reason}")
+    if continuous:
+        return
     _validate_run_window(
         once=bool(once), now=now if now is not None else _now(None))
 
@@ -3958,7 +4116,8 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                   lifecycle=None, account_config=None,
                   observer=None, observer_factory=None,
                   astra_shadow: bool = False,
-                  shadow_observer_factory=None) -> dict:
+                  shadow_observer_factory=None,
+                  continuous: bool = False) -> dict:
     """sim-trade 用例入口（run / --once / dry-run 共用同一 tick 策略门禁）。
 
     真实运行在本地配置/时间、账户锁与生命周期控制校验后，先连接券商并严格
@@ -3967,6 +4126,10 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
     """
     if int(poll_seconds) < 5:
         raise ValueError("--poll-seconds 不能小于 5")
+    if continuous and once:
+        raise ValueError("--once 与 --continuous 互斥")
+    if continuous and dry_run:
+        raise ValueError("--continuous 不能与 --dry-run 同时使用")
     cfg_acc = None
     account_id = "dry-run"
     if not dry_run:
@@ -4217,6 +4380,952 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
                 session, "closed" if time_str >= "15:00:00" else "once_finished")
             _observer_of(session).flush(0.2)
             _observer_of(session).close(0.3)
+
+    if continuous:
+        # KR3：显式 --continuous 进程内跨日状态机（不新增主机唤醒/自启）。
+        from dragon_quant.review_account.service import (
+            build_runtime_from_frozen_ref,
+        )
+        from dragon_quant.sim_trade import continuous as continuous_mod
+        from dragon_quant.sim_trade import storage as sim_storage
+
+        sleep_fn_used = sleep_fn
+        custom_sleep = sleep is not None
+        start_now = _now(clock_obj)
+        start_day = start_now.strftime("%Y-%m-%d")
+        broker = None
+        lock = _lock_for(account_id)
+        lifecycle_obj = lifecycle
+        stopped_by_user = False
+        control_lost = False
+        lifecycle_finish_failed = False
+        lifecycle_finish_error = ""
+        run_exc = None
+        loop_start_mono: Optional[float] = None
+        tick_budget = max_iterations
+
+        def _control_ok() -> bool:
+            nonlocal control_lost
+            if lifecycle_obj is None:
+                return True
+            try:
+                if getattr(lifecycle_obj, "control_lost_reason", ""):
+                    control_lost = True
+                    return False
+                if not lifecycle_obj.verify_control():
+                    control_lost = True
+                    return False
+            except Exception:  # noqa: BLE001
+                control_lost = True
+                return False
+            return True
+
+        def _stop_check() -> bool:
+            nonlocal stopped_by_user, control_lost
+            if lifecycle_obj is None:
+                return False
+            try:
+                if lifecycle_obj.stop_requested():
+                    stopped_by_user = True
+                    if getattr(lifecycle_obj, "control_lost_reason", ""):
+                        control_lost = True
+                    return True
+            except Exception:  # noqa: BLE001
+                control_lost = True
+                return True
+            return False
+
+        try:
+            with lock:
+                session.trade_day = start_day
+                if lifecycle_obj is None:
+                    from dragon_quant.sim_trade import lifecycle as lifecycle_mod
+
+                    lifecycle_obj = lifecycle_mod.begin_foreground(
+                        account_id, poll_seconds=int(poll_seconds),
+                        trade_date=start_day,
+                        selection=(selection.to_dict() if selection is not None
+                                   else None),
+                        strategy_params=(dict(strategy_params)
+                                         if strategy_params else None),
+                        secret_token=str(getattr(cfg_acc, "token", "") or ""),
+                        account_config=cfg_acc,
+                        astra_shadow=bool(shadow_requested),
+                        continuous=True)
+                session.lifecycle = lifecycle_obj
+                source = ("worker" if str(getattr(
+                    lifecycle_obj, "owner_kind", "foreground")) == "managed"
+                    else "foreground")
+                run_id = str(getattr(lifecycle_obj, "run_id", "") or "")
+                if not run_id:
+                    run_id = "cont-" + secrets.token_hex(8)
+                session.progress["run_id"] = run_id
+                # 初始 observer（同 run，按日分文件；跨日切换时关闭旧/开新）
+                current_obs = [None]
+                current_obs_day = [""]
+                initial_obs = _observer_of(session)
+                if getattr(initial_obs, "enabled", False):
+                    current_obs[0] = initial_obs
+                    current_obs_day[0] = str(
+                        getattr(initial_obs, "trade_date", "") or start_day)
+                else:
+                    obs0 = None
+                    if observer_factory is not None:
+                        try:
+                            obs0 = observer_factory(
+                                account_id=account_id, run_id=run_id,
+                                trade_date=start_day, source=source)
+                        except Exception:  # noqa: BLE001
+                            obs0 = None
+                    if obs0 is None:
+                        token = str(getattr(cfg_acc, "token", "") or "")
+                        obs0 = observability.open_observer(
+                            account_id=account_id, run_id=run_id,
+                            trade_date=start_day, source=source,
+                            secret_values=[token] if token else (),
+                            clock_obj=clock_obj,
+                            lease_probe=lambda rid: lifecycle.lease_busy(
+                                account_id, rid),
+                            current_run_id=run_id)
+                    current_obs[0] = obs0
+                    current_obs_day[0] = start_day
+                    _attach_session_observer(
+                        session, obs0, run_id=run_id, trade_date=start_day)
+                session.progress["trade_date"] = start_day
+                session.progress["loop_started_at"] = _iso_now(start_now)
+                start_plan = continuous_mod.next_wake_plan(
+                    _now(clock_obj), poll_seconds=int(poll_seconds))
+                session.progress["continuous"] = {
+                    "enabled": True, "current_day": start_day,
+                    "phase": "starting",
+                    "next_wake_at": start_plan.get("next_wake_at"),
+                    "last_day_status": "", "days_completed": 0,
+                    "last_error_code": "",
+                }
+
+                def _ensure_observer(day: str):
+                    obs = current_obs[0]
+                    if obs is not None and str(
+                            getattr(obs, "trade_date", "") or "") == day:
+                        return obs
+                    if obs is not None:
+                        try:
+                            obs.flush(0.05)
+                            obs.close(0.2)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    new_obs = observability.NullObserver()
+                    try:
+                        token = str(getattr(cfg_acc, "token", "") or "")
+                        new_obs = observability.open_observer(
+                            account_id=account_id, run_id=run_id,
+                            trade_date=day, source=source,
+                            secret_values=[token] if token else (),
+                            clock_obj=clock_obj,
+                            lease_probe=lambda rid: lifecycle.lease_busy(
+                                account_id, rid),
+                            current_run_id=run_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    current_obs[0] = new_obs
+                    current_obs_day[0] = day
+                    _attach_session_observer(
+                        session, new_obs, run_id=run_id, trade_date=day)
+                    return new_obs
+
+                def _emit_continuous(event: str, data: dict) -> None:
+                    day = str(data.get("trade_date") or current_obs_day[0]
+                              or start_day)
+                    state = session.progress.setdefault(
+                        "continuous", {"enabled": True})
+                    if data.get("trade_date"):
+                        state["current_day"] = day
+                    if data.get("phase"):
+                        state["phase"] = str(data.get("phase"))
+                    if event == "continuous.sleep":
+                        explicit_wake = data.get("next_wake_at")
+                        if explicit_wake:
+                            state["next_wake_at"] = str(explicit_wake)
+                        else:
+                            state["next_wake_at"] = _iso_now(
+                                _now(clock_obj) + timedelta(
+                                    milliseconds=int(
+                                        data.get("duration_ms") or 0)))
+                    if event in ("continuous.day_skipped", "continuous.day_failed"):
+                        state["last_day_status"] = str(
+                            data.get("status") or "")
+                    if event in ("continuous.day_started", "continuous.day_completed",
+                                 "continuous.day_failed", "continuous.sleep",
+                                 "continuous.calendar_unknown",
+                                 "continuous.broker_reconnected"):
+                        _persist_progress_only(session)
+                    obs = _ensure_observer(day)
+                    level = ("warn" if event in (
+                        "continuous.day_failed", "continuous.calendar_unknown",
+                        "continuous.day_skipped") else "info")
+                    try:
+                        obs.emit(event, kind="control", level=level,
+                                 phase=str(data.get("phase") or "continuous"),
+                                 data=data)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                def _publish_continuous(*, current_day=None, phase=None,
+                                        next_wake_at=None, last_day_status=None,
+                                        days_completed=None,
+                                        last_error_code=None) -> None:
+                    state = session.progress.setdefault(
+                        "continuous", {"enabled": True})
+                    if current_day is not None:
+                        state["current_day"] = current_day
+                    if phase is not None:
+                        state["phase"] = phase
+                    if next_wake_at is not None:
+                        state["next_wake_at"] = next_wake_at
+                    if last_day_status is not None:
+                        state["last_day_status"] = last_day_status
+                    if days_completed is not None:
+                        state["days_completed"] = int(days_completed)
+                    if last_error_code is not None:
+                        state["last_error_code"] = str(last_error_code)
+                    _persist_progress_only(session)
+
+                # 启动即执行一次账户/仿真身份校验（盘后/周末启动也不跳过配置与身份门禁），
+                # 先于策略冻结/运行用户策略代码（与单日路径顺序一致）。
+                initial_broker = broker_factory()
+                try:
+                    initial_broker.connect()
+                    startup_validate_account(session, initial_broker, cfg_acc)
+                finally:
+                    try:
+                        initial_broker.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                # 固定冻结策略身份（同一 ref 跨日复用；每日新 runtime/FactorReader）
+                _setup_strategy()
+                frozen_cfg = session.cfg
+                frozen_ref = dict(session.runtime_strategy_ref or {})
+                frozen_params = (dict(strategy_params) if strategy_params
+                                 else None)
+                frozen_identity = dict(strategy_holder.get("identity") or {})
+                frozen_explicit_cash = session.explicit_initial_cash
+                frozen_data_requirements = list(
+                    session.strategy_data_requirements or [])
+                frozen_local_strategy_id = session.local_strategy_id
+                frozen_params_hash = session.strategy_params_hash
+                _close_resolver()
+                if lifecycle_obj is not None:
+                    marked = lifecycle_obj.mark_running(
+                        trade_date=start_day, ready=True,
+                        strategy_id=frozen_local_strategy_id,
+                        runtime_strategy_ref=frozen_ref)
+                    if not marked:
+                        if getattr(lifecycle_obj, "control_lost_reason", ""):
+                            control_lost = True
+                        elif getattr(lifecycle_obj, "owner_kind", "") == "managed":
+                            raise ValueError(
+                                "运行记录已失效或被停止，拒绝继续交易")
+                _observer_of(session).emit(
+                    "run.starting", kind="control", level="info",
+                    data={"stage": "continuous", "owner_kind": str(getattr(
+                        lifecycle_obj, "owner_kind", "foreground")),
+                        "persisted": True, "status_source": "local_db",
+                        "continuous": True, "trade_date": start_day})
+                _observer_of(session).emit(
+                    "run.ready", kind="control", level="info",
+                    data={"stage": "starting", "ok": True, "persisted": True,
+                          "status_source": "local_db", "continuous": True,
+                          "trade_date": start_day})
+
+                def day_runner(day: str, now: datetime, existing=None) -> dict:
+                    nonlocal tick_budget, control_lost
+                    started_at = _iso_now(_now(clock_obj))
+                    obs = _ensure_observer(day)
+                    day_session = _Session(
+                        cfg=cfg_acc, account_id=account_id, strategy_cfg=None,
+                        runtime=None, resolver=None, data=market_data,
+                        dry_run=False, clock_obj=clock_obj, services=services,
+                        prep_fn=prep_fn, strategy_params=frozen_params,
+                        selection=selection, out=out, as_json=as_json,
+                        explicit_initial_cash=frozen_explicit_cash,
+                        lifecycle=lifecycle_obj, observer=obs)
+                    day_session.trade_day = day
+                    day_session.progress["run_id"] = run_id
+                    day_session.progress["trade_date"] = day
+                    day_session.progress["continuous"] = session.progress.setdefault(
+                        "continuous", {"enabled": True})
+                    day_session.local_strategy_id = frozen_local_strategy_id
+                    day_session.strategy_params_hash = frozen_params_hash
+                    day_session.runtime_strategy_ref = dict(frozen_ref)
+                    day_session.strategy_data_requirements = list(
+                        frozen_data_requirements)
+                    day_broker = None
+                    day_resolver_close = None
+                    local_errors: list[dict] = []
+                    try:
+                        # 先用市场日历做无券商预检：日历已确认非交易日（周末等）
+                        # 直接跳过，不创建/连接券商（避免非交易日反复连券商）。
+                        pre_cal = resolve_trading_day(
+                            market_data, day, broker=None,
+                            now=_now(clock_obj))
+                        if pre_cal.get("status") == "non_trading_day":
+                            return {"status": "non_trading",
+                                    "reason_code": str(pre_cal.get("reason")
+                                                       or "non_trading_day"),
+                                    "started_at": started_at}
+                        # 盘前/隔夜断线或启动校验失败：有界重试（最多 3 次），
+                        # 仍失败则当日 failed、不交易，等下一交易日。
+                        startup = None
+                        startup_error: Optional[str] = None
+                        for _attempt in range(3):
+                            if _stop_check() or not _control_ok():
+                                return {"status": "stopped" if _stop_check()
+                                        else "control_lost",
+                                        "reason_code": "stop_during_startup",
+                                        "started_at": started_at}
+                            try:
+                                day_broker = broker_factory()
+                                day_broker.connect()
+                                startup = startup_validate_account(
+                                    day_session, day_broker, cfg_acc)
+                                startup_error = None
+                                break
+                            except Exception as exc:  # noqa: BLE001
+                                startup_error = (
+                                    f"{type(exc).__name__}: {exc}")
+                                if day_broker is not None:
+                                    try:
+                                        day_broker.close()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                    day_broker = None
+                                if _attempt < 2:
+                                    _sleep_interruptible(
+                                        float(poll_seconds), sleep_fn_used,
+                                        day_session,
+                                        custom_sleep=custom_sleep)
+                        if startup_error is not None or day_broker is None:
+                            return {
+                                "status": "failed",
+                                "error_code": "broker_startup_failed",
+                                "reason_code": "broker_startup_failed",
+                                "started_at": started_at,
+                                "detail": {
+                                    "error": str(startup_error or "")[:200],
+                                    "attempts": 3}}
+                        runtime, resolver, _ref = build_runtime_from_frozen_ref(
+                            frozen_ref, frozen_cfg, selection=selection)
+                        day_session.cfg = frozen_cfg
+                        day_session.runtime = runtime
+                        day_session.resolver = resolver
+                        day_session.explicit_initial_cash = (
+                            frozen_explicit_cash)
+                        day_session._startup_prefetch = startup
+                        day_resolver_close = getattr(resolver, "close", None)
+                        cal = resolve_trading_day(
+                            market_data, day, broker=day_broker, now=now)
+                        day_session.calendar_status = cal
+                        if cal.get("status") == "non_trading_day":
+                            return {"status": "non_trading",
+                                    "reason_code": str(cal.get("reason")
+                                                       or "non_trading_day"),
+                                    "started_at": started_at}
+                        if cal.get("status") != "trading_day":
+                            return {"status": "unconfirmed",
+                                    "reason_code": str(cal.get("reason")
+                                                       or "calendar_unconfirmed"),
+                                    "started_at": started_at}
+                        sim_storage.upsert_continuous_day(
+                            account_id, day, "running", run_id=run_id,
+                            started_at=started_at,
+                            detail={"phase": "running"})
+                        _publish_continuous(
+                            current_day=day, phase="running",
+                            last_day_status="running",
+                            last_error_code="")
+
+                        def _reconnect_broker(*, max_attempts: int = 3):
+                            """盘中/隔夜断线：有限重连 + 账户复核 + 对账后恢复。
+
+                            不重发未决单（未决单仍保留在账本并阻断新买）；
+                            重连失败不无限重试，当日记 failed 退出会话。
+                            """
+                            nonlocal day_broker, control_lost
+                            last_error = ""
+                            for attempt in range(1, max_attempts + 1):
+                                if _stop_check() or not _control_ok():
+                                    state = ("stopped" if _stop_check()
+                                             else "control_lost")
+                                    return None, state, last_error
+                                if day_broker is not None:
+                                    try:
+                                        day_broker.close()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                    day_broker = None
+                                candidate_broker = None
+                                try:
+                                    candidate_broker = broker_factory()
+                                    candidate_broker.connect()
+                                    new_startup = startup_validate_account(
+                                        day_session, candidate_broker, cfg_acc)
+                                    now_r = _now(clock_obj)
+                                    cal_r = resolve_trading_day(
+                                        market_data, day,
+                                        broker=candidate_broker, now=now_r)
+                                    if cal_r.get("status") != "trading_day":
+                                        raise RuntimeError(
+                                            "reconnect_calendar_unconfirmed")
+                                    _snap, view_r = _refresh_and_view(
+                                        day_session, candidate_broker,
+                                        int(now_r.timestamp() * 1000))
+                                    if (day_session.refresh_error
+                                            or not (view_r or {}).get(
+                                                "broker_confirmed")
+                                            or (view_r or {}).get(
+                                                "block_all")):
+                                        raise RuntimeError(
+                                            "reconnect_refresh_unverified")
+                                    day_broker = candidate_broker
+                                    day_session._startup_prefetch = new_startup
+                                    day_session.calendar_status = cal_r
+                                    day_session.recovery_done = True
+                                    _emit_continuous(
+                                        "continuous.broker_reconnected", {
+                                            "continuous": True,
+                                            "trade_date": day,
+                                            "status": "reconnected",
+                                            "reason_code": "broker_reconnected",
+                                            "attempts": attempt,
+                                            "phase": "recovery"})
+                                    return day_broker, None, ""
+                                except Exception as exc:  # noqa: BLE001
+                                    last_error = f"{type(exc).__name__}: {exc}"
+                                    if candidate_broker is not None:
+                                        try:
+                                            candidate_broker.close()
+                                        except Exception:  # noqa: BLE001
+                                            pass
+                                    if attempt < max_attempts:
+                                        _sleep_interruptible(
+                                            float(poll_seconds),
+                                            sleep_fn_used, day_session,
+                                            custom_sleep=custom_sleep)
+                                        if _stop_check() or not _control_ok():
+                                            state = ("stopped" if _stop_check()
+                                                     else "control_lost")
+                                            return None, state, last_error
+                            return None, "failed", last_error
+
+                        if shadow_requested:
+                            _start_shadow_observer(
+                                day_session, selection=selection,
+                                run_id=f"{run_id}-{day.replace('-', '')}",
+                                source=source,
+                                factory=shadow_observer_factory)
+                        _emit_continuous("continuous.day_armed", {
+                            "continuous": True, "trade_date": day,
+                            "status": "armed",
+                            "reason_code": "day_armed", "phase": "pre_open"})
+                        if now.strftime("%H:%M:%S") > "09:25:00":
+                            _emit_continuous("continuous.late_wake", {
+                                "continuous": True, "trade_date": day,
+                                "status": "running",
+                                "reason_code": "late_wake",
+                                "phase": "open"})
+                        _emit_continuous("continuous.day_started", {
+                            "continuous": True, "trade_date": day,
+                            "status": "running",
+                            "reason_code": "day_started", "phase": "open"})
+                        day_session.progress["loop_started_at"] = _iso_now(
+                            _now(clock_obj))
+                        last_slot = None
+                        final_res: Optional[dict] = None
+                        stopped_local = False
+                        while True:
+                            if _stop_check() or not _control_ok():
+                                stopped_local = True
+                                break
+                            now2 = _now(clock_obj)
+                            if now2.strftime("%Y-%m-%d") != day:
+                                break
+                            time_str = now2.strftime("%H:%M:%S")
+                            # 午休（11:30–13:00）不轮询交易/不连接券商，可中断休眠到 13:00。
+                            if "11:30:00" <= time_str < "13:00:00":
+                                lunch_target = now2.replace(
+                                    hour=13, minute=0, second=0, microsecond=0)
+                                wait_lunch = max(
+                                    0.01, (lunch_target - now2).total_seconds())
+                                before_lunch = _now(clock_obj)
+                                _observer_of(day_session).emit(
+                                    "schedule.wait", kind="control",
+                                    level="info",
+                                    data={
+                                        "wait_ms": int(wait_lunch * 1000),
+                                        "stop_interrupted": False,
+                                        "reason_code": "lunch_sleep",
+                                        "stage": "sleep"})
+                                _sleep_interruptible(
+                                    wait_lunch, sleep_fn_used, day_session,
+                                    custom_sleep=custom_sleep)
+                                if _stop_check() or not _control_ok():
+                                    stopped_local = True
+                                    break
+                                after_lunch = _now(clock_obj)
+                                if after_lunch <= before_lunch:
+                                    _record_clock_backwards(
+                                        day_session, before_lunch, after_lunch)
+                                    break
+                                continue
+                            if time_str >= "15:06:00":
+                                if not day_session.final_done:
+                                    slot_dt = now2.replace(
+                                        second=0, microsecond=0)
+                                    slot_ms = int(
+                                        slot_dt.timestamp() * 1000)
+                                    _session_begin_cycle(
+                                        day_session, now2, slot_ts_ms=slot_ms,
+                                        schedule_delay_ms=max(
+                                            0, int(now2.timestamp() * 1000)
+                                            - slot_ms))
+                                    _session_set_stage(
+                                        day_session, "final", now2)
+                                    final_res = _final_tick_payload(
+                                        day_session, day_broker, now2,
+                                        force=True)
+                                    _shadow_finish_tick(
+                                        day_session, final_res,
+                                        view=day_session.last_view,
+                                        refresh_error=day_session.refresh_error,
+                                        final=True,
+                                        calendar=day_session.calendar_status)
+                                    _report_lifecycle(
+                                        day_session,
+                                        view=day_session.last_view,
+                                        calendar=day_session.calendar_status,
+                                        stop_requested=_stop_requested(
+                                            day_session),
+                                        phase="closed",
+                                        time_str=final_res.get("time") or "",
+                                        result=final_res)
+                                    if as_json:
+                                        _emit_json_line(
+                                            out, {"type": "cycle",
+                                                  **final_res})
+                                    else:
+                                        _print_cycle(final_res,
+                                                     day_session, out)
+                                break
+                            slot = now2.replace(second=0, microsecond=0)
+                            if last_slot is not None and slot <= last_slot:
+                                next_slot = slot + timedelta(minutes=1)
+                                wait = max(
+                                    0.01, (next_slot - now2).total_seconds())
+                                if poll_seconds:
+                                    wait = min(wait, float(poll_seconds))
+                                before = _now(clock_obj)
+                                wait_start_mono = time.monotonic()
+                                _sleep_interruptible(
+                                    wait, sleep_fn_used, day_session,
+                                    custom_sleep=custom_sleep)
+                                wait_ms = max(0, int(
+                                    (time.monotonic() - wait_start_mono)*1000))
+                                stopped_wait = (_stop_check()
+                                                or not _control_ok())
+                                _observer_of(day_session).emit(
+                                    "schedule.wait", kind="control",
+                                    level="info",
+                                    data={"wait_ms": wait_ms,
+                                          "stop_interrupted": bool(
+                                              stopped_wait),
+                                          "reason_code": "slot_sleep",
+                                          "stage": "sleep"})
+                                if stopped_wait:
+                                    stopped_local = True
+                                    break
+                                after = _now(clock_obj)
+                                if after <= before:
+                                    _record_clock_backwards(
+                                        day_session, before, after)
+                                    break
+                                continue
+                            final = time_str >= "15:00:00"
+                            slot_ms = int(slot.timestamp() * 1000)
+                            now_ms = int(now2.timestamp() * 1000)
+                            _session_begin_cycle(
+                                day_session, now2, slot_ts_ms=slot_ms,
+                                schedule_delay_ms=max(0, now_ms - slot_ms))
+                            try:
+                                result = _execute_tick(
+                                    day_session, day_broker, now2,
+                                    final=final)
+                            except BrokerError as exc:
+                                safe_error = _safe_runtime_error(
+                                    exc, day_session)
+                                local_errors.append({
+                                    "time": time_str,
+                                    "code": str(getattr(exc, "code", "")),
+                                    "error": safe_error})
+                                errors.append(local_errors[-1])
+                                result = {
+                                    "type": "tick", "time": time_str,
+                                    "trade_date": day, "as_of": int(
+                                        now2.timestamp() * 1000),
+                                    "phase": session_phase(now2),
+                                    "diagnostics": [safe_error],
+                                    "errors": [{
+                                        "code": str(getattr(
+                                            exc, "code", "")),
+                                        "error": safe_error}],
+                                    "orders": [], "planned_orders": [],
+                                    "buys": [], "sells": [],
+                                    "reconciliation": []}
+                                day_session.last_result = result
+                                _session_finalize_cycle(day_session, result)
+                                _persist_progress_only(day_session)
+                                if _stop_check() or not _control_ok():
+                                    stopped_local = True
+                                    break
+                                _new_broker, recon_state, recon_err = (
+                                    _reconnect_broker())
+                                if recon_state == "stopped":
+                                    stopped_local = True
+                                    break
+                                if recon_state == "control_lost":
+                                    control_lost = True
+                                    stopped_local = True
+                                    break
+                                if recon_state == "failed":
+                                    return {
+                                        "status": "failed",
+                                        "error_code": "broker_reconnect_failed",
+                                        "reason_code": "broker_reconnect_failed",
+                                        "started_at": started_at,
+                                        "detail": {
+                                            "error": str(recon_err)[:200],
+                                            "attempts": 3}}
+                                last_slot = slot
+                                if as_json:
+                                    _emit_json_line(
+                                        out, {"type": "cycle", **result})
+                                else:
+                                    _print_cycle(result, day_session, out)
+                                continue
+                            if day_session.refresh_error:
+                                if _stop_check() or not _control_ok():
+                                    stopped_local = True
+                                    break
+                                _new_broker, recon_state, recon_err = (
+                                    _reconnect_broker())
+                                if recon_state == "stopped":
+                                    stopped_local = True
+                                    break
+                                if recon_state == "control_lost":
+                                    control_lost = True
+                                    stopped_local = True
+                                    break
+                                if recon_state == "failed":
+                                    return {
+                                        "status": "failed",
+                                        "error_code": "broker_reconnect_failed",
+                                        "reason_code": "broker_reconnect_failed",
+                                        "started_at": started_at,
+                                        "detail": {
+                                            "error": str(recon_err)[:200],
+                                            "attempts": 3}}
+                            last_slot = slot
+                            if as_json:
+                                _emit_json_line(
+                                    out, {"type": "cycle", **result})
+                            else:
+                                _print_cycle(result, day_session, out)
+                            if _stop_check() or not _control_ok():
+                                stopped_local = True
+                                break
+                            if result.get("stopped"):
+                                stopped_local = True
+                                break
+                            if result.get("final") and day_session.final_done:
+                                final_res = result
+                                break
+                            if tick_budget is not None:
+                                tick_budget -= 1
+                                if tick_budget <= 0:
+                                    break
+                            fresh = _now(clock_obj)
+                            if fresh.strftime("%Y-%m-%d") != day:
+                                break
+                            next_slot = slot + timedelta(minutes=1)
+                            if fresh >= next_slot:
+                                continue
+                            wait = max(
+                                0.01, (next_slot - fresh).total_seconds())
+                            if poll_seconds and wait > float(poll_seconds):
+                                wait = float(poll_seconds)
+                            before = fresh
+                            wait_start_mono = time.monotonic()
+                            _sleep_interruptible(
+                                wait, sleep_fn_used, day_session,
+                                custom_sleep=custom_sleep)
+                            wait_ms = max(0, int(
+                                (time.monotonic() - wait_start_mono)*1000))
+                            stopped_wait = (_stop_check()
+                                            or not _control_ok())
+                            _observer_of(day_session).emit(
+                                "schedule.wait", kind="control", level="info",
+                                data={"wait_ms": wait_ms,
+                                      "stop_interrupted": bool(stopped_wait),
+                                      "reason_code": "slot_sleep",
+                                      "stage": "sleep"})
+                            if stopped_wait:
+                                stopped_local = True
+                                break
+                            after = _now(clock_obj)
+                            if after <= before:
+                                _record_clock_backwards(
+                                    day_session, before, after)
+                                break
+                        final_result = (final_res
+                                        or day_session.last_result or {})
+                        if not _control_ok():
+                            status = "control_lost"
+                        elif stopped_local or _stop_check():
+                            status = "stopped"
+                        elif day_session.final_done:
+                            status = "completed"
+                        else:
+                            status = "incomplete"
+                        recon_ok = (bool(final_result.get("settled"))
+                                    if status == "completed" else False)
+                        equity = final_result.get("equity")
+                        final_equity = (float(equity)
+                                        if isinstance(equity, (int, float))
+                                        and not isinstance(equity, bool)
+                                        else None)
+                        detail = {
+                            "status": status,
+                            "errors": local_errors[:5],
+                            "incomplete": list(
+                                day_session.incomplete_reasons or [])[:10],
+                            "reconciliation_ok": recon_ok,
+                            "orders": len(final_result.get("orders") or []),
+                        }
+                        return {
+                            "status": status,
+                            "reconciliation_ok": recon_ok,
+                            "final_equity": final_equity,
+                            "started_at": started_at,
+                            "detail": detail,
+                            "reason_code": status,
+                            "error_code": (
+                                str(local_errors[-1].get("error"))
+                                if local_errors and status == "failed" else ""),
+                        }
+                    except Exception as exc:  # noqa: BLE001
+                        message = _safe_runtime_error(exc, day_session)
+                        local_errors.append({
+                            "time": _now(clock_obj).strftime("%H:%M:%S"),
+                            "code": str(getattr(exc, "code",
+                                                type(exc).__name__)),
+                            "error": message})
+                        errors.append(local_errors[-1])
+                        return {"status": "failed",
+                                "error_code": str(getattr(
+                                    exc, "code", type(exc).__name__)),
+                                "reason_code": "day_failed",
+                                "started_at": started_at,
+                                "detail": {"error": message[:200]}}
+                    finally:
+                        try:
+                            _close_prep_job(day_session)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if day_broker is not None:
+                            try:
+                                day_broker.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if callable(day_resolver_close):
+                            try:
+                                day_resolver_close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        try:
+                            _close_shadow_observer(
+                                day_session,
+                                "closed" if day_session.final_done
+                                else "observer_closed")
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                ledger = continuous_mod.ContinuousDayLedger(account_id)
+
+                def _calendar_probe(day: str, now: datetime) -> dict:
+                    return resolve_trading_day(
+                        market_data, day, broker=None, now=now)
+
+                _emit_continuous("continuous.start", {
+                    "continuous": True, "trade_date": start_day,
+                    "status": "running", "reason_code": "continuous_start",
+                    "phase": "starting"})
+                controller = continuous_mod.ContinuousController(
+                    account_id=account_id, run_id=run_id,
+                    poll_seconds=int(poll_seconds),
+                    now_fn=lambda: _now(clock_obj),
+                    sleep_fn=sleep_fn_used, ledger=ledger,
+                    calendar_check=_calendar_probe,
+                    day_runner=day_runner,
+                    stop_check=_stop_check, control_check=_control_ok,
+                    on_event=_emit_continuous,
+                    max_iterations=max_iterations)
+                loop_start_mono = time.monotonic()
+                summary = controller.run()
+                stopped_by_user = bool(summary.get("stopped"))
+                control_lost = bool(
+                    summary.get("control_lost")) or control_lost
+                _publish_continuous(
+                    phase="stopping" if (stopped_by_user or control_lost)
+                    else "idle",
+                    last_day_status=str(summary.get("last_day_status") or ""),
+                    days_completed=int(summary.get("days_completed") or 0),
+                    last_error_code=str(summary.get("last_error_code") or ""))
+                # 清理/终态发布（与单日路径同序：先清理，后发布）
+                if lifecycle_obj is not None:
+                    final_state = "completed"
+                    final_error = ""
+                    finish_ok = False
+                    try:
+                        if control_lost:
+                            final_state = "failed"
+                            final_error = (lifecycle_obj.control_lost_reason
+                                           or "生命周期控制丢失")
+                        elif stopped_by_user:
+                            final_state = "stopped"
+                        else:
+                            final_state = "completed"
+                        _persist_progress_only(session)
+                        finish_ok = lifecycle_obj.finish(
+                            final_state, final_error)
+                    except Exception as exc:  # noqa: BLE001
+                        finish_ok = False
+                        lifecycle_finish_error = _safe_runtime_error(
+                            exc, session)
+                    finally:
+                        try:
+                            lifecycle_obj.release_lease()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if not finish_ok:
+                        lifecycle_finish_failed = True
+                        if not lifecycle_finish_error:
+                            lifecycle_finish_error = (
+                                getattr(lifecycle_obj,
+                                        "control_lost_reason", "")
+                                or "生命周期终态写入失败")
+                        errors.append({
+                            "time": _now(clock_obj).strftime("%H:%M:%S"),
+                            "error": ("lifecycle_finish_failed: "
+                                      + lifecycle_finish_error)})
+                    loop_duration_ms = (
+                        max(0, int((time.monotonic() - loop_start_mono)
+                                   * 1000))
+                        if loop_start_mono is not None else 0)
+                    outcome = (final_state if finish_ok
+                               else "finalize_failed")
+                    _observer_of(session).emit(
+                        "loop.end", kind="control",
+                        level="error" if (final_state == "failed"
+                                          or not finish_ok) else "info",
+                        data={"duration_ms": loop_duration_ms,
+                              "outcome": outcome,
+                              "cleanup_ok": True,
+                              "control_lost": bool(control_lost),
+                              "error_code": (
+                                  "run_failed" if final_state == "failed"
+                                  and finish_ok else
+                                  ("" if finish_ok
+                                   else "lifecycle_finish_failed")),
+                              "stage": "cleanup",
+                              "status_source": "local_db",
+                              "persisted": bool(finish_ok),
+                              "continuous": True})
+                payload = _summary_payload(
+                    session, start_day, "loop", errors=errors)
+                payload["continuous"] = {"enabled": True,
+                                         "run_id": run_id, **summary}
+                if stopped_by_user and not control_lost:
+                    payload["stopped"] = True
+                if control_lost:
+                    payload["control_lost"] = True
+                    payload["ok"] = False
+                if lifecycle_finish_failed:
+                    payload["lifecycle_finish_failed"] = True
+                    payload["ok"] = False
+                if stopped_by_user and not control_lost:
+                    _emit_continuous("continuous.stop", {
+                        "continuous": True,
+                        "status": "stopped", "reason_code": "stop_requested",
+                        "phase": "exit"})
+                elif control_lost or lifecycle_finish_failed:
+                    _emit_continuous("continuous.failed", {
+                        "continuous": True, "status": "failed",
+                        "reason_code": str(summary.get("last_error_code")
+                                           or "lifecycle_control_lost"),
+                        "phase": "exit"})
+                payload["observability"] = _observer_of(session).stats()
+                shadow_fields = _shadow_output(
+                    session, shadow_requested, False)
+                if shadow_fields:
+                    payload["astra_shadow"] = shadow_fields
+                _emit_run_summary(
+                    session, payload,
+                    started_mono=loop_start_mono, mode="continuous")
+                if as_json:
+                    _emit_json_line(
+                        out, {"type": "summary", **payload})
+                else:
+                    title = ("【模拟交易连续运行结束】"
+                             if not (control_lost
+                                     or lifecycle_finish_failed)
+                             else "【模拟交易连续运行异常】")
+                    out(f"{title}起始 {start_day} ｜完成 {summary.get('days_completed', 0)} 日"
+                        f" ｜跳过 {summary.get('days_skipped', 0)} 日"
+                        f" ｜对账"
+                        f"{'通过' if payload.get('reconciliation_ok') else '存在未解决项'}")
+                    if stopped_by_user and not control_lost:
+                        out("  已停止（保留委托/持仓；不撤单/不清仓）")
+                    if control_lost:
+                        out(f"  ❌ 生命周期控制丢失："
+                            f"{lifecycle_finish_error or 'control_lost'}")
+                    if lifecycle_finish_failed:
+                        out(f"  ❌ 生命周期终态写入失败：{lifecycle_finish_error}")
+                # 关闭当前 observer 并返回
+                cur = current_obs[0]
+                if cur is not None:
+                    try:
+                        cur.flush(0.1)
+                        cur.close(0.2)
+                    except Exception:  # noqa: BLE001
+                        pass
+                session._observer_closed = True
+                return payload
+        except BaseException as exc:  # noqa: BLE001
+            run_exc = exc
+            if lifecycle_obj is not None:
+                try:
+                    lifecycle_obj.finish("failed",
+                                         _safe_runtime_error(exc, session))
+                    lifecycle_obj.release_lease()
+                except Exception:  # noqa: BLE001
+                    pass
+            if not getattr(session, "_observer_closed", False):
+                try:
+                    _observer_of(session).flush(0.1)
+                    _observer_of(session).close(0.2)
+                except Exception:  # noqa: BLE001
+                    pass
+                session._observer_closed = True
+            raise
 
     # 常驻循环
     sleep_fn_used = sleep_fn

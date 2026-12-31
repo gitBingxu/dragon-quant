@@ -45,6 +45,11 @@ class LiveTrader:
         self.runtime = runtime
         self.runtime_resolver = runtime_resolver
 
+    def _set_runtime_calendar(self, calendar) -> None:
+        setter = getattr(self.runtime, "set_trading_calendar", None)
+        if callable(setter) and isinstance(calendar, (list, tuple)):
+            setter(list(calendar))
+
     def buy(self, trade_date: str, as_of: str | None = None, force: bool = False) -> dict:
         return self._run(trade_date, as_of, "buy", force=force)
 
@@ -71,6 +76,7 @@ class LiveTrader:
         calendar = self.data.calendar(calendar_start(day, self.cfg.candidate_lookback_days), day, include_today=True)
         if day not in calendar:
             raise ValueError(f"{day} 不是已确认的交易日")
+        self._set_runtime_calendar(calendar)
 
         if day < today or (day == today and clock is not None):
             # 历史（或今日回放）：必须指定 --at，只取对应时点及之前的行情。
@@ -122,6 +128,7 @@ class LiveTrader:
 
         with resource_lock("signal_ledger", "global"):
             calendar, target, until = self._realtime_window(trade_date)
+            self._set_runtime_calendar(calendar)
             return self._run_cycle(trade_date, target, until, calendar)
 
     def _realtime_window(self, day: str):

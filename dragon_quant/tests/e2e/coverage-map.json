@@ -369,6 +369,7 @@
         "flags": [
           "--all",
           "--date",
+          "--evidence-strategy",
           "--from",
           "--help",
           "--json",
@@ -866,6 +867,7 @@
         "flags": [
           "--astra-shadow",
           "--config",
+          "--continuous",
           "--detach",
           "--help",
           "--json",
@@ -931,6 +933,7 @@
           "--account-id",
           "--astra-shadow",
           "--config",
+          "--continuous",
           "--dry-run",
           "--endpoint",
           "--help",

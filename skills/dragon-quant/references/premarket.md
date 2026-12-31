@@ -4,26 +4,25 @@
 
 ## 工作流
 
-1. `dragon-quant premarket [--date D] --json`。T0：不写库、不触网、不重算、不新增表。
+1. `dragon-quant premarket [--date T] --json`。T0：不写库、不触网、不重算、不新增表。先定日期与动作：D=复盘日、T=竞价与盘前目标交易日，日期严格匹配、不猜自然日/年份（跨周末例：2025-11-22 周六查 2025-11-21 复盘与 2025-11-24 盘前，D=20251121、T=20251124）；已存复盘（D）用 T0 `research query --dataset prep_snapshots --from D --to D --fields trade_date,result --json`，已存竞价（T）用 `research query --dataset auction_snapshots --from T --to T --fields trade_date,analysis --json`（同一天多行按 `research schema` 含 `code` 标识并核对 `trade_date` 为 T；大字段 `result`/`analysis` 必须显式 `--fields`）只读解读、不重写旧快照；明确要求生成/采集/重算才按 T1。`premarket` 不接受未来日期，`auction` 无 `--date`（不虚构）；历史 `prep --date D` 不受当日 16:40 门禁，历史 T 缺竞价不得用当日 `auction` 采集补历史，`--recompute` 需明确授权。
 2. 先读闸门：`data_quality.status / plan_usable / auction_usable / degraded`；`prep.strictness`（`latest_strictly_before` / `proven_not_t_minus_1` / `unknown`；`unknown` 不得声称严格 T-1）与 `prep.proven_gap`；`prep.pit_status / prep.late_written / prep.reconstructed`；`auction.state`。`proven_gap=true`、`plan_usable=false` 或晚写/血缘冲突（`prep_written_after_auction` / `prep_frozen_lineage_conflict`）时每只候选最多 `observe_only`，`blocked_by` 给出原因，不得条件建仓。
 3. **信息截止** `info_cutoff` = 本次运行；三个时点分开：`prep.frozen_at`（T-1 决策）、`prep.created_at`（快照写入）、`auction.as_of`（09:25 语义时点）；`auction.positions[].created_at` 是快照写入时间，`evidence.last_time` 才是盘口末笔。PIT 以目标交易日 09:25 为截止：晚于该时点写入的 prep 快照默认只可回顾，仅当 `prep_lineage` 为 `source=auction_collect`、日期/写入时间/frozen 时间一致、非空 hash 匹配、`captured_at ≤ 09:25`、`prep_created_at ≤ captured_at` 且真实 positions 非空时才能认证；历史重建快照 `reconstructed.retrospective=true` 与其 `created_at` 均为重算事实，不得冒充当时冻结血缘。
-4. 09:25 前只出无竞价版，写「竞价尚未形成」；结尾主动建议 09:25 后先运行 `auction` 采集竞价终态，再重生成。09:25 后先跑 `premarket` 检查 `auction.state`：`ready / partial` 直接生成；缺失 / 不可用则按下方「09:25 竞价流程」主动建议运行 `auction`（T1，需用户授权该动作），成功后重跑 `premarket`；**不得倒填**。
+4. 仅 T 为当日适用：09:25 前只出无竞价版，写「竞价尚未形成」；结尾主动建议 09:25 后先运行 `auction` 采集竞价终态，再重生成。09:25 后先跑 `premarket`（T0），按 `auction.state` + `data_quality.auction_usable` + 逐票可用性：`ready` 直接生成；`partial` 只引用逐票可用标的、不外推未覆盖标的；缺失 / 不可用则按下方「09:25 竞价流程」主动建议运行 `auction`（T1，需用户授权该动作）一次，成功后重跑 `premarket`；**不得倒填**。历史 T 缺失竞价只读已存快照，不建议采集。
 5. 外部证据按 `references/evidence.md` 采集；缺失只降低情景覆盖。
-6. 默认一屏结论；用户要求完整报告时按下方八段模板输出，事实 / 工作假设 / 行动分栏，每段末尾写「待验证/证伪」。
-7. 用户问「盘中怎么做」时，只按第 5 段时间表解释当前时点该看什么；不新造行情、不新造阈值、不宣布未验证的 confirmed。
+6. 默认首屏只给一页结论（动作上限 / 风险预算 / 必验问题 / 不做什么）；用户要求完整/展开时按下方同一八段模板输出（不另造口径），事实 / 工作假设 / 行动分栏，每段末尾写「待验证/证伪」。用户问「盘中怎么做」时，只按第 5 段时间表解释当前时点该看什么；不新造行情、不新造阈值、不宣布未验证的 confirmed。
 
-## 09:25 竞价流程（主动建议 + 用户确认）
+## 09:25 竞价流程（仅 T 为当日时适用；历史只读缺失不建议采集）
 
+- **仅 T 为当日适用**：历史 T 缺竞价只读已存快照（必要时明确授权重算），不建议也不运行 `auction` 采集。
 - **09:25 前**：只运行 `premarket`（T0），输出无竞价版；结尾必须建议「09:25 后先运行 `auction` 采集竞价终态，再重新生成盘前预案」。不运行 `auction`。
 - **09:25 后**：
-  1. 先运行 `premarket`（T0）检查 `auction.state`。
-  2. `ready / partial` → 直接生成有竞价版。
-  3. 缺失 / 不可用 → **主动建议**运行 `auction`（T1，会写 `assets.db`），话术：「将执行 auction，会写入本地数据库 assets.db，范围 <日期> 的 09:25 竞价终态。是否继续？」
-  4. 只有用户明确授权该动作后才执行；不自动加 `--force`；成功后重跑 `premarket`，确认 `auction.state` 可用，再生成最终预案。
-  5. 用户拒绝，或用户自行执行 `! dragon-quant auction` → 输出无竞价版，写明「竞价缺失」。
-- **失败/降级**：`auction` 失败、空池、部分数据 → 如实报告并回退无竞价版；不伪造竞价事实；不自动重试 `--force`。
-- **顺序**：最终预案必须在 `auction` 完成后生成；先出的无竞价版不能直接套用竞价结果，必须重跑 `premarket`。
-- **限制**：Agent 不能自行等到 09:25；只能在被调用时按上述顺序建议。需要全自动时由外部定时任务或用户自行运行 `auction`，编排模板见 `references/schedule.md`。
+  1. 先运行 `premarket`（T0）检查 `auction.state`、`data_quality.auction_usable` 与逐票可用性。
+  2. `ready` → 直接生成有竞价版；`partial` → 只引用逐票可用标的，不外推未覆盖标的（不将其当缺失/看空）。
+  3. 缺失 / 不可用 → **主动建议**运行 `auction`（T1，会写 `assets.db`）一次，话术：「将执行 auction，会写入本地数据库 assets.db，范围 <日期> 的 09:25 竞价终态。是否继续？」
+  4. 只有用户明确授权该动作后才执行；不自动加 `--force`；成功后重跑同 T `premarket`，确认竞价状态可用，再生成最终预案；已有范围授权不重复询问。
+  5. 用户拒绝 → 不写入，输出无竞价版并说明缺失范围；用户自行执行 `! dragon-quant auction` 并完成后 → 重读同 T `premarket` 再生成，不得一概写「竞价缺失」。
+- **失败/降级与缺失纪律**：`auction` 失败、空池、部分数据 → 如实报告并按逐票可用性回退无竞价版；不伪造竞价事实；不自动重试 `--force`；缺失不强制补采、不循环重试；当前交易日已授权采集后只需一次同 T `premarket` 关联（09:30 后仍用 09:25 终态）。
+- **顺序与限制**：最终预案必须在 `auction` 完成后生成；先出的无竞价版不能直接套用竞价结果，必须重跑 `premarket`。Agent 不能自行等到 09:25，只能在被调用时按上述顺序建议；需要全自动时由外部定时任务或用户自行运行 `auction`，编排模板见 `references/schedule.md`。
 
 ## 输出用语（报告正文只写汉语）
 
@@ -68,15 +67,11 @@
 
 ## 硬约束
 
-- 事实栏只写 CLI 字段 / 数值 / 来源 / 时点；推断必须进「工作假设」并可被证伪。
-- 缺失写「缺失 / 不可用 / 不在本次数据范围」，不补 0、不写「弱 / 看空 / 中性」。
-- `cache=unknown` 与 `trading_day_verified=false` 是已知限制，不当作降级。
-- `position_pct=0` 写「不建议新建仓，**不是清仓**」；`null` 写「无法给出，只观察」。
-- `auction.state` ∈ `missing / not_ready / corrupt / read_error / partial / ready`；只有 `ready / partial` 可作竞价事实，其余只观察，**不等于看空**。
+- 事实栏只写 CLI 字段 / 数值 / 来源 / 时点；推断必须进「工作假设」并可被证伪；缺失写「缺失 / 不可用 / 不在本次数据范围」，不补 0、不写「弱 / 看空 / 中性」。
+- `cache=unknown` 与 `trading_day_verified=false` 是已知限制，不当作降级；`position_pct=0` 写「不建议新建仓，**不是清仓**」，`null` 写「无法给出，只观察」。
+- `auction.state` ∈ `missing / not_ready / corrupt / read_error / partial / ready`；只有 `ready / partial` 可作竞价事实（`partial` 仅逐票可用标的，依 `data_quality.auction_usable` 与逐票可用性，不外推未覆盖标的），其余只观察，**不等于看空**。
 - 四态 `confirmed / weakened / invalidated / unknown` 只做条件预告；完整判定属于 次一交易日收盘反馈。
-- `gap_high` 之上只写追价警戒 / 等待复核，不发明买点。
-- 持仓退出只归现有卖出规则；`premarket` 不自动交易、不输出买卖指令。
-- 不新增评分、不重排候选、不按分数排买入优先序。
+- `gap_high` 之上只写追价警戒 / 等待复核，不发明买点；持仓退出只归现有卖出规则，`premarket` 不自动交易、不输出买卖指令；不新增评分、不重排候选、不按分数排买入优先序。
 - 作战卡字段填不满（触发 / 失效 / 单票建议仓位 / 时间窗）→ 标「观察卡」，不得写成可执行卡。
 
 ---

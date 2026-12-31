@@ -46,8 +46,8 @@
 
 **来源路由**（避免重复运行与误用未发生数据）：
 
-- 已有本次 `prep --json`：复用其 `strategy_context`（`context_version="sc_v1"`）与顶层 `review` / `sentiment` / `review_candidates` / `candidates` / `dragon_source`。
-- 没有对应复盘日 D 的 `prep` 结果：先探测既有 T0 `research schema` / `research query` 能力，用 `dragon-quant research query --dataset prep_snapshots --from D --to D --fields trade_date,result --json` 读回已存完整快照，核对行与 `result.trade_date` 均为 D；空集、错误、已存版本不支持均如实降级。D 由用户指定或实际复盘日期确定。若只问最新已存复盘，可在请求日期上限内通过同一查询的日期降序与 `--limit 1` 获取并明确标实际复盘日；确认是否符合用户请求，不冒充今日。目标日 T 已到时也可用 T0 `premarket --date T --json` 读取 `prep.result`，并核验上一复盘日。premarket 不接受未来日期。**不要**为了拿上下文重跑会写库的 `prep`。
+- 已有本次 `prep --json`：复用其 `strategy_context`（`context_version="sc_v1"`）与顶层 `review` / `sentiment` / `review_candidates` / `candidates` / `dragon_source`。只查已有复盘/竞价/计划属 T0 只读（不重跑写命令、不改写旧快照）；明确要求生成/采集/重算才按 T1 授权。
+- 没有对应复盘日 D 的 `prep` 结果：先探测既有 T0 `research schema` / `research query` 能力，用 `dragon-quant research query --dataset prep_snapshots --from D --to D --fields trade_date,result --json` 读回已存完整快照，核对行与 `result.trade_date` 均为 D；空集、错误、已存版本不支持均如实降级。D 由用户指定或实际复盘日期确定（不猜自然日/年份；可跨周末：如 2025-11-22 查询时 2025-11-21 复盘对应 D=20251121、2025-11-24 盘前目标 T=20251124）。只读查已存竞价用 `research query --dataset auction_snapshots --from T --to T --fields trade_date,analysis --json`（T 为竞价与盘前目标交易日；同一天多行按 `research schema` 含 `code` 标识并核对 `trade_date` 为 T；字段按 `research schema`，大字段 `result`/`analysis` 必须显式 `--fields`，默认省略不等于无数据）；`auction` 无 `--date`，历史 T 缺竞价不得用当日采集补历史，`--recompute` 需明确授权。若只问最新已存复盘，可在请求日期上限内通过同一查询的日期降序与 `--limit 1` 获取并明确标实际复盘日；确认是否符合用户请求，不冒充今日。目标日 T 已到时也可用 T0 `premarket --date T --json` 读取 `prep.result`，并核验上一复盘日。premarket 不接受未来日期。**不要**为了拿上下文重跑会写库的 `prep`。
 - 只读 `premarket` 时以 `prep.trade_date` / `prep.result.trade_date` 为复盘日、以 `trade_date` 为目标交易日；区分 `prep` 已发生的 T 日字段与 T+1 尚未发生的 `feedback` / `plan_review`，后者不得当已发生证据。
 - 默认输出骨架只有 `references/reports.md` 的 prep 固定四段；完整报告 = 同一骨架 + 诊断明细，不另设第二套段数模板。用户只要 `auction` 时按 `references/reports.md` 的 auction 四段，不走盘前八段或外部证据。
 

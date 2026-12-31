@@ -892,12 +892,14 @@ Use \"dragon-quant <command> -h\" for command-specific help.
   dragon-quant sim-trade start                 # 人读终端：就绪后自动进入只读实时监控（Ctrl+C 仅退监控）
   dragon-quant sim-trade start --detach        # 人读终端：仅启动并返回，不进入监控
   dragon-quant sim-trade start --json
+  dragon-quant sim-trade start --yes --json    # 非交互/JSON：授权自动安装 Windows 本地 gm sidecar
   dragon-quant sim-trade status --json
   dragon-quant sim-trade stop --json
   dragon-quant sim-trade logs --date 2026-12-26 --level error --json
   dragon-quant sim-trade logs --follow --json
   dragon-quant sim-trade run --once --dry-run
   dragon-quant sim-trade run --poll-seconds 60
+  dragon-quant sim-trade run --yes --json      # 非交互/JSON：授权自动安装 Windows 本地 gm sidecar
 """,
     )
     sim_subs = sim_p.add_subparsers(dest="sim_trade_action", metavar="<action>")
@@ -907,7 +909,9 @@ Use \"dragon-quant <command> -h\" for command-specific help.
         usage="dragon-quant sim-trade start [options]",
         description="以当前生效仿真账户配置启动受管独立子进程；重复 start 不新开进程；15:00 后拒绝。"
                     "普通交互式终端就绪后自动进入只读实时中文监控（Ctrl+C 仅退出监控，后台交易继续）；"
-                    "非 TTY、--detach 或 --json 保持一次性启动输出。",
+                    "非 TTY、--detach 或 --json 保持一次性启动输出。"
+                    "Windows 无显式 sidecar_cmd 且本地安装缺失/不可用时需授权安装隔离 gm sidecar"
+                    "（交互 TTY 默认 Y，非交互/--json 需 --yes）；macOS 无显式配置返回结构化错误并指向部署文档。",
     )
     sim_start.add_argument("--workspace", default=None, help="workspace 路径")
     sim_start.add_argument("--strategy", default=None,
@@ -919,6 +923,9 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                            help="启动成功后立即返回（不进入实时终端监控；后台受管交易继续）")
     sim_start.add_argument("--astra-shadow", action="store_true",
                            help="显式开启 Astra 影子观察旁路（固定冻结 A；默认关闭）")
+    sim_start.add_argument("--yes", action="store_true",
+                           help="非交互/--json 下显式授权自动安装/修复 Windows 本地 gm sidecar"
+                                "（仅 Windows 无显式 sidecar_cmd 时生效）")
     sim_start.add_argument("--json", dest="json", action="store_true",
                            help="机器可读输出")
     sim_status = sim_subs.add_parser(
@@ -1014,6 +1021,9 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                          help="本地策略 ID（builtin:... / user:...；不同于掘金策略 ID --strategy-id）")
     sim_run.add_argument("--astra-shadow", action="store_true",
                          help="显式开启 Astra 影子观察旁路（固定冻结 A；默认关闭）")
+    sim_run.add_argument("--yes", action="store_true",
+                         help="非交互/--json 下显式授权自动安装/修复 Windows 本地 gm sidecar"
+                              "（仅非 dry-run、Windows 无显式 sidecar_cmd 时生效）")
     sim_run.add_argument("--json", dest="json", action="store_true",
                          help="机器可读输出")
     sim_run.add_argument("--account-id", default=None,
@@ -1025,7 +1035,7 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     sim_run.add_argument("--endpoint", default=None,
                          help="掘金终端服务地址 HOST:PORT")
     sim_run.add_argument("--sidecar-cmd", default=None,
-                         help="sidecar 启动命令（默认当前 python + jimeng_sidecar.py）")
+                         help="显式 sidecar 命令（Windows 默认本地安装，macOS 需配置 SSH 或其他命令）")
 
     sim_cfg = sim_subs.add_parser(
         "config", help="模拟账户配置 set/show/clear",

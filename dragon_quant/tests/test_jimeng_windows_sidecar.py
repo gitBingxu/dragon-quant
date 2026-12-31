@@ -13,15 +13,19 @@ from pathlib import Path
 import pytest
 
 from dragon_quant.sim_trade import config as sim_config
+from dragon_quant.sim_trade import jimeng_sidecar
 from dragon_quant.sim_trade.broker import BrokerError
 from dragon_quant.sim_trade.jimeng import JimengSidecarBroker
 
 REPO = Path(__file__).resolve().parents[2]
 BUILD_SCRIPT = REPO / "scripts" / "build_jimeng_sidecar_windows_bundle.py"
-PS1 = REPO / "scripts" / "setup_jimeng_sidecar_windows.ps1"
-CMD = REPO / "scripts" / "setup_jimeng_sidecar_windows.cmd"
-SIDECAR = REPO / "dragon_quant" / "sim_trade" / "jimeng_sidecar.py"
-STUB = REPO / "dragon_quant" / "sim_trade" / "gm_strategy_stub.py"
+PACKAGE_DIR = REPO / "dragon_quant" / "sim_trade"
+PS1 = PACKAGE_DIR / "setup_jimeng_sidecar_windows.ps1"
+CMD = PACKAGE_DIR / "setup_jimeng_sidecar_windows.cmd"
+WRAPPER_CMD = REPO / "scripts" / "setup_jimeng_sidecar_windows.cmd"
+WRAPPER_PS1 = REPO / "scripts" / "setup_jimeng_sidecar_windows.ps1"
+SIDECAR = PACKAGE_DIR / "jimeng_sidecar.py"
+STUB = PACKAGE_DIR / "gm_strategy_stub.py"
 FAKE_SIDECAR = REPO / "dragon_quant" / "tests" / "e2e" / "fixtures" / "fake_jimeng_sidecar.py"
 TRACKED_BUNDLE = REPO / "artifacts" / "dragon-quant-windows-sidecar.zip"
 README = REPO / "README.md"
@@ -121,9 +125,24 @@ def test_windows_installer_scripts_static_contract():
     assert "setup_jimeng_sidecar_windows.ps1" in cmd
     assert "-ExecutionPolicy Bypass -File" in cmd
     assert "exit /b %RC%" in cmd
+    # scripts/ 旧入口仅为薄兼容 wrapper，指向唯一 canonical 包资源，不维护副本
+    old_cmd_bytes = WRAPPER_CMD.read_bytes()
+    old_ps1_bytes = WRAPPER_PS1.read_bytes()
+    assert all(byte < 128 for byte in old_cmd_bytes)
+    assert all(byte < 128 for byte in old_ps1_bytes)
+    old_cmd = old_cmd_bytes.decode("ascii")
+    old_ps1 = old_ps1_bytes.decode("ascii")
+    assert r"dragon_quant\sim_trade\setup_jimeng_sidecar_windows.cmd" in old_cmd
+    assert r"dragon_quant\sim_trade\setup_jimeng_sidecar_windows.ps1" in old_ps1
+    assert "exit /b %ERRORLEVEL%" in old_cmd
+    assert "& $canonical @args" in old_ps1
+    assert "Assert-X64Windows" not in old_ps1
+    assert "Start-Process" not in old_ps1
     build_script = BUILD_SCRIPT.read_text(encoding="utf-8")
     assert "/private/tmp/dq-gmtrade-20261230" not in build_script
     assert 'DEFAULT_OUTPUT = REPO / "artifacts" / "dragon-quant-windows-sidecar.zip"' in build_script
+    assert 'PACKAGE_DIR = REPO / "dragon_quant" / "sim_trade"' in build_script
+    assert 'REPO / "scripts" / "setup_jimeng_sidecar_windows' not in build_script
     readme = README.read_text(encoding="utf-8")
     assert "/private/tmp/dq-gmtrade-20261230" not in readme
     assert "artifacts/dragon-quant-windows-sidecar.zip" in readme
@@ -323,6 +342,35 @@ def test_remote_like_sidecar_error_does_not_resend_order(monkeypatch, tmp_path):
     assert calls[-1]["method"] == "shutdown"
 
 
+def _gm_import_module_name(filename, sys_path):
+    """Mirror observed gm.api.run prefix mapping to import_module name (offline)."""
+    normalized = [entry.replace("\\", "/") for entry in sys_path]
+    prefix = max((os.path.commonprefix([entry, filename])
+                  for entry in normalized), key=len)
+    module = filename.replace(prefix, "", 1).lstrip("/")
+    if module.endswith(".py"):
+        module = module[:-3]
+    return module.replace("/", ".").replace("\\", ".")
+
+
+def test_windows_stub_path_normalized_for_gm_import_and_posix_unchanged():
+    sidecar_dir = r"C:\Users\bing\AppData\Local\dq-gm-sidecar"
+    raw_stub = sidecar_dir + r"\gm_strategy_stub.py"
+    windows_sys_path = [sidecar_dir, sidecar_dir + r"\.venv\Lib\site-packages"]
+    # 未规范化时复现真实 Windows 失败：gm 按 '/' 前缀匹配后映射成 .Users.bing...
+    buggy = _gm_import_module_name(raw_stub, windows_sys_path)
+    assert buggy == ".Users.bing.AppData.Local.dq-gm-sidecar.gm_strategy_stub"
+    normalized = jimeng_sidecar._stub_import_path(raw_stub, separator="\\")
+    assert normalized == "C:/Users/bing/AppData/Local/dq-gm-sidecar/gm_strategy_stub.py"
+    # 保留原绝对文件位置，且 gm 的前缀映射得到可导入的 gm_strategy_stub。
+    assert normalized.startswith("C:/Users/bing/AppData/Local/dq-gm-sidecar/")
+    assert _gm_import_module_name(normalized, windows_sys_path) == "gm_strategy_stub"
+    local_stub = str(SIDECAR.with_name("gm_strategy_stub.py").resolve())
+    assert jimeng_sidecar._stub_import_path(local_stub) == local_stub.replace(os.sep, "/")
+    if os.sep == "/":
+        assert jimeng_sidecar._stub_import_path(local_stub) == local_stub
+
+
 def _write_fake_gm(root: Path) -> None:
     (root / "gm" / "model").mkdir(parents=True)
     (root / "gm" / "__init__.py").write_text(
@@ -346,6 +394,10 @@ def _write_fake_gm(root: Path) -> None:
         "        self.running = True\n"
         "    def run(self, strategy_id, filename, mode, token, serv_addr):\n"
         "        from gm.model.storage import context\n"
+        "        filename_log = os.environ.get('DQ_TEST_RUN_FILENAME')\n"
+        "        if filename_log:\n"
+        "            with open(filename_log, 'w', encoding='utf-8') as fh:\n"
+        "                fh.write(filename)\n"
         "        context.inside_accounts[os.environ['DQ_TEST_ACCOUNT']] = {}\n"
         "        while self.running:\n"
         "            time.sleep(0.01)\n"
@@ -369,8 +421,10 @@ def test_actual_sidecar_main_fd_redirect_utf8_and_shutdown(monkeypatch, tmp_path
     fake_gm = tmp_path / "fake_gm"
     _write_fake_gm(fake_gm)
     account_id = "acct-测试-UTF8"
+    run_log = tmp_path / "run_filename.txt"
     monkeypatch.setenv("PYTHONPATH", str(fake_gm))
     monkeypatch.setenv("DQ_TEST_ACCOUNT", account_id)
+    monkeypatch.setenv("DQ_TEST_RUN_FILENAME", str(run_log))
     cfg = _cfg(account_id=account_id, sidecar_cmd=shlex.join(
         [sys.executable, "-X", "utf8", "-u", str(SIDECAR)]))
     with JimengSidecarBroker(cfg, login_timeout=15.0) as broker:
@@ -383,3 +437,8 @@ def test_actual_sidecar_main_fd_redirect_utf8_and_shutdown(monkeypatch, tmp_path
     # 模拟 gm 打印的伪造 JSON 未进入协议流（否则 hello protocol=999 会失败）；
     # 同时验证 redirect 后 stderr 收到 gm 噪声。
     assert any("protocol" in line for line in broker._stderr_tail)
+    expected_stub = str(SIDECAR.with_name("gm_strategy_stub.py").resolve()).replace(
+        os.sep, "/")
+    actual_stub = run_log.read_text(encoding="utf-8")
+    assert actual_stub == expected_stub
+    assert "\\" not in actual_stub

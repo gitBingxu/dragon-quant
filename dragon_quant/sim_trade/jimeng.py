@@ -10,13 +10,11 @@ from __future__ import annotations
 import collections
 import json
 import queue
-import shlex
 import subprocess
-import sys
 import threading
 import time
-from pathlib import Path
 
+from dragon_quant.sim_trade import sidecar_setup
 from dragon_quant.sim_trade.broker import BrokerError
 from dragon_quant.sim_trade.trust import config_simulation_authorization
 
@@ -53,13 +51,8 @@ class JimengSidecarBroker:
 
     # ── 启动/关闭 ─────────────────────────────────────────────────────────
     def _command(self) -> list[str]:
-        if self._sidecar_cmd:
-            cmd = shlex.split(self._sidecar_cmd)
-        else:
-            cmd = [sys.executable, str(Path(__file__).with_name("jimeng_sidecar.py"))]
-        if not cmd:
-            raise BrokerError("bad_config", "sidecar 启动命令为空")
-        return cmd
+        # 平台路由/默认命令只在执行时解析；显式 sidecar_cmd 始终优先。
+        return sidecar_setup.resolve_sidecar_argv(self._sidecar_cmd)
 
     def _tail_text(self) -> str:
         return "\n".join(self._stderr_tail)

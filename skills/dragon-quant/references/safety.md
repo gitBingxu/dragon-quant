@@ -41,7 +41,7 @@
 | research | experiments list/show --run-id/--experiment-id | T0 | 只读已存报告，不重算、不建锁 |
 | research | experiments run --run-id --confirm --strategy-param | T1 | 冻结期初与上游、本地行情、单飞；必须真实 run_id 与 --confirm |
 | sim-trade | status --account-id --json / logs --account-id --run-id --date --level --event --order-id --tail --follow --json / config show --json / check --json | T0 | 全部只读：status 零 mkdir/零写入、无需 token（只解析 account_id，不校验/输出 token 值）；check 只读登录与原始字段校验、可能较慢、不下单不写账本；config show 仅掩码；logs 只读事件 JSONL、零写入零清理，日志不驱动重试/不改许可 |
-| sim-trade | start --workspace --strategy --config --poll-seconds --json / stop --account-id --json | T1 | 仅仿真账户；显式开启/停止即本动作授权，不反复确认；start 仅确认账户锁/专属租约与正确账户后才 running，starting 未就绪不新开，锁/预留占用或未知不覆盖；stop 协作停止保留已有委托/持仓，仅精确目标终态且锁/租约释放并 verified_stopped 才报成功，否则 pending |
+| sim-trade | start --workspace --strategy --config --poll-seconds --detach --yes --json / stop --account-id --json | T1 | 仅仿真账户；显式开启/停止即本动作授权，不反复确认；`start --yes` 明确仅授权 Windows 本地默认 gm sidecar 隔离安装/修复（非交互/--json 必需，交互 TTY 默认 Y，失败/拒绝不假成功、不启动 worker；不修改 endpoint/sidecar_cmd/授权绑定）；macOS 无显式 sidecar_cmd 报 `sidecar_setup_required` 时只按 docs/guides/sim-trade-setup.md 指引配置 Windows SSH 或显式 Docker（可让 Agent 按文档协助，不在聊天索取 token）；start 仅确认账户锁/专属租约与正确账户后才 running，starting 未就绪不新开，锁/预留占用或未知不覆盖；stop 协作停止保留已有委托/持仓，仅精确目标终态且锁/租约释放并 verified_stopped 才报成功，否则 pending |
 | sim-trade | config set --account-id --token-stdin --strategy-id --endpoint --sidecar-cmd --json | T1 | 局部更新配置；token 只能通过安全无回显 stdin 输入，不进聊天/argv/日志；已存在掩码 token 不重复索取 |
 <!-- safety:end -->
 
@@ -75,5 +75,5 @@
 - 把 `dashboard` 说成启动即“会回测/会写业务记录”，或伪造已经打开浏览器；启动本身不回测/不写业务记录，BS 派生数据生成需显式 opt-in 并按 T1 确认。
 - 在显式关闭 `--workspace-writes`（`--no-workspace-writes` 或 `DQ_DASHBOARD_WORKSPACE_WRITES=0`）时声称 Web 可变更/执行用户策略；本机 CLI 默认允许，程序化入口仍默认关闭。
 - 把 `research experiments run` 说成只读，或在没有真实 `run_id` 时猜「最新批次就是本次」。
-- 自动安装/升级 Python 包（含 `dashboard --yes` 与 `DQ_WEB_AUTO_INSTALL=1`），或执行 `npm publish`、`git commit`、`git push`、PR。
+- 自动安装/升级 Python 包（含 `dashboard --yes` 与 `DQ_WEB_AUTO_INSTALL=1`；`sim-trade start --yes` 仅限用户明确授权的 Windows 本地 gm sidecar 隔离安装，不得延伸为其它安装/升级），或执行 `npm publish`、`git commit`、`git push`、PR。
 - 对 `sim-trade` 执行实盘账户、手工下单、代撤单/清仓、清配置或恢复等未开放动作；把 `start` 的 spawn 当成 running，把 `stop` 的 pending 说成已停止，或在回测/复盘/分析中隐式开启、跨日自动重启。

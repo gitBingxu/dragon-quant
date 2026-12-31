@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """构建 Windows 原生 gm sidecar 可携带 ZIP 包。
 
-打包入口只复制仓库内维护的唯一源文件（两条 sidecar 源 + .cmd/.ps1），不维护副本。
+唯一源位于 ``dragon_quant/sim_trade/`` 包资源（.cmd/.ps1 + 两条 sidecar 源），
+随 wheel/sdist 分发；打包入口只读取该单源，不维护副本。
 默认输出到仓库跟踪的分发制品 artifacts/dragon-quant-windows-sidecar.zip；可用 --output 指定覆盖。
 """
 from __future__ import annotations
@@ -12,11 +13,12 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+PACKAGE_DIR = REPO / "dragon_quant" / "sim_trade"
 BUNDLE_FILES = {
-    "setup_jimeng_sidecar_windows.cmd": REPO / "scripts" / "setup_jimeng_sidecar_windows.cmd",
-    "setup_jimeng_sidecar_windows.ps1": REPO / "scripts" / "setup_jimeng_sidecar_windows.ps1",
-    "jimeng_sidecar.py": REPO / "dragon_quant" / "sim_trade" / "jimeng_sidecar.py",
-    "gm_strategy_stub.py": REPO / "dragon_quant" / "sim_trade" / "gm_strategy_stub.py",
+    "setup_jimeng_sidecar_windows.cmd": PACKAGE_DIR / "setup_jimeng_sidecar_windows.cmd",
+    "setup_jimeng_sidecar_windows.ps1": PACKAGE_DIR / "setup_jimeng_sidecar_windows.ps1",
+    "jimeng_sidecar.py": PACKAGE_DIR / "jimeng_sidecar.py",
+    "gm_strategy_stub.py": PACKAGE_DIR / "gm_strategy_stub.py",
 }
 DEFAULT_OUTPUT = REPO / "artifacts" / "dragon-quant-windows-sidecar.zip"
 FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)

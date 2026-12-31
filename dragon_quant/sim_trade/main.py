@@ -3693,6 +3693,56 @@ def _shadow_precheck(selection, strategy_params, *, cfg=None) -> dict:
         strategy_params=strategy_params)
 
 
+def shadow_preflight_info(selection, strategy_params) -> dict:
+    """start 影子启动前纯预检（与 lifecycle.start_run 同口径）。"""
+    try:
+        from dragon_quant.sim_trade.astra_shadow import identity as shadow_identity
+
+        return shadow_identity.validate_shadow_request(
+            selection, strategy_ref=None, cfg=None,
+            strategy_params=strategy_params)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "code": "astra_shadow_target_mismatch",
+            "reason": f"{type(exc).__name__}: {exc}",
+            "target_identity_digest": "",
+        }
+
+
+def _validate_run_window(*, once: bool, now: datetime) -> None:
+    """共享 run/once 时间窗口纯校验（前置 preflight 与内部复核共用）。"""
+    time_str = now.strftime("%H:%M:%S")
+    if once:
+        if time_str < "09:25:00":
+            raise ValueError("当前尚未开盘（09:25 集合竞价后开始），请稍后执行")
+        if not ("09:25:00" <= time_str < "11:30:00"
+                or "13:00:00" <= time_str < "15:06:00"):
+            if "11:30:00" <= time_str < "13:00:00":
+                raise ValueError("当前午间休市（11:30–13:00），请 13:00 后执行")
+            raise ValueError("当前已收盘，请在交易时段执行")
+        return
+    if time_str >= "15:06:00":
+        raise ValueError("当前已收盘，请在交易时段执行")
+
+
+def validate_run_preflight(*, once: bool, poll_seconds: int,
+                           astra_shadow: bool = False,
+                           selection=None, strategy_params=None,
+                           now: datetime | None = None) -> None:
+    """run CLI 安装前置校验：参数/影子策略/时间窗口（明确不可启动则不安装）。"""
+    if int(poll_seconds) < 5:
+        raise ValueError("--poll-seconds 不能小于 5")
+    if astra_shadow:
+        info = _shadow_precheck(selection, strategy_params, cfg=None)
+        if not info.get("ok"):
+            code = str(info.get("code") or "astra_shadow_target_mismatch")
+            reason = str(info.get("reason") or "影子观察目标不是固定 A")
+            raise ValueError(f"{code}: {reason}")
+    _validate_run_window(
+        once=bool(once), now=now if now is not None else _now(None))
+
+
 def _shadow_capture(session):
     return getattr(session, "_astra_shadow_capture", None)
 
@@ -4028,13 +4078,7 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
         now = _now(clock_obj)
         day = now.strftime("%Y-%m-%d")
         time_str = now.strftime("%H:%M:%S")
-        if time_str < "09:25:00":
-            raise ValueError("当前尚未开盘（09:25 集合竞价后开始），请稍后执行")
-        if not ("09:25:00" <= time_str < "11:30:00"
-                or "13:00:00" <= time_str < "15:06:00"):
-            if "11:30:00" <= time_str < "13:00:00":
-                raise ValueError("当前午间休市（11:30–13:00），请 13:00 后执行")
-            raise ValueError("当前已收盘，请在交易时段执行")
+        _validate_run_window(once=True, now=now)
         if dry_run:
             cal = resolve_trading_day(market_data, day, now=now)
             if cal["status"] == "non_trading_day":
@@ -4179,8 +4223,7 @@ def run_sim_trade(*, once: bool = False, dry_run: bool = False,
     custom_sleep = sleep is not None
     start_now = _now(clock_obj)
     start_day = start_now.strftime("%Y-%m-%d")
-    if start_now.strftime("%H:%M:%S") >= "15:06:00":
-        raise ValueError("当前已收盘，请在交易时段执行")
+    _validate_run_window(once=False, now=start_now)
     broker = None
     lock = _lock_for(account_id) if not dry_run else _NullLock()
     last_slot = None
@@ -4826,6 +4869,32 @@ def run_check(*, env: Mapping[str, str] | None = None,
         "authorization_source": ""}
     try:
         with lock:
+            if broker_factory is None and not str(
+                    getattr(cfg, "sidecar_cmd", "") or "").strip():
+                from dragon_quant.sim_trade import sidecar_setup
+
+                local_check = sidecar_setup.check_windows_default_sidecar(cfg)
+                if local_check is not None and not local_check.get("ok"):
+                    token = getattr(cfg, "token", "")
+                    message = lifecycle_mod.redact_text(
+                        str(local_check.get("error") or ""),
+                        [token] if token else [])
+                    payload = {
+                        "ok": False, "mode": "check", "state": "failed",
+                        "account_id": cfg.account_id, "identity_ok": False,
+                        "verified": False, "error": message[:500],
+                        "error_code": str(
+                            local_check.get("error_code")
+                            or "sidecar_setup_required"),
+                        "doc_url": str(
+                            local_check.get("doc_url")
+                            or sidecar_setup.SETUP_DOC_URL),
+                    }
+                    if local_check.get("probe") is not None:
+                        payload["sidecar_probe"] = local_check.get("probe")
+                    if astra_shadow and shadow_info is not None:
+                        payload["astra_shadow"] = shadow_info
+                    return payload
             factory = broker_factory or (
                 lambda: JimengSidecarBroker(
                     cfg, sidecar_cmd=cfg.sidecar_cmd or None))
@@ -4858,12 +4927,19 @@ def run_check(*, env: Mapping[str, str] | None = None,
     except BrokerError as exc:
         token = getattr(cfg, "token", "")
         message = lifecycle_mod.redact_text(str(exc), [token] if token else [])
+        error_code = getattr(exc, "code", "broker_error")
         payload = {
             "ok": False, "mode": "check", "state": "failed",
             "account_id": cfg.account_id, "identity_ok": False,
             "verified": False, "error": message[:500],
-            "error_code": getattr(exc, "code", "broker_error"),
+            "error_code": error_code,
         }
+        if error_code in ("sidecar_setup_required",
+                          "sidecar_platform_unsupported",
+                          "sidecar_setup_path_unavailable"):
+            from dragon_quant.sim_trade.sidecar_setup import SETUP_DOC_URL
+
+            payload["doc_url"] = SETUP_DOC_URL
         if astra_shadow and shadow_info is not None:
             payload["astra_shadow"] = shadow_info
         return payload

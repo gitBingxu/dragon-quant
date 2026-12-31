@@ -579,6 +579,11 @@ def _prepare_protocol_stream():
     return os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1, newline="\n")
 
 
+def _stub_import_path(path, separator=None):
+    """gm.api.run 会把 sys.path 统一为 '/' 后做前缀匹配，stub 路径须使用正斜杠。"""
+    return path.replace(os.sep if separator is None else separator, "/")
+
+
 def main():  # pragma: no cover - 由集成/E2E 通过子进程覆盖
     try:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
@@ -598,7 +603,8 @@ def main():  # pragma: no cover - 由集成/E2E 通过子进程覆盖
     if sidecar._exit_event.is_set() or not sidecar._params:
         return
     params = sidecar._params
-    stub = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gm_strategy_stub.py")
+    stub = _stub_import_path(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "gm_strategy_stub.py"))
     try:
         sys.argv = [sys.argv[0]]
         gm_ctx["basic"].run(

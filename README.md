@@ -145,14 +145,16 @@ npx dragon-quant-skills doctor                     # 检查安装完整性与 CL
 
 前置：Windows（实体机/虚拟机/云主机）上运行掘金终端并登录已注册账号，`账户管理 → 仿真账户 → 添加仿真账户`（柜台类型股票、**精准撮合**），并新建一个 Python 策略、切到「量化交易」关联该仿真账户；记下**仿真账户 ID**（账户管理→复制账户 ID）、**策略 ID**、**token**（系统设置→密钥管理）与终端所在机器的 `HOST:7001`。
 
-**推荐部署：Windows 原生 gm sidecar + Mac SSH（Mac 不运行 Docker、不 import gm）**。Windows 侧继续同机运行掘金终端（推荐 endpoint `127.0.0.1:7001`；若保留旧 `HOST:7001`，需确保 Windows 可访问）。先把 `scripts/` 打包成可携带 ZIP（仓库只维护一份 cmd/ps1 与两条 sidecar 源，不在 Windows 克隆仓库）：
+**平台默认路由（2026-12-31）**：完整部署/排错手册见 [docs/guides/sim-trade-setup.md](docs/guides/sim-trade-setup.md)（Windows 本地自动安装、Windows x64/UAC/掘金终端人工前置、macOS+Windows SSH 可信指纹/配置/只读 check、手工 ZIP、显式 Docker 回退与 `--yes` 非交互）。显式非空 `sidecar_cmd` 始终优先并跳过本地安装检查；Windows x64 无显式配置默认使用 `%LOCALAPPDATA%\dq-gm-sidecar` 独立 `.venv\Scripts\python.exe -X utf8 -u ...\jimeng_sidecar.py` 直接 argv（无需 SSH/服务），`start`/非 dry-run `run` 会先只读探测（仅 `hello`/`shutdown`，无 token/login）——健康直接启动，缺失/不兼容/损坏时交互 TTY 提示默认 Y，或非交互/`--json` 必须 `--yes` 授权（`start --yes --json` / `run --yes --json`）才自动安装/修复，安装日志只到 stderr 且 stdout JSON 纯净；并发安装按安装目录外资源锁串行，完成后独立复探测通过才继续，失败/拒绝/超时不会启动 worker。Windows ARM64/32 位默认明确不支持（显式自定义仍交给用户）；macOS 无显式配置返回结构化 `sidecar_setup_required` 与上述文档链接（提示可让 Agent 按文档配置 Windows 主机 SSH）；Linux 等其他平台保留既有默认。`status/stop/logs/config/help/--dry-run` 不探测/不安装，`check`/`recover`/`buy/sell --live` 只解析命令并在缺配置时给明确错误，不自动安装。
+
+**推荐部署：Windows 原生 gm sidecar + Mac SSH（Mac 不运行 Docker、不 import gm）**。Windows 侧继续同机运行掘金终端（推荐 endpoint `127.0.0.1:7001`；若保留旧 `HOST:7001`，需确保 Windows 可访问）。Windows CLI 同机可用 `sim-trade start`（交互默认 Y 或 `--yes`）自动准备本地隔离 sidecar；也可把唯一 canonical 包资源（`dragon_quant/sim_trade/setup_jimeng_sidecar_windows.{cmd,ps1}` + 两条 sidecar 源，`scripts/` 仅保留同源薄 wrapper）打包成可携带 ZIP，Windows 无需克隆仓库：
 
 ```bash
 .venv/bin/python scripts/build_jimeng_sidecar_windows_bundle.py
 # 默认更新仓库内跟踪的分发制品 artifacts/dragon-quant-windows-sidecar.zip；也可显式 --output /path/to/dragon-quant-windows-sidecar.zip
 ```
 
-仓库内可下载/定位的可分发包：[artifacts/dragon-quant-windows-sidecar.zip](artifacts/dragon-quant-windows-sidecar.zip)（由上述命令从唯一源重建，任何 sidecar/安装脚本改动都须同步重建保持一致）。把 ZIP 拷到 Windows 并解压，双击 `setup_jimeng_sidecar_windows.cmd`（可重跑；错误非零退出）或运行 PowerShell `-File .\setup_jimeng_sidecar_windows.ps1 [-InstallDir <目录>]`。脚本仅支持 x64 Windows（显式拒绝 32 位与 ARM64）：支持含空格安装路径；检测现有 CPython 3.10–3.13 x64（拒绝 PyPy/ARM64/32 位），缺少则从 python.org HTTPS 下载固定 `3.13.17` 安装包并核对官方发布页/Sigstore 的固定 SHA256 与 Python Software Foundation Authenticode，静默安装到 `<InstallDir>\python`（不改 PATH；默认 `<InstallDir>` 为 `%LOCALAPPDATA%\dq-gm-sidecar`）；创建独立 `.venv` 只安装固定 `gm==3.0.194`（仅二进制 wheel，拒绝 `--user`，不改系统 Python/PATH）；必要时校验并安装 Microsoft 官方 VC++ 2015-2022 x64 运行时（会提示 UAC）；复制当前 `jimeng_sidecar.py` / `gm_strategy_stub.py` 并执行离线 import/hello/shutdown 验证；最后打印建议的 Mac `sidecar_cmd`。**安装器不会启用/安装 SSH 服务、不会修改防火墙、authorized_keys、系统网络或凭证，也不会把 token 写入 argv/env/日志**；Windows 端需已有（或经用户另行授权后人工配置的）OpenSSH Server（默认 TCP 22）、用户公钥与所需防火墙/端口，首次连接前在 Windows/Mac 人工核验主机密钥指纹（例如 Windows `ssh-keygen -lf C:\ProgramData\ssh\ssh_host_ed25519_key.pub`）。ZIP 打包源与安装脚本均未在真实 Windows 上执行验证，实际 Windows/SSH 连接需待提供入口后验证。
+仓库内可下载/定位的可分发包：[artifacts/dragon-quant-windows-sidecar.zip](artifacts/dragon-quant-windows-sidecar.zip)（由上述命令从唯一包资源重建，与 PyPI wheel/sdist 的 `dragon_quant.sim_trade` 包资源字节一致，任意 cwd 可 materialize；任何 sidecar/安装脚本改动都须同步重建保持一致）。把 ZIP 拷到 Windows 并解压，双击 `setup_jimeng_sidecar_windows.cmd`（可重跑；错误非零退出）或运行 PowerShell `-File .\setup_jimeng_sidecar_windows.ps1 [-InstallDir <目录>]`。脚本仅支持 x64 Windows（显式拒绝 32 位与 ARM64）：支持含空格安装路径；检测现有 CPython 3.10–3.13 x64（拒绝 PyPy/ARM64/32 位），缺少则从 python.org HTTPS 下载固定 `3.13.17` 安装包并核对官方发布页/Sigstore 的固定 SHA256 与 Python Software Foundation Authenticode，静默安装到 `<InstallDir>\python`（不改 PATH；默认 `<InstallDir>` 为 `%LOCALAPPDATA%\dq-gm-sidecar`）；创建独立 `.venv` 只安装固定 `gm==3.0.194`（仅二进制 wheel，拒绝 `--user`，不改系统 Python/PATH）；必要时校验并安装 Microsoft 官方 VC++ 2015-2022 x64 运行时（会提示 UAC）；复制当前 `jimeng_sidecar.py` / `gm_strategy_stub.py` 并执行离线 import/hello/shutdown 验证；最后打印建议的 Mac `sidecar_cmd`。**安装器不会启用/安装 SSH 服务、不会修改防火墙、authorized_keys、系统网络或凭证，也不会把 token 写入 argv/env/日志**；Windows 端需已有（或经用户另行授权后人工配置的）OpenSSH Server（默认 TCP 22）、用户公钥与所需防火墙/端口，首次连接前在 Windows/Mac 人工核验主机密钥指纹（例如 Windows `ssh-keygen -lf C:\ProgramData\ssh\ssh_host_ed25519_key.pub`）。ZIP 打包源与安装脚本均未在真实 Windows 上执行验证，实际 Windows/SSH 连接需待提供入口后验证。
 
 ```bash
 # 1) 配置模拟账户（存 <DQ_DATA_DIR>/secrets/sim_trade.json，0600；也可用 DQ_JIMENG_* 环境变量）
@@ -184,6 +186,8 @@ dragon-quant sim-trade run --once --dry-run
 dragon-quant sim-trade start                   # 人读终端：就绪后自动进入只读实时中文监控（Ctrl+C 仅退监控，后台交易继续）
 dragon-quant sim-trade start --detach          # 人读终端：仅启动并返回，不进入监控；non-TTY/--json 默认一次性
 dragon-quant sim-trade start --json            # 15:00 后拒绝；不同策略/参数重复 start 报 strategy_mismatch
+dragon-quant sim-trade start --yes --json      # 非交互/JSON：授权自动安装/修复 Windows 本地 gm sidecar（日志仅 stderr）
+dragon-quant sim-trade run --yes --json        # 仅非 dry-run 生效：同一 Windows 本地 preflight 授权
 dragon-quant sim-trade status --json           # 只读零写入；区分 process_ready 与 business_status/tradable/买卖权限/提醒
 dragon-quant sim-trade logs --json               # 只读查询结构化事件日志（按账户/日期/运行隔离）
 dragon-quant sim-trade logs --follow             # 已有运行人工重连（human 中文只读监控；--json 保持 NDJSON）
@@ -206,7 +210,7 @@ dragon-quant sim-trade recover --order-id 12 --broker-order-id <券商委托ID>
 dragon-quant sim-trade recover --order-id 12 --confirm-not-sent --note "已核对券商无此单"
 ```
 
-数据流（Windows 原生 sidecar 为推荐主路径，旧 Docker 仅保留为可选回退）：
+数据流（Windows 原生 sidecar 为推荐主路径；Windows CLI 同机默认本地自动准备，Mac 侧经 SSH；旧 Docker 仅保留为可选回退）：
 
 ```mermaid
 flowchart LR

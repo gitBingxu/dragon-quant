@@ -5,3 +5,7 @@ prune skills
 prune test
 prune dragon_quant/tests
 prune node_modules
+include dragon_quant/sim_trade/setup_jimeng_sidecar_windows.cmd
+include dragon_quant/sim_trade/setup_jimeng_sidecar_windows.ps1
+include dragon_quant/sim_trade/jimeng_sidecar.py
+include dragon_quant/sim_trade/gm_strategy_stub.py

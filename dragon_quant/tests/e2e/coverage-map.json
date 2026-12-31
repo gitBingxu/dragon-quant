@@ -872,6 +872,7 @@
           "--poll-seconds",
           "--strategy",
           "--workspace",
+          "--yes",
           "-h"
         ]
       },
@@ -941,6 +942,7 @@
           "--strategy-id",
           "--token",
           "--workspace",
+          "--yes",
           "-h"
         ]
       },

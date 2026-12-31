@@ -225,6 +225,26 @@ def _stdout_is_tty() -> bool:
         return False
 
 
+def _setup_error_payload(action: str, preflight: dict) -> dict:
+    payload = {
+        "ok": False,
+        "action": action,
+        "state": "failed",
+        "error_code": str(preflight.get("error_code")
+                          or "sidecar_setup_error"),
+        "error": str(preflight.get("error") or "sidecar 准备失败"),
+        "doc_url": str(preflight.get("doc_url") or ""),
+        "setup_required": bool(preflight.get("setup_required")),
+        "platform": str(preflight.get("platform") or ""),
+        "install_dir": str(preflight.get("install_dir") or ""),
+    }
+    if preflight.get("probe") is not None:
+        payload["probe"] = preflight.get("probe")
+    if preflight.get("authorization"):
+        payload["authorization"] = str(preflight.get("authorization"))
+    return payload
+
+
 def _run_human_monitor(*, account_id, run_id, date, status_provider,
                        min_level="info", events=None, order_id=None,
                        tail=20, filtered=False, startup_payload=None):
@@ -264,6 +284,54 @@ def _handle_start(args, as_json: bool) -> None:
         if now.strftime("%H:%M:%S") >= "15:00:00":
             raise ValueError(
                 "当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
+        from dragon_quant.sim_trade import sidecar_setup
+
+        shadow_requested = bool(getattr(args, "astra_shadow", False))
+        shadow_precheck_failed = False
+        if shadow_requested:
+            try:
+                shadow_info = sim_main.shadow_preflight_info(
+                    selection_dict if selection_dict is not None else selection,
+                    strategy_params)
+                shadow_precheck_failed = not bool(shadow_info.get("ok"))
+            except Exception:  # noqa: BLE001
+                shadow_precheck_failed = True
+        if shadow_precheck_failed:
+            # 已知影子策略不匹配：不触发 sidecar 安装，交给 start_run 返回既有
+            # 结构化拒绝载荷（保持原有错误码/无副作用语义）。
+            preflight = {
+                "ok": True, "performed": False,
+                "skipped": "shadow_precheck_failed",
+            }
+        else:
+            preflight = sidecar_setup.preflight_sidecar_setup(
+                cfg, action="start",
+                assume_yes=bool(getattr(args, "yes", False)), as_json=as_json)
+            if not preflight.get("ok"):
+                payload = _setup_error_payload("start", preflight)
+                if as_json:
+                    print(json.dumps(payload, ensure_ascii=False, indent=2,
+                                     default=str))
+                else:
+                    print(f"⏸ 模拟交易未启动：{payload['error']}",
+                          file=sys.stderr)
+                sys.exit(1)
+            if preflight.get("performed"):
+                # 安装/探测完成后重新检查配置、策略与时间，再进入 start_run 的既有
+                # 生命周期锁/租约/账户身份/仿真/原始快照门禁（不绕过停止门禁）。
+                cfg = sim_main.load_config()
+                sim_main.validate_for_run(cfg)
+                strategy_params = _shared.load_strategy_params(
+                    getattr(args, "config", None))
+                selection = _resolve_selection(workspace, strategy)
+                selection_dict = None
+                if selection is not None:
+                    selection_dict = json.loads(json.dumps(
+                        selection.to_dict(), ensure_ascii=False, default=str))
+                now = runtime_clock.now(sim_main.SHANGHAI)
+                if now.strftime("%H:%M:%S") >= "15:00:00":
+                    raise ValueError(
+                        "当前已收盘（15:00 后不允许启动新模拟交易），请在下一交易日再试")
         track = (_stdout_is_tty() and not as_json
                  and not bool(getattr(args, "detach", False)))
         if track:
@@ -447,6 +515,7 @@ def _handle_check(args, as_json: bool) -> None:
 
 def _handle_run(args, services, as_json: bool) -> None:
     from dragon_quant.commands import _shared
+    from dragon_quant.sim_trade import main as sim_main
     from dragon_quant.sim_trade.main import (
         BrokerError, SimConfigError, SimTradeBusy, run_sim_trade,
     )
@@ -465,10 +534,46 @@ def _handle_run(args, services, as_json: bool) -> None:
             "endpoint": getattr(args, "endpoint", None),
             "sidecar_cmd": getattr(args, "sidecar_cmd", None),
         }
+        poll_seconds = int(getattr(args, "poll_seconds", 60))
+        if not bool(getattr(args, "dry_run", False)):
+            from dragon_quant.infra import clock as runtime_clock
+            from dragon_quant.sim_trade import sidecar_setup
+
+            if poll_seconds < 5:
+                raise ValueError("--poll-seconds 不能小于 5")
+            cfg_pre = sim_main.load_config(overrides=overrides)
+            sim_main.validate_for_run(cfg_pre)
+            sim_main.validate_run_preflight(
+                once=bool(getattr(args, "once", False)),
+                poll_seconds=poll_seconds,
+                astra_shadow=bool(getattr(args, "astra_shadow", False)),
+                selection=selection, strategy_params=strategy_params,
+                now=runtime_clock.now(sim_main.SHANGHAI))
+            preflight = sidecar_setup.preflight_sidecar_setup(
+                cfg_pre, action="run",
+                assume_yes=bool(getattr(args, "yes", False)),
+                as_json=as_json)
+            if not preflight.get("ok"):
+                payload = _setup_error_payload("run", preflight)
+                if as_json:
+                    print(json.dumps({"mode": "run", **payload},
+                                     ensure_ascii=False, default=str))
+                else:
+                    print(f"⏸ 模拟交易未执行：{payload['error']}",
+                          file=sys.stderr)
+                sys.exit(1)
+            if preflight.get("performed"):
+                # 安装/探测后重新解析当前策略选择与参数；run_sim_trade 内部
+                # 会重新加载配置并重新检查时间/账户锁/生命周期门禁。
+                selection = _resolve_selection(
+                    getattr(args, "workspace", None),
+                    getattr(args, "strategy", None))
+                strategy_params = _shared.load_strategy_params(
+                    getattr(args, "config", None))
         payload = run_sim_trade(
             once=bool(getattr(args, "once", False)),
             dry_run=bool(getattr(args, "dry_run", False)),
-            poll_seconds=int(getattr(args, "poll_seconds", 60)),
+            poll_seconds=poll_seconds,
             strategy_params=strategy_params,
             services=services,
             selection=selection,

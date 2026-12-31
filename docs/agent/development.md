@@ -87,6 +87,7 @@
 ## 打包边界
 
 - `docs/agent/*.md` 只服务 agent 与维护者，**不进入任何发布物**：npm 安装器白名单显式禁止 `docs/`（`test/packaging.test.mjs`），Python wheel 的 `packages.find` 只含 `dragon_quant` / `web_ui`。新增或修改本文档不会影响 `npm test` 与打包 E2E。
+- **sim-trade Windows sidecar 包资源**：`dragon_quant/sim_trade/setup_jimeng_sidecar_windows.{cmd,ps1}` 与 `jimeng_sidecar.py`、`gm_strategy_stub.py` 为唯一 canonical 源，经 `pyproject.toml` 的 `dragon_quant.sim_trade` `package-data` 与 `MANIFEST.in` 同时进入 wheel/sdist；`scripts/setup_jimeng_sidecar_windows.{cmd,ps1}` 仅为薄兼容 wrapper，`scripts/build_jimeng_sidecar_windows_bundle.py` 与运行时 `sidecar_setup.materialize_installer_bundle` 均只读该包资源（ZIP `artifacts/dragon-quant-windows-sidecar.zip` 与包资源字节一致）。`dragon_quant/tests/test_sim_trade_sidecar_setup.py` 覆盖平台路由、Windows 探测/授权安装/超时/并发锁/凭证脱敏、真实 CLI fake sidecar 集成、以及 wheel/sdist 构建与隔离 venv 从其他 cwd materialize 验证。
 
 ## 研究入口与 dashboard 只读启动（2026-11-05）
 

@@ -12,6 +12,12 @@
 - 不在回测、分析、复盘、因子等无关请求中隐式 `start`；不创建长期调度、不跨日自动重启；次日不会自动续跑。盘前/日历未确认时可等待但**禁止下单**；已确认非交易日拒绝启动（券商日历需有前后有效交易日佐证才判断假期，单边/无效日期一律待确认）；15:00 后拒绝启动。
 - Skill 只做路由与结果解释；实际账本/委托仍由既有 `run` 运行服务在模拟账户内执行，Skill 不直接发送个股委托。
 
+## 平台路由与 sidecar 自动准备（Windows 本地 / macOS 文档指引）
+
+- 显式非空 `sidecar_cmd`（CLI/env/文件）始终优先并跳过本地安装检查；Windows x64 无显式配置默认使用 `%LOCALAPPDATA%\dq-gm-sidecar` 的独立 `.venv` Python 直接 argv 启动（无需 SSH/服务）；Linux 等保留既有默认。
+- Windows 本地默认安装缺失/不兼容/损坏时，`sim-trade start`（及非 dry-run `run`）会先只读探测（仅 `hello`/`shutdown`，无 token/login）；已在交互 TTY 且非 `--json` 时提示默认 Y，非交互或 `--json` 模式**必须显式 `--yes`**（可 `start --yes --json`）授权安装/修复。`start --yes` 是本 Skill 可路由的唯一安装授权，日志只到 stderr、stdout JSON 纯净；失败/拒绝/超时（含 UAC/网络/重启需求）稳定失败且不启动 worker，不假成功；安装不改 `endpoint`/`sidecar_cmd`/授权绑定，不索取/回显 token。
+- macOS 无显式 `sidecar_cmd` 会返回结构化 `sidecar_setup_required` 与部署文档链接 `docs/guides/sim-trade-setup.md`：向用户说明按文档配置 Windows 主机 SSH 作为 `sidecar_cmd`（可让 Agent 按文档协助，但**不要**在聊天中索取或回显 token），或使用显式旧 Docker 回退；不要擅自改配置/绑定。`status/stop/logs/config/help` 不探测/不安装；`check` 只读探测与账户验证、不安装。
+
 ## 执行前检查（含旧 CLI/旧 sidecar 降级）
 
 1. `dragon-quant -v` 满足 `min-cli-version`；再对本次叶子取 `-h`（如 `sim-trade start -h`、`sim-trade status -h`），**不要用父级 `-h` 推断叶子存在**。

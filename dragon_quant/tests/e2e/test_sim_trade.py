@@ -29,7 +29,7 @@ def test_st1_help_lists_run_and_config_actions():
             assert action in top.stdout
         run_help = run_cli(box, ["sim-trade", "run", "-h"])
         assert run_help.returncode == 0, run_help.stderr
-        for flag in ("--once", "--dry-run", "--poll-seconds", "--sidecar-cmd"):
+        for flag in ("--once", "--dry-run", "--poll-seconds", "--sidecar-cmd", "--yes"):
             assert flag in run_help.stdout
         cfg_help = run_cli(box, ["sim-trade", "config", "-h"])
         assert cfg_help.returncode == 0, cfg_help.stderr
@@ -50,7 +50,7 @@ def test_st9_lifecycle_leaf_help_exposes_documented_flags():
     with sandbox("sim-st9", now=ST_OPEN) as box:
         expected = {
             "start": ("--workspace", "--strategy", "--config",
-                      "--poll-seconds", "--detach", "--json"),
+                      "--poll-seconds", "--detach", "--yes", "--json"),
             "status": ("--account-id", "--json"),
             "stop": ("--account-id", "--json"),
             "check": ("--json",),

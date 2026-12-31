@@ -57,6 +57,15 @@ from dragon_quant.review_account.evaluation import (  # noqa: E402
     period_ledger,
 )
 from dragon_quant.scan.storage.dragons import summarize_review_rows  # noqa: E402
+from dragon_quant.review_account import evaluation as evaluation_module  # noqa: E402
+from dragon_quant.research.account_analysis import (  # noqa: E402
+    build_account_analysis_bundle,
+    build_missing_run_analysis,
+)
+from dragon_quant.research.scan_analysis import (  # noqa: E402
+    attach_horizon_views,
+    build_selection_analysis,
+)
 
 ORIGIN = "http://127.0.0.1:8792"
 CLIENT = TestClient(
@@ -817,10 +826,14 @@ STATE = {
     "no_rejected": False,
     "fail_benchmark_once": 0,
     "fail_positions_once": 0,
+    "fail_events_once": 0,
     "fail_dragons_count": 0,
     "fail_runs_count": 0,
     "ledger_demo": False,
     "run_list_queries": [],
+    "tdx_history_calls": 0,
+    "mismatch_data_version_once": False,
+    "analysis_unavailable": False,
 }
 
 
@@ -891,6 +904,7 @@ def handle_api(route, request, url, path):
             payload = no_rejected_quality()
         else:
             payload = {**QUALITY}
+        payload = attach_horizon_views(copy.deepcopy(payload))
         payload["date_from"] = (query.get("date_from") or [""])[0]
         payload["date_to"] = (query.get("date_to") or [""])[0]
         route.fulfill(json=payload)
@@ -949,7 +963,38 @@ def handle_api(route, request, url, path):
                 }
             )
         caliber = (query.get("review_caliber") or ["strict"])[0]
-        route.fulfill(json={"data": rows, "count": len(rows), "summary": summary, "coverage": selection_summary(with_caliber_status(SELECTION_ROWS, caliber))})
+        response = {"data": rows, "count": len(rows), "summary": summary,
+                    "coverage": selection_summary(with_caliber_status(SELECTION_ROWS, caliber))}
+        include_analysis = (query.get("include_analysis") or ["0"])[0].lower() in (
+            "1", "true", "yes", "on")
+        if include_analysis:
+            friendly = {}
+            for key, api_key in (
+                ("code", "code"), ("name", "name"),
+                ("date_from", "date_from"), ("date_to", "date_to"),
+            ):
+                value = (query.get(key) or [""])[0]
+                if value:
+                    friendly[api_key] = value
+            for key in ("score_min", "score_max", "return_min", "return_max",
+                        "drawdown_min", "drawdown_max"):
+                value = (query.get(key) or [""])[0]
+                if value:
+                    try:
+                        friendly[key] = float(value)
+                    except ValueError:
+                        pass
+            for key in ("version_min", "version_max"):
+                value = (query.get(key) or [""])[0]
+                if value:
+                    friendly[key] = value
+            response["analysis"] = build_selection_analysis(
+                rows, caliber, summary=summary,
+                date_from=(query.get("date_from") or [None])[0],
+                date_to=(query.get("date_to") or [None])[0],
+                filters=friendly,
+            )
+        route.fulfill(json=response)
         return
     if path.startswith("/api/dragons/"):
         parts = path.split("/")
@@ -1015,6 +1060,172 @@ def handle_api(route, request, url, path):
             return
     if path == "/api/review/jobs/status":
         route.fulfill(json={"state": "idle", "last_run": None})
+        return
+    if path == "/api/research/account-analysis":
+        STATE["requests"].append({"path": path, "query": query})
+        rid = int((query.get("run_id") or ["2"])[0])
+        compare_raw = (query.get("compare_run_id") or [""])[0]
+        compare_id = int(compare_raw) if compare_raw else None
+        source = (query.get("benchmark_source") or ["local"])[0]
+        include_raw = (query.get("include_raw") or ["true"])[0].lower() not in (
+            "0", "false", "no", "off")
+        if rid not in ACCOUNT:
+            route.fulfill(json={
+                "schema_version": "research_v1", "ok": True,
+                "command": "research account",
+                "request": {"run_id": rid, "view": "analysis",
+                            "compare_run_id": compare_id,
+                            "benchmark_source": source},
+                "data": {
+                    "analysis_version": "account_analysis_v1",
+                    "run_id": rid, "available": False,
+                    "empty_reason": "run_not_found", "run": None,
+                    "summary": None, "monthlyReturns": [],
+                    "drawdownEpisode": {}, "benchmark": {},
+                    "contribution": {"highlights": {}, "ranking": []},
+                    "groups": {"buy": [], "sell": [], "hold": [], "stock": []},
+                    "groupDrilldowns": {},
+                    "diagnosis": {"topNegativeBuyGroup": None},
+                    "comparison": None, "comparisonMeta": None,
+                    "coverage": {}, "units": {}, "warnings": [],
+                    "meta": {"data_quality": "degraded"},
+                },
+                "meta": {"data_quality": "degraded",
+                         "empty_reason": "run_not_found"},
+                "warnings": [], "error": None,
+            })
+            return
+        if include_raw:
+            STATE["snapshot_gets"][rid] = STATE["snapshot_gets"].get(rid, 0) + 1
+        if STATE["analysis_unavailable"] and rid == 2:
+            missing_data = build_missing_run_analysis(
+                rid, "schema_mismatch", benchmark_source=source)
+            route.fulfill(json={
+                "schema_version": "research_v1", "ok": True,
+                "command": "research account",
+                "request": {"run_id": rid, "view": "analysis",
+                            "compare_run_id": compare_id,
+                            "benchmark_source": source},
+                "data": missing_data,
+                "meta": {"data_quality": "degraded",
+                         "empty_reason": "schema_mismatch",
+                         "benchmark_source": source},
+                "warnings": ["模拟分析不可用"],
+                "error": None,
+            })
+            return
+        sample = ACCOUNT[rid]
+        compare_bundle = None
+        if compare_id is not None:
+            other = ACCOUNT.get(compare_id)
+            compare_bundle = {
+                "run_id": compare_id,
+                "run": copy.deepcopy(other["run"]) if other else None,
+                "snapshots": copy.deepcopy(other["snapshots"]["data"]) if other else [],
+                "trades": copy.deepcopy(other["trades"]["data"]) if other else [],
+                "positions": copy.deepcopy(other["positions"]["data"]) if other else [],
+                "reason": None if other else "run_not_found",
+            }
+
+        class _FixtureProvider:
+            def __init__(self, points):
+                self.points = points
+
+            def get_kline(self, code, days=120, fq_type="normal"):
+                raise AssertionError("历史基准读取应使用 get_kline_history")
+
+            def get_kline_history(self, code, *, days, fq_type="normal",
+                                  end_date=None):
+                import types
+
+                STATE["tdx_history_calls"] += 1
+                tz = dt.timezone(dt.timedelta(hours=8))
+                out = []
+                for point in self.points:
+                    if end_date and point["trade_date"] > end_date:
+                        continue
+                    stamp = dt.datetime.strptime(
+                        point["trade_date"], "%Y-%m-%d").replace(
+                            tzinfo=tz).timestamp() * 1000
+                    out.append(types.SimpleNamespace(
+                        timestamp=int(stamp), close=point["close"]))
+                return types.SimpleNamespace(
+                    status="ok" if out else "empty", bars=out,
+                    error=None, requested_count=days, end_date=end_date)
+
+        def provider_factory():
+            if source == "tdx" and STATE["fail_benchmark_once"] > 0:
+                STATE["fail_benchmark_once"] -= 1
+                raise RuntimeError("mock benchmark failure")
+            return _FixtureProvider(sample["benchmark"]["data"])
+
+        data = build_account_analysis_bundle(
+            run=copy.deepcopy(sample["run"]),
+            snapshots=copy.deepcopy(sample["snapshots"]["data"]),
+            trades=copy.deepcopy(sample["trades"]["data"]),
+            positions=copy.deepcopy(sample["positions"]["data"]),
+            events=copy.deepcopy(sample["events"]["data"]),
+            evaluation=evaluation_module,
+            benchmark_source=source,
+            benchmark_provider_factory=(
+                provider_factory if source == "tdx" else None),
+            compare_bundle=compare_bundle,
+        )
+        # Preserve fixture-local summary overrides (e.g. sharpe=null on run 4/5)
+        # and the ledger drilldown demo rows injected on run 2.
+        summary = copy.deepcopy(sample["summary"]["data"])
+        if STATE["ledger_demo"] and rid == 2:
+            ledger = summary.get("ledger_rows") or []
+            ledger.extend([
+                {"code": "600199", "entry_reason_code": "buy_open_ma5_pullback",
+                 "entry_date": "2026-01-02", "start_qty": 1000,
+                 "start_value": 10000.0, "buy_qty": 0, "buy_cost": 0.0,
+                 "sell_qty": 400, "sell_net": 4400.0, "end_qty": 600,
+                 "end_value": 7200.0, "period_pnl": 1600.0,
+                 "realized_part": 400.0, "unrealized_part": 1200.0,
+                 "inherited": True, "status": "open"},
+                {"code": "600188", "entry_reason_code": "buy_open_ma5_pullback",
+                 "entry_date": "2026-01-05", "start_qty": 0,
+                 "start_value": 0.0, "buy_qty": 500, "buy_cost": 5050.0,
+                 "sell_qty": 0, "sell_net": 0.0, "end_qty": 500,
+                 "end_value": 5400.0, "period_pnl": 350.0,
+                 "realized_part": 0.0, "unrealized_part": 350.0,
+                 "inherited": False, "status": "open"},
+            ])
+            summary["ledger_rows"] = ledger
+        data["summary"] = summary
+        data["positionStats"] = copy.deepcopy(sample["positions"]["stats"])
+        if not include_raw:
+            for key in ("snapshots", "trades", "positions", "events",
+                        "positionStats", "groupDrilldowns"):
+                data.pop(key, None)
+            summary = data.get("summary")
+            if isinstance(summary, dict):
+                data["summary"] = {
+                    key: value for key, value in summary.items()
+                    if key != "ledger_rows"
+                }
+            if source == "tdx" and STATE["mismatch_data_version_once"]:
+                STATE["mismatch_data_version_once"] = False
+                data["data_version"] = "sha256:stale-version-for-race-check"
+        route.fulfill(json={
+            "schema_version": "research_v1", "ok": True,
+            "command": "research account",
+            "request": {"run_id": rid, "view": "analysis",
+                        "compare_run_id": compare_id,
+                        "benchmark_source": source},
+            "data": data,
+            "meta": {
+                "data_quality": data["meta"]["data_quality"],
+                "empty_reason": data.get("empty_reason"),
+                "returned": 1, "truncated": False, "next_cursor": None,
+                "analysis_version": "account_analysis_v1",
+                "benchmark_source": source,
+                "include_raw": include_raw,
+            },
+            "warnings": data.get("warnings") or [],
+            "error": None,
+        })
         return
     if path == "/api/account/runs":
         if STATE["fail_runs_count"] > 0:
@@ -1132,6 +1343,10 @@ def handle_api(route, request, url, path):
         rid = int((query.get("run_id") or ["2"])[0])
         if rid not in ACCOUNT:
             route.fulfill(status=404, json={"error": "run not found"})
+            return
+        if STATE["fail_events_once"] > 0:
+            STATE["fail_events_once"] -= 1
+            route.fulfill(status=500, json={"error": "mock events failure"})
             return
         route.fulfill(json=ACCOUNT[rid]["events"])
         return
@@ -1361,6 +1576,10 @@ def locate_chrome():
     return None
 
 
+def account_url(path: str) -> str:
+    return ORIGIN + path
+
+
 CHROME = locate_chrome()
 print("Chrome:", CHROME or "playwright-default", flush=True)
 print("Evidence dir:", OUT, flush=True)
@@ -1388,10 +1607,29 @@ with sync_playwright() as pw:
               if (raw) {
                 const rules = JSON.parse(raw);
                 const url = typeof input === "string" ? input : (input && input.url) || String(input);
-                const path = new URL(url, window.location.origin).pathname;
+                const target = new URL(url, window.location.origin);
+                const path = target.pathname;
+                const fullPath = path + target.search;
                 let delay = 0;
+                const wildcardMatch = (pattern, text) => {
+                  if (!pattern.includes("*")) return text === pattern;
+                  const segments = pattern.split("*").filter(Boolean);
+                  let from = 0;
+                  for (let i = 0; i < segments.length; i++) {
+                    const idx = text.indexOf(segments[i], from);
+                    if (idx < 0) return false;
+                    if (i === 0 && !pattern.startsWith("*") && idx !== 0) return false;
+                    from = idx + segments[i].length;
+                  }
+                  if (!pattern.endsWith("*")) {
+                    return text.endsWith(segments[segments.length - 1]);
+                  }
+                  return true;
+                };
                 for (const [pattern, ms] of Object.entries(rules || {})) {
-                  if (pattern.endsWith("*") ? path.startsWith(pattern.slice(0, -1)) : path === pattern) {
+                  const matched = wildcardMatch(pattern, fullPath)
+                    || wildcardMatch(pattern, path);
+                  if (matched) {
                     delay = Math.max(delay, Number(ms) || 0);
                   }
                 }
@@ -1569,7 +1807,7 @@ with sync_playwright() as pw:
     check(status_select.input_value() == "", "刷新后保留显式选择的状态")
     check(f"共 {len(rows0)} 条" in pagination.inner_text(), "刷新后应用状态仍生效")
     # 跨中心返回仍由 sessionStorage 保留显式状态
-    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     page.locator("header nav a.nav-primary").filter(has_text="选股策略").click()
     page.wait_for_load_state("networkidle")
@@ -1969,7 +2207,7 @@ with sync_playwright() as pw:
 
     # 2) 操盘策略：有数、四视图、深链、恢复/前进后退、下钻、对比、实验
     page.set_viewport_size({"width": 1440, "height": 900})
-    page.goto(ORIGIN + "/account", wait_until="networkidle")
+    page.goto(account_url("/account"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     check("run_id=2" in page.url, "默认最新批次并写入 URL")
     account_body = page.locator("body").inner_text()
@@ -2187,7 +2425,7 @@ with sync_playwright() as pw:
 
     # 失效 ID 不静默切换
     ALLOW_CONSOLE_ERRORS += 1
-    page.goto(ORIGIN + "/account?run_id=999", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=999"), wait_until="networkidle")
     page.get_by_text("不存在或已删除").first.wait_for(timeout=5000)
     stale_text = page.locator("body").inner_text()
     check("链接中的回测批次 #999" in stale_text, "失效批次明确提示")
@@ -2195,10 +2433,11 @@ with sync_playwright() as pw:
     shot(page, "account-stale-link")
 
     # 同 ID 增量：确认前后、强制重取
-    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     before_snapshots = STATE["snapshot_gets"][2]
     before_increments = len(STATE["increment_posts"])
+    before_inc_tdx_history = STATE["tdx_history_calls"]
     page.get_by_role("button", name="批次操作").click()
     menu = page.get_by_role("menu", name="批次操作")
     check(menu.is_visible(), "批次操作菜单展开")
@@ -2221,6 +2460,14 @@ with sync_playwright() as pw:
     check(len(STATE["increment_posts"]) == before_increments + 1, "确认后发起增量 POST")
     check(STATE["snapshot_gets"][2] > before_snapshots, "同 ID 增量成功后强制重取详情")
     check("run_id=2" in page.url, "同 ID 增量后仍保持当前批次")
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"benchmark\"]') !== null",
+        timeout=6000,
+    )
+    check(
+        STATE["tdx_history_calls"] > before_inc_tdx_history,
+        "同 ID 增量后按新主分析重取 TDX 补充，不沿用旧批次基准",
+    )
 
     # 对比与实验
     page.get_by_role("tab", name="对比与实验").click()
@@ -2229,17 +2476,17 @@ with sync_playwright() as pw:
     before_exp_posts = len(STATE["experiment_posts"])
     page.get_by_label("对比批次").select_option("1")
     page.wait_for_url("**compare=1**")
-    page.get_by_text("可核实同口径").first.wait_for(timeout=6000)
+    page.get_by_text("可核实同口径：仅差值列参考").wait_for(timeout=6000)
     compare_text = page.locator('section[aria-label="历史批次对比"]').inner_text()
     check("可核实同口径" in compare_text and "个百分点" in compare_text, "同口径历史批次显示差值")
     check("历史批次对比只描述差异" in compare_text, "历史对比注明不能证明因果")
     check("参数差异键" in compare_text, "历史对比展示参数差异")
     # 删除/失效对比批次提示
-    page.goto(ORIGIN + "/account?run_id=2&view=experiments&compare=999", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=experiments&compare=999"), wait_until="networkidle")
     page.get_by_text("对比批次 #999 不存在").wait_for(timeout=5000)
     check("对比批次 #999 不存在" in page.locator("body").inner_text(), "失效对比 ID 明确提示")
     # 返回有效对比与实验
-    page.goto(ORIGIN + "/account?run_id=2&view=experiments&compare=1", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=experiments&compare=1"), wait_until="networkidle")
     page.locator('section[aria-label="历史批次对比"]').wait_for(timeout=6000)
     page.get_by_text("验证期（选型）").wait_for(timeout=5000)
     exp_text = page.locator("body").inner_text()
@@ -2281,29 +2528,33 @@ with sync_playwright() as pw:
     # 2b) 局部失败重试、跨中心状态保留、超 20 批次与额外批次边界
     ALLOW_CONSOLE_ERRORS += 3
     STATE["fail_benchmark_once"] = 1
-    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
     page.get_by_test_id("aux-error").wait_for(timeout=6000)
     aux_text = page.get_by_test_id("aux-error").inner_text()
     check("辅助数据暂不可用" in aux_text and "重试" in aux_text, "辅助数据失败提供重试")
     check("累计收益" in page.locator("body").inner_text() and "权益与回撤" in page.locator("body").inner_text(), "辅助失败保留核心内容")
     page.get_by_test_id("aux-error").get_by_role("button", name="重试").click()
     page.get_by_test_id("aux-error").wait_for(state="detached", timeout=6000)
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"benchmark\"]') !== null",
+        timeout=6000,
+    )
     check(page.locator('[data-series="benchmark"]').count() >= 1, "辅助重试后基准线恢复")
 
-    STATE["fail_positions_once"] = 1
-    page.goto(ORIGIN + "/account?run_id=2&view=diagnosis", wait_until="networkidle")
-    page.get_by_test_id("partial-error").wait_for(timeout=6000)
-    partial_text = page.get_by_test_id("partial-error").inner_text()
-    check("部分数据暂不可用" in partial_text and "重试" in partial_text, "核心部分失败提供重试")
-    check(page.locator('section[aria-label="最大回撤区间"]').count() >= 1, "核心部分失败保留成功内容")
-    page.get_by_test_id("partial-error").get_by_role("button", name="重试").click()
-    page.get_by_test_id("partial-error").wait_for(state="detached", timeout=6000)
+    STATE["fail_events_once"] = 1
+    page.goto(account_url("/account?run_id=2&view=diagnosis"), wait_until="networkidle")
+    page.get_by_test_id("aux-error").wait_for(timeout=6000)
+    partial_text = page.get_by_test_id("aux-error").inner_text()
+    check("辅助数据暂不可用" in partial_text and "重试" in partial_text, "辅助时间线失败提供重试")
+    check(page.locator('section[aria-label="分组盈亏诊断"]').count() >= 1, "辅助时间线失败保留核心内容")
+    page.get_by_test_id("aux-error").get_by_role("button", name="重试").click()
+    page.get_by_test_id("aux-error").wait_for(state="detached", timeout=6000)
     wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
     check(page.locator('section[aria-label="分组盈亏诊断"] tbody tr').count() >= 1, "部分失败重试后持仓统计恢复")
 
     # 期间贡献下钻：summary.ledger_rows 原始账本包含继承仓与未平仓
     STATE["ledger_demo"] = True
-    page.goto(ORIGIN + "/account?run_id=2&view=diagnosis", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=diagnosis"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
     page.get_by_test_id("show-all-ledger").click()
     ledger_text = page.get_by_test_id("ledger-drilldown").inner_text()
@@ -2313,7 +2564,7 @@ with sync_playwright() as pw:
     STATE["ledger_demo"] = False
 
     # 双向同期：操盘视图/筛选/对比原样返回
-    page.goto(ORIGIN + "/account?run_id=2&view=diagnosis&compare=1&code=600100", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=diagnosis&compare=1&code=600100"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
     page.get_by_role("link", name="查看同期扫描表现").click()
     page.wait_for_url(ORIGIN + "/?**from=account**")
@@ -2359,7 +2610,7 @@ with sync_playwright() as pw:
     # 超过 20 个历史批次时旧批次深链仍可用（前端按需取全，不改后端）
     STATE["many_runs"] = True
     STATE["run_list_queries"].clear()
-    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     many_body = page.locator("body").inner_text()
     check("不存在或已删除" not in many_body and "示例回测 · 方案甲" in many_body, "超过 20 批次旧批次深链仍可用")
@@ -2368,7 +2619,7 @@ with sync_playwright() as pw:
 
     # 首日非零收益：归一基准起点与账户一致；summary sharpe=null 不回退重算
     STATE["extra_runs"] = True
-    page.goto(ORIGIN + "/account?run_id=4&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=4&view=overview"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     first_xy = page.evaluate(
         """() => {
@@ -2395,7 +2646,7 @@ with sync_playwright() as pw:
     check("不可算" in sharpe_metric, "summary sharpe=null 显示不可算，不回退本地重算")
     # 长策略名在 390 不横向溢出、不裁切
     page.set_viewport_size({"width": 390, "height": 844})
-    page.goto(ORIGIN + "/account?run_id=4&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=4&view=overview"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     assert_no_hscroll(page, "account-long-name-390")
     long_h1 = page.locator("h1").bounding_box()
@@ -2406,7 +2657,7 @@ with sync_playwright() as pw:
     page.set_viewport_size({"width": 1440, "height": 900})
 
     # 持平批次：0 回撤不虚构事件，夏普不可算
-    page.goto(ORIGIN + "/account?run_id=5&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=5&view=overview"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     flat_dd = page.locator('section[aria-label="最大回撤区间"]').inner_text()
     check("本段无回撤" in flat_dd, "0 回撤明确标注本段无回撤")
@@ -2416,6 +2667,195 @@ with sync_playwright() as pw:
     check("不可算" in page.locator('.metric-strip.account-metrics .metric-cell').nth(2).inner_text(), "持平序列夏普不可算")
     check(set(page.locator('#equity-return-color stop').evaluate_all("els => els.map(el => el.getAttribute('stop-color'))")) == {"var(--color-ink-3)"}, "零收益曲线为灰色")
     STATE["extra_runs"] = False
+
+    # Web 默认 TDX；显式 benchmark_source=local 深链离线；切换保存/跨 run/前进后退一致
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check(
+        page.locator('[data-series="benchmark"]').count() >= 1,
+        "Web 无 URL 参数默认 TDX 并绘制真实指数基准线",
+    )
+    check(
+        page.get_by_role("button", name="显式 TDX 基准").get_attribute("aria-pressed") == "true",
+        "基准来源默认显式 TDX",
+    )
+    check("benchmark_source" not in page.url, "默认 TDX 不写无谓 URL 参数")
+
+    before_local_tdx = STATE["tdx_history_calls"]
+    page.goto(
+        account_url("/account?run_id=2&view=overview&benchmark_source=local"),
+        wait_until="networkidle",
+    )
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    local_text = page.locator("body").inner_text()
+    check(
+        page.locator('[data-series="benchmark"]').count() == 0
+        and "本地无经批准的上证指数可信资产" in local_text,
+        "显式 local 深链离线展示：不绘制上证线并说明不可用原因",
+    )
+    check(
+        page.get_by_role("button", name="本地只读基准").get_attribute("aria-pressed") == "true",
+        "显式 local 深链选中本地只读",
+    )
+    check(
+        STATE["tdx_history_calls"] == before_local_tdx,
+        "显式 local 深链不发起 TDX 历史请求",
+    )
+
+    page.get_by_role("button", name="显式 TDX 基准").click()
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"benchmark\"]') !== null",
+        timeout=6000,
+    )
+    check("benchmark_source" not in page.url, "切换 TDX 回默认 URL（移除 local 参数）")
+    check(
+        STATE["tdx_history_calls"] > before_local_tdx,
+        "切到 TDX 后按真实指数收盘绘制基准线",
+    )
+    page.get_by_role("button", name="本地只读基准").click()
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"benchmark\"]') === null",
+        timeout=6000,
+    )
+    check("benchmark_source=local" in page.url, "切回本地只读写入显式 local 参数")
+    before_run_switch_tdx = STATE["tdx_history_calls"]
+    page.locator('button[aria-haspopup="listbox"]').click()
+    page.get_by_role("option").filter(has_text="方案乙").click()
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check(
+        "run_id=1" in page.url and "benchmark_source=local" in page.url
+        and page.locator('[data-series="benchmark"]').count() == 0
+        and STATE["tdx_history_calls"] == before_run_switch_tdx,
+        "切换跨 run 保留显式 local 且不误触网",
+    )
+    page.go_back()
+    page.wait_for_function(
+        "() => location.search.includes('run_id=2') && location.search.includes('benchmark_source=local')",
+        timeout=5000,
+    )
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check(
+        page.locator('[data-series="benchmark"]').count() == 0
+        and page.get_by_role("button", name="本地只读基准").get_attribute("aria-pressed") == "true",
+        "浏览器后退到 local 历史态保持一致",
+    )
+    page.go_back()
+    page.wait_for_function(
+        "() => location.search.includes('run_id=2') && !location.search.includes('benchmark_source')",
+        timeout=5000,
+    )
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"benchmark\"]') !== null",
+        timeout=6000,
+    )
+    check(
+        page.get_by_role("button", name="显式 TDX 基准").get_attribute("aria-pressed") == "true",
+        "浏览器后退到默认 TDX 态并恢复基准线",
+    )
+    page.go_forward()
+    page.wait_for_function(
+        "() => location.search.includes('benchmark_source=local')",
+        timeout=5000,
+    )
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check(
+        page.locator('[data-series="benchmark"]').count() == 0
+        and page.get_by_role("button", name="本地只读基准").get_attribute("aria-pressed") == "true",
+        "浏览器前进回 local 态一致",
+    )
+
+    # 慢 TDX + 慢事件：核心 local 主事务先展示，不被辅助请求卡住
+    before_slow_tdx = STATE["tdx_history_calls"]
+    set_delays(
+        page,
+        {"*benchmark_source=tdx*": 1400, "/api/account/events": 1400},
+    )
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="domcontentloaded")
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"equity\"]') !== null && document.body.innerText.includes('累计收益')",
+        timeout=4000,
+    )
+    slow_core_text = page.locator("body").inner_text()
+    check(
+        "累计收益" in slow_core_text and "权益与回撤" in slow_core_text
+        and page.locator('[data-series="equity"]').count() >= 1,
+        f"慢 TDX/事件下核心权益与指标先渲染（metrics={'累计收益' in slow_core_text}, title={'权益与回撤' in slow_core_text}, equity={page.locator('[data-series=\"equity\"]').count()}, head={slow_core_text[:160]!r}）",
+    )
+    check(
+        ("正在读取基准" in slow_core_text or "正在读取上证基准" in slow_core_text)
+        and page.locator('[data-series="benchmark"]').count() == 0,
+        f"慢 TDX 补充期间仅基准显示加载态，不阻塞核心（pending={'正在读取基准' in slow_core_text or '正在读取上证基准' in slow_core_text}, bench={page.locator('[data-series=\"benchmark\"]').count()}, head={slow_core_text[:160]!r}）",
+    )
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"benchmark\"]') !== null",
+        timeout=7000,
+    )
+    check(
+        STATE["tdx_history_calls"] == before_slow_tdx + 1,
+        "慢 TDX 每批仅发起一次补充请求",
+    )
+    clear_delays(page)
+    page.wait_for_load_state("networkidle")
+
+    # 快速来回切源：旧 TDX 慢响应不得覆盖最终 local
+    set_delays(page, {"*benchmark_source=tdx*": 1300})
+    page.goto(
+        account_url("/account?run_id=2&view=overview&benchmark_source=local"),
+        wait_until="domcontentloaded",
+    )
+    page.locator('.metric-strip.account-metrics').wait_for(timeout=4000)
+    page.get_by_role("button", name="显式 TDX 基准").click()
+    page.wait_for_timeout(120)
+    page.get_by_role("button", name="本地只读基准").click()
+    page.wait_for_timeout(1700)
+    race_text = page.locator("body").inner_text()
+    check(
+        "benchmark_source=local" in page.url
+        and page.get_by_role("button", name="本地只读基准").get_attribute("aria-pressed") == "true"
+        and page.locator('[data-series="benchmark"]').count() == 0
+        and "本地无经批准的上证指数可信资产" in race_text,
+        "快速切源后旧 TDX 响应不覆盖 local 与显示来源",
+    )
+    clear_delays(page)
+    page.wait_for_load_state("networkidle")
+
+    # 版本校验：compact TDX 与主分析 data_version 不一致时不合并旧基准
+    STATE["mismatch_data_version_once"] = True
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
+    page.get_by_test_id("aux-error").wait_for(timeout=6000)
+    mismatch_text = page.get_by_test_id("aux-error").inner_text()
+    check(
+        "基准数据版本已变化" in mismatch_text
+        and page.locator('[data-series="benchmark"]').count() == 0,
+        "compact 基准 data_version 不一致时不合并旧快照",
+    )
+    page.get_by_test_id("aux-error").get_by_role("button", name="重试").click()
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"benchmark\"]') !== null",
+        timeout=6000,
+    )
+    page.get_by_test_id("aux-error").wait_for(state="detached", timeout=6000)
+    check(
+        page.get_by_role("button", name="显式 TDX 基准").get_attribute("aria-pressed") == "true",
+        "版本校验重试后恢复一致 TDX 基准",
+    )
+
+    # analysis available=false：不能冒充 0/普通空账户，显示明确原因
+    STATE["analysis_unavailable"] = True
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
+    page.get_by_test_id("analysis-unavailable").wait_for(timeout=6000)
+    unavailable_text = page.locator("body").inner_text()
+    check(
+        "批次分析不可用" in unavailable_text
+        and "schema_mismatch" in unavailable_text
+        and "累计收益" not in unavailable_text,
+        "analysis available=false 显示明确原因而非 0/普通空账户",
+    )
+    STATE["analysis_unavailable"] = False
+    page.get_by_test_id("analysis-unavailable").get_by_role(
+        "button", name="重试分析").click()
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    check("累计收益" in page.locator("body").inner_text(), "分析不可用重试后恢复真实详情")
 
     # 无否决样本样例与有否决样例分开：只有无否决时展示覆盖缺口
     STATE["no_rejected"] = True
@@ -2443,7 +2883,7 @@ with sync_playwright() as pw:
     page.set_viewport_size({"width": 1440, "height": 900})
     page.evaluate("localStorage.removeItem('dq.theme')")
     set_delays(page, {"/api/account/runs": 1200})
-    page.goto(ORIGIN + "/account", wait_until="domcontentloaded")
+    page.goto(account_url("/account"), wait_until="domcontentloaded")
     page.locator('.skeleton-chart').wait_for(state="visible", timeout=4000)
     initial_loading_body = page.locator("body").inner_text()
     check(
@@ -2487,7 +2927,7 @@ with sync_playwright() as pw:
     page.set_viewport_size({"width": 390, "height": 844})
     page.evaluate("localStorage.setItem('dq.theme', 'dark')")
     set_delays(page, {"/api/account/runs": 1100})
-    page.goto(ORIGIN + "/account", wait_until="domcontentloaded")
+    page.goto(account_url("/account"), wait_until="domcontentloaded")
     page.locator('.skeleton-chart').wait_for(state="visible", timeout=4000)
     assert_no_hscroll(page, "account-loading-initial-390")
     check(
@@ -2516,16 +2956,12 @@ with sync_playwright() as pw:
     clear_delays(page)
 
     # 新批次切换：延迟 detail 请求，不能闪旧详情或伪空态
-    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     set_delays(
         page,
         {
-            "/api/account/snapshots": 900,
-            "/api/account/trades": 900,
-            "/api/account/positions": 900,
-            "/api/account/summary": 900,
-            "/api/account/benchmark": 900,
+            "/api/research/account-analysis": 900,
             "/api/account/events": 900,
         },
     )
@@ -2553,14 +2989,21 @@ with sync_playwright() as pw:
     switch_loading_geo = account_geometry(page)
     shot(page, "account-switch-loading-1440")
     page.locator('.skeleton-chart').wait_for(state="detached", timeout=6000)
-    page.get_by_text("正在读取上证基准…", exact=True).wait_for(state="visible", timeout=4000)
+    wait_idle(page, 'section[aria-label="最大回撤区间"]')
     check(
         page.locator('[data-series="equity"]').count() >= 1
         and "基准数据不足，不展示差额" not in page.locator("body").inner_text(),
-        "核心权益已可见，辅助基准等待期间不误报缺失",
+        "新批次核心权益先加载且未误报基准缺失",
     )
-    page.get_by_text("正在读取上证基准…", exact=True).wait_for(state="detached", timeout=6000)
-    wait_idle(page, 'section[aria-label="最大回撤区间"]')
+    page.wait_for_function(
+        "() => document.querySelector('[data-series=\"benchmark\"]') !== null",
+        timeout=6000,
+    )
+    check(
+        page.locator('[data-series="benchmark"]').count() >= 1
+        and "基准数据不足，不展示差额" not in page.locator("body").inner_text(),
+        "核心权益与显式 TDX 基准完成同批加载，不误报缺失",
+    )
     check(
         "累计收益" in page.locator("body").inner_text() and "run_id=1" in page.url,
         "新批次加载完成显示对应详情",
@@ -2577,16 +3020,12 @@ with sync_playwright() as pw:
     clear_delays(page)
 
     # 已知视图新批次 pending：诊断等有结构占位，不闪旧数据
-    page.goto(ORIGIN + "/account?run_id=2&view=diagnosis", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=diagnosis"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="分组盈亏诊断"]')
     set_delays(
         page,
         {
-            "/api/account/snapshots": 700,
-            "/api/account/trades": 700,
-            "/api/account/positions": 700,
-            "/api/account/summary": 700,
-            "/api/account/benchmark": 700,
+            "/api/research/account-analysis": 700,
             "/api/account/events": 700,
         },
     )
@@ -2610,16 +3049,12 @@ with sync_playwright() as pw:
     clear_delays(page)
 
     # 同 run 刷新：保留原有已成功内容，不用全页骨架
-    page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+    page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
     wait_idle(page, 'section[aria-label="最大回撤区间"]')
     set_delays(
         page,
         {
-            "/api/account/snapshots": 700,
-            "/api/account/trades": 700,
-            "/api/account/positions": 700,
-            "/api/account/summary": 700,
-            "/api/account/benchmark": 700,
+            "/api/research/account-analysis": 700,
             "/api/account/events": 700,
         },
     )
@@ -2637,7 +3072,7 @@ with sync_playwright() as pw:
     # 首批次 runs 失败与重试
     ALLOW_CONSOLE_ERRORS += 1
     STATE["fail_runs_count"] = 1
-    page.goto(ORIGIN + "/account", wait_until="networkidle")
+    page.goto(account_url("/account"), wait_until="networkidle")
     page.get_by_text("回测列表加载失败").first.wait_for(timeout=5000)
     check("回测列表加载失败" in page.locator("body").inner_text(), "操盘首批次失败真实提示")
     check(page.get_by_role("button", name="重试读取").is_visible(), "操盘首批次失败提供重试")
@@ -2658,9 +3093,9 @@ with sync_playwright() as pw:
     STATE["empty_selection"] = False
 
     STATE["empty_runs"] = True
-    page.goto(ORIGIN + "/account", wait_until="networkidle")
+    page.goto(account_url("/account"), wait_until="networkidle")
     page.evaluate("sessionStorage.clear()")
-    page.goto(ORIGIN + "/account", wait_until="networkidle")
+    page.goto(account_url("/account"), wait_until="networkidle")
     page.get_by_text("还没有操盘回测记录").wait_for(timeout=5000)
     empty_acc_text = page.locator("body").inner_text()
     check("新建回测" in empty_acc_text and "操盘策略配置" in empty_acc_text and "查看选股表现" in empty_acc_text, "操盘空态提供三项行动入口")
@@ -2753,7 +3188,7 @@ with sync_playwright() as pw:
             )
             page.keyboard.press("Escape")
 
-        page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+        page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
         wait_idle(page, 'section[aria-label="最大回撤区间"]')
         assert_no_hscroll(page, f"account-{width}")
         if width == 390:
@@ -2860,7 +3295,7 @@ with sync_playwright() as pw:
     ]
     try:
         page.set_viewport_size({"width": 390, "height": 844})
-        page.goto(ORIGIN + "/account?run_id=2&view=overview", wait_until="networkidle")
+        page.goto(account_url("/account?run_id=2&view=overview"), wait_until="networkidle")
         wait_idle(page, 'section[aria-label="最大回撤区间"]')
         check_equity_hover_layout(page, "390 多笔交易", first_trade_count=21)
         assert_no_hscroll(page, "390 多笔交易")

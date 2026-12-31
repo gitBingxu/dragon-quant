@@ -95,44 +95,53 @@ def _source_conn():
 # ─── 写（供 storage/dragons.py 锁外调用；失败向上抛，由门面转警告）─────────
 
 
+def _mirror_dragon_lock(trade_date: str, source: str = "v2"):
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    return resource_lock("dragons", f"{source}:{trade_date}")
+
+
 def save_dragons(trade_date: str, dragons: list[dict],
                  version: str = "", source: str = "v2") -> int:
-    """镜像 UPSERT；返回写入行数。"""
+    """镜像 UPSERT；返回写入行数（与主库/扫描共享日期源锁）。"""
     _require_v2(source)
-    with assets_db._lock:
-        conn = _mirror_conn(create=True)
-        try:
-            dragons_rows.upsert_dragons(conn, MIRROR_TABLE, trade_date, dragons,
-                                       version, source)
-            conn.commit()
-        finally:
-            conn.close()
+    with _mirror_dragon_lock(trade_date, "v2"):
+        with assets_db._lock:
+            conn = _mirror_conn(create=True)
+            try:
+                dragons_rows.upsert_dragons(conn, MIRROR_TABLE, trade_date,
+                                           dragons, version, source)
+                conn.commit()
+            finally:
+                conn.close()
     return len(dragons or [])
 
 
 def update_dragon_review(trade_date: str, code: str, **fields) -> int:
     """镜像回写 review 字段；返回 rowcount（0 = 镜像缺行，需回填补齐）。"""
-    with assets_db._lock:
-        conn = _mirror_conn(create=True)
-        try:
-            rowcount = dragons_rows.update_review(
-                conn, MIRROR_TABLE, trade_date, code, **fields)
-            conn.commit()
-        finally:
-            conn.close()
+    with _mirror_dragon_lock(trade_date, "v2"):
+        with assets_db._lock:
+            conn = _mirror_conn(create=True)
+            try:
+                rowcount = dragons_rows.update_review(
+                    conn, MIRROR_TABLE, trade_date, code, **fields)
+                conn.commit()
+            finally:
+                conn.close()
     return rowcount
 
 
 def delete_pending_dragons_not_in(trade_date: str, keep_codes: set[str]) -> int:
     """镜像同步删除被源库清理的 pending 行（否则残留行会污染候选池）。"""
-    with assets_db._lock:
-        conn = _mirror_conn(create=True)
-        try:
-            rowcount = dragons_rows.delete_pending_not_in(
-                conn, MIRROR_TABLE, trade_date, keep_codes)
-            conn.commit()
-        finally:
-            conn.close()
+    with _mirror_dragon_lock(trade_date, "v2"):
+        with assets_db._lock:
+            conn = _mirror_conn(create=True)
+            try:
+                rowcount = dragons_rows.delete_pending_not_in(
+                    conn, MIRROR_TABLE, trade_date, keep_codes)
+                conn.commit()
+            finally:
+                conn.close()
     return rowcount
 
 
@@ -457,30 +466,46 @@ def diff_dragons(*, date_from=None, date_to=None, db_path=None,
             result["dates"] = dates
             for day in dates:
                 try:
-                    src_rows = _read_day_rows(source, SOURCE_TABLE, day)
-                    dst_rows = _read_day_rows(mirror, MIRROR_TABLE, day)
-                    diff = _diff_day(src_rows, dst_rows)
-                    result["rows_source"] += len(src_rows)
-                    result["inserted"] += len(diff["inserted"])
-                    result["updated"] += len(diff["updated"])
-                    result["unchanged"] += len(diff["unchanged"])
-                    result["missing_rows"] += len(diff["inserted"])
-                    result["orphan_rows"] += len(diff["orphans"])
+                    def _sync_day():
+                        src_rows = _read_day_rows(source, SOURCE_TABLE, day)
+                        dst_rows = _read_day_rows(mirror, MIRROR_TABLE, day)
+                        diff = _diff_day(src_rows, dst_rows)
+                        result["rows_source"] += len(src_rows)
+                        result["inserted"] += len(diff["inserted"])
+                        result["updated"] += len(diff["updated"])
+                        result["unchanged"] += len(diff["unchanged"])
+                        result["missing_rows"] += len(diff["inserted"])
+                        result["orphan_rows"] += len(diff["orphans"])
+                        if dry_run:
+                            return
+                        changed = {code: src_rows[code]
+                                   for code in diff["inserted"] + diff["updated"]}
+                        _insert_or_replace(mirror, day, changed)
+                        if prune and diff["orphans"]:
+                            placeholders = ", ".join("?" * len(diff["orphans"]))
+                            cur = mirror.execute(
+                                f"DELETE FROM {MIRROR_TABLE} WHERE trade_date = ? "
+                                f"AND code IN ({placeholders})",
+                                [day] + diff["orphans"])
+                            result["pruned"] += cur.rowcount
+                        mirror.commit()
+
                     if dry_run:
-                        continue
-                    changed = {code: src_rows[code]
-                               for code in diff["inserted"] + diff["updated"]}
-                    _insert_or_replace(mirror, day, changed)
-                    if prune and diff["orphans"]:
-                        placeholders = ", ".join("?" * len(diff["orphans"]))
-                        cur = mirror.execute(
-                            f"DELETE FROM {MIRROR_TABLE} WHERE trade_date = ? "
-                            f"AND code IN ({placeholders})",
-                            [day] + diff["orphans"])
-                        result["pruned"] += cur.rowcount
-                    mirror.commit()
+                        _sync_day()
+                    else:
+                        from dragon_quant.infra.storage.resource_locks import (
+                            resource_lock,
+                        )
+                        lock_root = assets_db._assets_resource_root(db_path)
+                        with resource_lock("dragons", f"v2:{day}",
+                                           root=lock_root):
+                            _sync_day()
                 except Exception as exc:   # 单日失败继续，退出码由 CLI 判 1
                     mirror.rollback()
+                    from dragon_quant.infra.storage.lock import LockBusy
+
+                    if isinstance(exc, LockBusy):
+                        raise
                     result["failed"].append({
                         "date": day, "reason": f"{type(exc).__name__}: {exc}"})
         finally:

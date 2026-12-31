@@ -134,6 +134,18 @@ def build(date: Optional[str] = None, date_from: Optional[str] = None,
     }
 
 
+def ensure_evidence_factors(strategy_ref, date_from: str, date_to: str, *,
+                            specs=None, db_path=None) -> dict:
+    """按冻结 ref 增量构建证据因子（供 CLI/回测写入口复用；只读入口勿调）。"""
+    from .evidence import ensure_evidence_factors as _ensure
+
+    start = normalize_date(date_from)
+    end = normalize_date(date_to)
+    if start > end:
+        raise ValueError(f"--from({start}) 不能晚于 --to({end})")
+    return _ensure(strategy_ref, start, end, specs=specs, db_path=db_path)
+
+
 def list_factors(specs=None) -> list[dict]:
     """当前代码注册表（代码是唯一真值；不读 DB）。``specs`` 覆盖内建注册表。"""
     result = []

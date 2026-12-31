@@ -279,6 +279,7 @@ _COMMAND_PUBLIC_EXACT = frozenset({
     "dragon_quant.review_account.premarket",
     "dragon_quant.review_account.premarket.main",
     "dragon_quant.review_account.live_trade.main",
+    "dragon_quant.sim_trade.main",
     "dragon_quant.bs_eval.main",
     "dragon_quant.vpa.main",
     # workspace 公共门面 + 配置/选择持久化（workspace/strategy 命令与 buy/sell/review 共用）。

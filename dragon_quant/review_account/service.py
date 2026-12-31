@@ -65,7 +65,55 @@ def _factor_reader_factory(required_names, versions):
     return FactorReader(required_names, versions=versions)
 
 
-def _build_strategy_runtime(selection, cfg, *, use_worker=None):
+def build_runtime_from_frozen_ref(ref, cfg, *, selection=None,
+                                  use_worker=None):
+    """按既有冻结 ref 构造独立运行时（不重新冻结/不改变 ref；新 reader 无跨日缓存）。
+
+    供连续运行每日新会话复用同一冻结策略身份；user 策略默认仍走独立 worker。
+    """
+    from dragon_quant.review_account.strategy.runtime import (
+        make_provider, make_worker_factory,
+    )
+
+    ref = dict(ref or {})
+    if use_worker is None:
+        use_worker = str(ref.get("strategy_id", "")).startswith("user:")
+    worker_factory = make_worker_factory() if use_worker else None
+    provider = make_provider(cfg, factor_reader_factory=_factor_reader_factory,
+                             worker_factory=worker_factory)
+    try:
+        # provider 每次新建；fresh=False 让 runtime 进入该 provider 缓存，
+        # resolver.close() 才会关闭其 worker 子进程/资源。
+        runtime = provider.build(ref)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+
+    def resolver(strategy_id, frozen_ref):
+        return provider.resolve(strategy_id, frozen_ref)
+
+    resolver.close = provider.close  # type: ignore[attr-defined]
+    return runtime, resolver, ref
+
+
+def _prepare_history_evidence(selection, strategy_ref, date_from, date_to):
+    """历史回测写入口的证据因子增量准备；无 evidence_factors 的策略返回 None（零变化）。
+
+    只读入口不得调用；证据因子版本与冻结 ref 不一致时明确失败（不静默忽略）。
+    """
+    if not isinstance(strategy_ref, dict):
+        return None
+    names = strategy_ref.get("evidence_factors") or []
+    if not list(names):
+        return None
+    from dragon_quant.review_account.evidence import ensure_evidence_factors
+
+    # 证据因子为内建因子（方案约束：不得夹带 workspace factors 文件）；
+    # 此处不加载用户因子模块（父进程/Web 不执行用户代码）。
+    return ensure_evidence_factors(
+        strategy_ref, date_from, date_to)
+
+
+def _build_strategy_runtime(selection, cfg, *, use_worker=None, read_only=False):
     """按选择冻结并构造运行时；无选择也冻结内建身份与有效参数（M5/M6）。
 
     首次运行同样从已发布快照执行（用户策略），消除「冻结后又读当前源码」竞态。
@@ -74,7 +122,7 @@ def _build_strategy_runtime(selection, cfg, *, use_worker=None):
     from dragon_quant.review_account.strategy.runtime import make_provider, make_worker_factory
     from dragon_quant.workspace import snapshots
     from dragon_quant.workspace.config import BUILTIN_STRATEGY_ID
-    from dragon_quant.workspace.main import freeze_strategy
+    from dragon_quant.workspace.main import existing_frozen_ref, freeze_strategy
 
     if selection is None or selection.descriptor.source == "builtin":
         # 内建（含无显式选择）：冻结**本次实际生效 cfg**，保证 strategy_ref 的
@@ -84,7 +132,8 @@ def _build_strategy_runtime(selection, cfg, *, use_worker=None):
         ref = snapshots.builtin_ref(strategy_id=strategy_id,
                                     params=cfg.to_json_dict())
     else:
-        ref = freeze_strategy(selection)
+        ref = (existing_frozen_ref(selection) if read_only
+               else freeze_strategy(selection))
     # CLI 用户策略与 Web 一样走独立 worker；内建无需 worker。
     if use_worker is None:
         use_worker = (selection is not None
@@ -144,7 +193,8 @@ def run_review_account(date_from: str,
                        selection=None,
                        use_worker=None,
                        market_cache: Optional[str] = None,
-                       market_cache_only: bool = False) -> dict:
+                       market_cache_only: bool = False,
+                       use_market_cache: bool = False) -> dict:
     """运行账户级交易模拟并持久化结果。
 
     ``services`` 为可选 M2 装配注入口：传入且其 ``providers`` 非空时，K 线
@@ -153,9 +203,18 @@ def run_review_account(date_from: str,
 
     ``selection`` 为 workspace 策略选择（:class:`dragon_quant.workspace.StrategySelection`）；
     省略时逐位复用内建规则（旧行为不变）。
+
+    ``use_market_cache=True`` 为 Web 自动模式：自动生成 ``webui-YYYYMMDD-preclose``
+    / ``webui-YYYYMMDD-postclose`` 命名缓存（15:05 收盘门限），并允许 calendar 将
+    请求结束日收敛到固定 anchor；与显式 ``market_cache`` / ``market_cache_only``
+    互斥。
     """
     if strategy_params is not None and not isinstance(strategy_params, dict):
         raise ValueError("strategy_params 必须是 JSON 对象")
+    if not isinstance(use_market_cache, bool):
+        raise ValueError("use_market_cache 必须是布尔值")
+    if use_market_cache and (market_cache is not None or market_cache_only):
+        raise ValueError("use_market_cache 不能与 market_cache / market_cache_only 同时使用")
     if market_cache_only and market_cache is None:
         raise ValueError("--market-cache-only 必须与 --market-cache NAME 同时使用")
     if market_cache is not None:
@@ -179,16 +238,39 @@ def run_review_account(date_from: str,
                                     "strategy_name": strategy_name, "initial_cash": initial_cash})
     runtime, resolver, strategy_ref = _build_strategy_runtime(
         selection, cfg, use_worker=use_worker)
+    evidence_prepare = _prepare_history_evidence(
+        selection, strategy_ref, date_from, date_to)
+    if evidence_prepare is not None:
+        if not evidence_prepare.get("ok"):
+            closer = getattr(resolver, "close", None)
+            if callable(closer):
+                closer()
+            raise ValueError(
+                "evidence_factor_prepare_failed: "
+                + str(evidence_prepare.get("reason") or "unknown"))
+        if verbose and evidence_prepare.get("built"):
+            print("证据因子增量构建："
+                  f"{len(evidence_prepare['built'])} 日（冻结版本校验通过）")
+        if verbose and evidence_prepare.get("no_valid_evidence"):
+            dates = ",".join(str(item.get("date")) for item in
+                             evidence_prepare["no_valid_evidence"])
+            print(f"证据因子已核实无可用证据（不造数）：{dates}")
+    cache_name = market_cache
+    if use_market_cache:
+        from dragon_quant.review_account.cached_market import auto_cache_name
+        cache_name = auto_cache_name()
     market = None
     try:
-        if market_cache is not None:
+        if cache_name is not None:
             from dragon_quant.review_account.cached_market import CachedAccountMarket
-            provider = None if market_cache_only else _kline_provider_from_services(services)
-            if not market_cache_only and provider is None:
+            only = bool(market_cache_only)
+            provider = None if only else _kline_provider_from_services(services)
+            if not only and provider is None:
                 from dragon_quant.infra.provider.tdx import TdxProvider
                 provider = TdxProvider()
-            market = CachedAccountMarket(name=market_cache, provider=provider,
-                                         only=bool(market_cache_only))
+            market = CachedAccountMarket(
+                name=cache_name, provider=provider, only=only,
+                clamp_calendar_end=use_market_cache)
             sim = AccountSimulator(cfg, data=market, runtime=runtime,
                                    runtime_resolver=resolver)
         else:
@@ -242,6 +324,16 @@ def run_review_account(date_from: str,
     result["strategy_ref"] = strategy_ref
     result["strategy_id"] = (selection.strategy_id if selection is not None
                              else strategy_ref.get("strategy_id"))
+    if evidence_prepare is not None and not evidence_prepare.get("noop"):
+        result["evidence_prepare"] = {
+            "names": evidence_prepare.get("names"),
+            "built_dates": [item.get("date") for item in
+                            evidence_prepare.get("built") or []],
+            "skipped": evidence_prepare.get("skipped") or [],
+            "unbuilt_after": evidence_prepare.get("unbuilt_after") or [],
+            "no_valid_evidence": evidence_prepare.get(
+                "no_valid_evidence") or [],
+        }
 
     if verbose:
         _print_summary(result, source, strategy_name)
@@ -252,6 +344,20 @@ def run_incremental_review_account(base_run_id: int, *,
                                    verbose: bool = True,
                                    services=None,
                                    use_worker=None) -> dict:
+    """增量续算公共入口：按 run_id 立即 busy 串行（与删除互斥）。"""
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    with resource_lock("review_account_run", f"run:{base_run_id}",
+                       immediate=True):
+        return _run_incremental_review_account_body(
+            base_run_id, verbose=verbose, services=services,
+            use_worker=use_worker)
+
+
+def _run_incremental_review_account_body(base_run_id: int, *,
+                                         verbose: bool = True,
+                                         services=None,
+                                         use_worker=None) -> dict:
     """在基准 run 的最后收盘状态上继续交易，并把新快照**追加到同一条 run**。
 
     语义：A 截止到 10-10，增量就在 A 的权益曲线上续写 10-13 起的快照，更新
@@ -304,6 +410,15 @@ def run_incremental_review_account(base_run_id: int, *,
     data = MarketData(provider=_kline_provider_from_services(services))
     date_from, date_to = resolve_incremental_window(data, cfg, base["date_to"])
     runtime, resolver, strategy_ref = _runtime_from_frozen_ref(base, cfg, use_worker=use_worker)
+    evidence_prepare = _prepare_history_evidence(
+        None, strategy_ref, date_from, date_to)
+    if evidence_prepare is not None and not evidence_prepare.get("ok"):
+        closer = getattr(resolver, "close", None)
+        if callable(closer):
+            closer()
+        raise ValueError(
+            "evidence_factor_prepare_failed: "
+            + str(evidence_prepare.get("reason") or "unknown"))
 
     try:
         sim = AccountSimulator(cfg, data=data,

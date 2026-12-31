@@ -17,7 +17,9 @@
     （口径差异由主/备链路 fallback 承担，本方案不做统一）。
 
 字段单位（实现期需用已知样本核对的点，见 §7.8）：
-  - vol/amount/bid_volume/ask_volume：手 / 元（与腾讯 gtimg 同源同单位）
+  - K 线 KBar volume=股、amount=元（以 `_turnover_pct` 实测 2026-12-19 交叉核对为准，
+    日线/5分钟/1分钟共用 `_convert_kbars`）；盘口/逐笔等其它接口字段沿用各自协议单位，
+    不据此全局重分类
   - total_shares/float_shares：万股（据 bitmap 注释）；市值据此 ×1e4×price 推算
   - 涨跌幅 pct 无直接字段，由 close/pre_close 现算
 """
@@ -27,8 +29,8 @@ import math
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from dragon_quant.infra import clock
@@ -135,8 +137,13 @@ _FQ_BY_TYPE = {"normal": "NONE", "before": "QFQ", "after": "HFQ"}
 # 5 分钟 bar 的毫秒跨度（bar 时间对齐与窗口计算共用）
 _BAR_5MIN_MS = 300_000
 
-# 5 分钟历史单次最多请求根数：约 100 个交易日，防止无界分页/无界回溯
-_MAX_5MIN_BARS = 4800
+# 5 分钟历史单次最多请求根数：约 250 个交易日，防止无界分页/无界回溯。
+# 2026-12-27 实测 TDX 返回 12000 根完整历史；仍按目标日期计算实际请求量。
+_MAX_5MIN_BARS = 12000
+_MIN_1_BAR_COUNT = 240
+_MIN_1_PAGE_SIZE = 700
+_MIN_1_MAX_REQUESTS = 6
+_MIN_1_MAX_OFFSET = 200_000
 
 # 板块维度 → easy_tdx.BoardType 属性名（运行时从 et.BoardType 取，避免导入期依赖）
 _BOARD_TYPE_BY_CATEGORY = {"hy": "HY", "gn": "GN", "dq": "DQ"}
@@ -315,6 +322,134 @@ def _bar_date(bar: KBar) -> str:
         return datetime.fromtimestamp(bar.timestamp / 1000.0, _CST).strftime("%Y-%m-%d")
     except (OverflowError, OSError, ValueError):
         return ""
+
+
+def _minute1_grid(day: str, *, endpoint: bool) -> list[int]:
+    """完整 1 分钟交易日时间网格（240 根，Asia/Shanghai 毫秒时间戳）。"""
+    parsed = datetime.fromisoformat(str(day)[:10])
+    result: list[int] = []
+    if endpoint:
+        ranges = ((9, 31, 120), (13, 1, 120))
+    else:
+        ranges = ((9, 30, 120), (13, 0, 120))
+    for hour, minute, count in ranges:
+        base = datetime(
+            parsed.year, parsed.month, parsed.day, hour, minute, tzinfo=_CST
+        )
+        base_ts = int(base.timestamp()) * 1000
+        result.extend(base_ts + index * 60_000 for index in range(count))
+    return result
+
+
+def _minute1_bar_valid(bar: KBar) -> bool:
+    if not isinstance(bar, KBar):
+        return False
+    if not isinstance(bar.timestamp, int) or isinstance(bar.timestamp, bool) or bar.timestamp <= 0:
+        return False
+    values = (
+        bar.open, bar.high, bar.low, bar.close,
+        bar.volume, bar.amount, bar.chg, bar.pct, bar.turnover,
+    )
+    try:
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                   and math.isfinite(float(v)) for v in values):
+            return False
+        return (
+            float(bar.low) > 0
+            and float(bar.low) <= min(float(bar.open), float(bar.close))
+            <= max(float(bar.open), float(bar.close)) <= float(bar.high)
+            and float(bar.volume) >= 0
+            and float(bar.amount) >= 0
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def normalize_1min_day_bars(
+    day: str, bars: list[KBar]
+) -> tuple[list[KBar], str, Optional[str], Optional[str]]:
+    """检测精确 start-grid / endpoint-grid 并规范为 endpoint 网格。
+
+    仅当 240 根完整且时间戳集合精确等于 start-grid 或 endpoint-grid 时接受；
+    start-grid 全部 +1 分钟归一到 endpoint（09:31…11:30 / 13:01…15:00），
+    绝不把任意/部分/混合时间戳盲目 +1。返回 ``(bars, status, detail, grid)``。
+    """
+    if not isinstance(bars, list) or not bars:
+        return [], "empty", "no_minute_bars", None
+    try:
+        endpoint_grid = _minute1_grid(day, endpoint=True)
+        start_grid = _minute1_grid(day, endpoint=False)
+    except ValueError:
+        return [], "malformed", "trade_date_invalid", None
+    if any(not _minute1_bar_valid(bar) for bar in bars):
+        return [], "malformed", "invalid_ohlc_or_volume", None
+    if any(_bar_date(bar) != str(day)[:10] for bar in bars):
+        return [], "malformed", "mixed_or_wrong_date", None
+    timestamps = [int(bar.timestamp) for bar in bars]
+    if len(set(timestamps)) != len(timestamps):
+        return [], "malformed", "duplicate_timestamp", None
+    ordered = sorted(bars, key=lambda bar: int(bar.timestamp))
+    ts_set = set(timestamps)
+    ts_sorted = sorted(timestamps)
+    if len(ordered) == _MIN_1_BAR_COUNT and ts_sorted == endpoint_grid:
+        return [replace(bar, price_basis="none") for bar in ordered], "ok", None, "endpoint"
+    if len(ordered) == _MIN_1_BAR_COUNT and ts_sorted == start_grid:
+        shifted = [
+            replace(bar, timestamp=int(bar.timestamp) + 60_000, price_basis="none")
+            for bar in ordered
+        ]
+        if sorted(int(bar.timestamp) for bar in shifted) == endpoint_grid:
+            return shifted, "ok", None, "start_shifted"
+        return [], "malformed", "grid_shift_mismatch", None
+    allowed = set(endpoint_grid) | set(start_grid)
+    if not ts_set.issubset(allowed):
+        return [], "malformed", "out_of_session_or_mixed_grid", None
+    if len(ordered) >= _MIN_1_BAR_COUNT:
+        return [], "malformed", "wrong_or_mixed_grid", None
+    return [], "incomplete", f"bar_count={len(ordered)}", None
+
+
+def _weekday_count_after(start_day: str, end_day: str) -> int:
+    """(start_day, end_day] 的工作日数量（含周末剔除，不含节假日）。"""
+    try:
+        start = datetime.fromisoformat(str(start_day)[:10]).date()
+        end = datetime.fromisoformat(str(end_day)[:10]).date()
+    except ValueError:
+        return 0
+    if end <= start:
+        return 0
+    count = 0
+    cursor = start + timedelta(days=1)
+    while cursor <= end:
+        if cursor.weekday() < 5:
+            count += 1
+        cursor += timedelta(days=1)
+    return count
+
+
+def _estimate_1min_offset_bars(
+    day: str, raw_daily_dates: Optional[list[str]], now: datetime
+) -> int:
+    """估算目标日之后（更新）的 1 分钟 bar 数；优先使用实际原始日K日期序列。"""
+    today = now.astimezone(_CST).date().isoformat()
+    target = str(day)[:10]
+    known = sorted({
+        str(item)[:10]
+        for item in (raw_daily_dates or [])
+        if isinstance(item, str) and len(str(item)) >= 10 and str(item)[:10] <= today
+    })
+    if known:
+        if target in known:
+            later_known = [item for item in known if item > target]
+            latest_known = known[-1]
+            approx_after_anchor = _weekday_count_after(latest_known, today)
+            return (len(later_known) + approx_after_anchor) * _MIN_1_BAR_COUNT
+        latest_known = known[-1]
+        if target < latest_known:
+            return _weekday_count_after(target, latest_known) * _MIN_1_BAR_COUNT + _weekday_count_after(latest_known, today) * _MIN_1_BAR_COUNT
+        # target 晚于已有原始序列锚点：仅按工作日近似（保守）
+        return _weekday_count_after(target, today) * _MIN_1_BAR_COUNT
+    return _weekday_count_after(target, today) * _MIN_1_BAR_COUNT
 
 
 def _kline_request_count(days: int, end_date: str | None) -> int:
@@ -1228,6 +1363,277 @@ class TdxProvider(StockProvider):
                 status="error", error=str(e),
                 requested_count=requested_count,
                 earliest_requested_day=earliest, fetch_date=fetch_date)
+
+    def get_1min_kline_for_date(
+        self,
+        code: str,
+        trade_date: str,
+        *,
+        raw_daily_dates: Optional[list[str]] = None,
+        max_requests: int = _MIN_1_MAX_REQUESTS,
+        max_offset: int = _MIN_1_MAX_OFFSET,
+    ) -> dict:
+        """有界定位指定交易日的完整 240 根真实 1 分钟 OHLC（不复权）。
+
+        使用 SDK ``MacClient.get_stock_kline(period=MIN_1, start=offset,
+        count<=700, adjust=NONE)``；基于实际原始日K日期序列（或工作日近似）
+        估计偏移，窗口不足时按返回日期范围有界校正（最多 ``max_requests`` 次、
+        偏移不超过 ``max_offset``，每次 SDK 单页 <=700）。仅接受精确完整
+        start-grid（09:30…11:29 / 13:00…14:59）或 endpoint-grid（09:31…11:30 /
+        13:01…15:00）240 根唯一有序有效 OHLC，start-grid 整体 +1 分钟归一为
+        endpoint；部分/混合/越界/错误日期显式拒绝，不伪造。返回 dict 带显式 status。
+        """
+        day = str(trade_date or "")[:10]
+        fetch_now = clock.now(_CST)
+        fetch_date = fetch_now.strftime("%Y-%m-%d")
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            return {
+                "status": "invalid_date", "bars": [], "error": "trade_date_invalid",
+                "requested_day": day, "fetch_date": fetch_date,
+                "requests": 0, "pages": 0, "bar_count": 0,
+                "estimated_offset": None, "offset_used": None,
+                "grid_detected": None, "normalized_grid": None,
+                "returned_dates": [],
+            }
+        if day > fetch_date:
+            return {
+                "status": "future_trade_date", "bars": [], "error": "future_trade_date",
+                "requested_day": day, "fetch_date": fetch_date,
+                "requests": 0, "pages": 0, "bar_count": 0,
+                "estimated_offset": None, "offset_used": None,
+                "grid_detected": None, "normalized_grid": None,
+                "returned_dates": [],
+            }
+        max_req = max(1, min(int(max_requests), _MIN_1_MAX_REQUESTS))
+        max_off = max(0, min(int(max_offset), _MIN_1_MAX_OFFSET))
+        estimated = _estimate_1min_offset_bars(day, raw_daily_dates, fetch_now)
+        start = max(0, min(max_off, estimated - _MIN_1_BAR_COUNT))
+        t0 = time.time()
+        requests = 0
+        pages = 0
+        returned_dates: list[str] = []
+        last_error: Optional[str] = None
+        last_status = "not_found"
+        try:
+            et = _import_easytdx()
+            if et is None:
+                return {
+                    "status": "unavailable", "bars": [], "error": "easy_tdx_unavailable",
+                    "requested_day": day, "fetch_date": fetch_date,
+                    "requests": 0, "pages": 0, "bar_count": 0,
+                    "estimated_offset": estimated, "offset_used": start,
+                    "grid_detected": None, "normalized_grid": None,
+                    "returned_dates": [],
+                }
+            client = self._get_client()
+            if client is None:
+                return {
+                    "status": "unavailable", "bars": [], "error": "tdx_client_unavailable",
+                    "requested_day": day, "fetch_date": fetch_date,
+                    "requests": 0, "pages": 0, "bar_count": 0,
+                    "estimated_offset": estimated, "offset_used": start,
+                    "grid_detected": None, "normalized_grid": None,
+                    "returned_dates": [],
+                }
+            market, c = _resolve(code)
+            while requests < max_req:
+                if start > max_off:
+                    last_status = "offset_limit"
+                    last_error = f"offset>{max_off}"
+                    break
+                try:
+                    with self._lock:
+                        df = client.get_stock_kline(
+                            market=market,
+                            code=c,
+                            period=et.Period.MIN_1,
+                            start=int(start),
+                            count=_MIN_1_PAGE_SIZE,
+                            adjust=et.Adjust.NONE,
+                        )
+                except Exception as exc:
+                    last_status = "error"
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    break
+                requests += 1
+                pages += 1
+                if df is None or getattr(df, "empty", True):
+                    last_status = "empty"
+                    last_error = "empty_response"
+                    break
+                try:
+                    records = df.to_dict("records")
+                except Exception as exc:
+                    last_status = "error"
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    break
+                kbars = _convert_kbars(code, records) if records else []
+                window = _dedupe_ascending(
+                    [bar for bar in kbars if int(bar.timestamp or 0) > 0]
+                )
+                if not window:
+                    last_status = "malformed"
+                    last_error = "invalid_timestamps"
+                    break
+                dates = sorted({
+                    _bar_date(bar) for bar in window if _bar_date(bar)
+                })
+                returned_dates = dates
+                target_bars = [bar for bar in window if _bar_date(bar) == day]
+                if target_bars:
+                    normalized, status, detail, grid = normalize_1min_day_bars(
+                        day, target_bars
+                    )
+                    if status == "ok":
+                        elapsed = (time.time() - t0) * 1000
+                        grid_detected = (
+                            "start" if grid == "start_shifted" else "endpoint"
+                        )
+                        result = {
+                            "status": "ok",
+                            "bars": normalized,
+                            "error": None,
+                            "requested_day": day,
+                            "fetch_date": fetch_date,
+                            "requests": requests,
+                            "pages": pages,
+                            "bar_count": len(normalized),
+                            "estimated_offset": estimated,
+                            "offset_used": int(start),
+                            "grid_detected": grid_detected,
+                            "normalized_grid": "endpoint",
+                            "returned_dates": dates,
+                        }
+                        if self._logger:
+                            self._logger.api(
+                                "tdx", "1min_kline_for_date", ok=True,
+                                elapsed_ms=elapsed,
+                                note=(
+                                    f"{code} {day} n={len(normalized)} "
+                                    f"start={start} req={requests} grid={grid_detected}"
+                                ),
+                            )
+                        return result
+                    if status == "malformed":
+                        last_status = "malformed"
+                        last_error = detail or "malformed_minute_bars"
+                        break
+                    if status == "incomplete":
+                        missing = _MIN_1_BAR_COUNT - len(target_bars)
+                        older_count = sum(
+                            1 for d in dates if d < day
+                        )
+                        newer_count = sum(
+                            1 for d in dates if d > day
+                        )
+                        shift = 0
+                        if older_count == 0 and newer_count > 0:
+                            shift = max(60, missing)
+                        elif newer_count == 0 and older_count > 0:
+                            shift = -max(60, missing)
+                        else:
+                            minutes = sorted(
+                                datetime.fromtimestamp(
+                                    int(bar.timestamp) / 1000.0, _CST
+                                ).hour * 60
+                                + datetime.fromtimestamp(
+                                    int(bar.timestamp) / 1000.0, _CST
+                                ).minute
+                                for bar in target_bars
+                            )
+                            if minutes and minutes[0] > 9 * 60 + 31:
+                                shift = max(60, missing)
+                            elif minutes and minutes[-1] < 14 * 60 + 59:
+                                shift = -max(60, missing)
+                        if shift:
+                            new_start = max(0, min(max_off, start + shift))
+                            if new_start != start and requests < max_req:
+                                start = new_start
+                                last_status = "incomplete"
+                                last_error = detail or "minute_bars_incomplete"
+                                continue
+                        last_status = "incomplete"
+                        last_error = detail or f"bar_count={len(target_bars)}"
+                        break
+                    last_status = status
+                    last_error = detail
+                    break
+                if not dates:
+                    last_status = "malformed"
+                    last_error = "no_dates"
+                    break
+                min_date, max_date = dates[0], dates[-1]
+                if day < min_date:
+                    gap = max(1, _weekday_count_after(day, min_date))
+                    shift = max(_MIN_1_BAR_COUNT, gap * _MIN_1_BAR_COUNT)
+                    new_start = min(max_off, start + shift)
+                    if new_start == start or requests >= max_req:
+                        last_status = "offset_limit" if new_start == start else "not_found"
+                        last_error = "target_older_than_window"
+                        break
+                    start = new_start
+                    last_status = "not_found"
+                    last_error = "target_older_than_window"
+                    continue
+                if day > max_date:
+                    gap = max(1, _weekday_count_after(max_date, day))
+                    shift = max(_MIN_1_BAR_COUNT, gap * _MIN_1_BAR_COUNT)
+                    new_start = max(0, start - shift)
+                    if new_start == start or requests >= max_req:
+                        last_status = "not_found"
+                        last_error = "target_newer_than_window"
+                        break
+                    start = new_start
+                    last_status = "not_found"
+                    last_error = "target_newer_than_window"
+                    continue
+                # 窗口跨越目标日但该日无 bar（停牌/无数据），不猜测
+                last_status = "missing_date"
+                last_error = "target_date_absent"
+                break
+        except _TdxUnavailable as exc:
+            elapsed = (time.time() - t0) * 1000
+            if self._logger:
+                self._logger.api(
+                    "tdx", "1min_kline_for_date", ok=False,
+                    elapsed_ms=elapsed, error=str(exc),
+                )
+            return {
+                "status": "unavailable", "bars": [], "error": str(exc),
+                "requested_day": day, "fetch_date": fetch_date,
+                "requests": requests, "pages": pages, "bar_count": 0,
+                "estimated_offset": estimated, "offset_used": int(start),
+                "grid_detected": None, "normalized_grid": None,
+                "returned_dates": returned_dates,
+            }
+        except Exception as exc:
+            last_status = "error"
+            last_error = f"{type(exc).__name__}: {exc}"
+        elapsed = (time.time() - t0) * 1000
+        if self._logger:
+            self._logger.api(
+                "tdx", "1min_kline_for_date", ok=False,
+                elapsed_ms=elapsed,
+                error=last_error,
+                note=f"{code} {day} req={requests} start={start}",
+            )
+        return {
+            "status": last_status,
+            "bars": [],
+            "error": last_error,
+            "requested_day": day,
+            "fetch_date": fetch_date,
+            "requests": requests,
+            "pages": pages,
+            "bar_count": 0,
+            "estimated_offset": estimated,
+            "offset_used": int(start),
+            "grid_detected": None,
+            "normalized_grid": None,
+            "returned_dates": returned_dates,
+        }
 
     def get_minute_kline(self, code: str) -> list[KBar]:
         """当日 1 分钟 K（MIN_1，真实 OHLC；非分时接口）。"""

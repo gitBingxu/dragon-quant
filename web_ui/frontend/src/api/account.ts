@@ -52,6 +52,8 @@ export interface CreateAccountRunInput {
   /** 显式策略选择（覆盖保存选择）；省略时后端消费同一保存状态。 */
   strategy_id?: string;
   strategy_parameters?: Record<string, unknown>;
+  /** 是否启用自动命名个股行情缓存（true 自动命名并优先本地命中/按需补采）。 */
+  use_market_cache?: boolean;
 }
 
 export interface AccountSnapshot {
@@ -416,5 +418,678 @@ export async function createAccountExperiment(
     }
     throw new Error(message);
   }
+  return res.json();
+}
+
+// ─── 共享 Python 分析结果（research account --view analysis）──────────────
+
+export interface MonthlyReturnRow {
+  month: string;
+  from: string;
+  to: string;
+  baseEquity: number | null;
+  endEquity: number | null;
+  returnPct: number | null;
+  boundary: boolean;
+}
+
+export interface DrawdownEpisode {
+  hasData: boolean;
+  hasDrawdown: boolean;
+  amountPct: number | null;
+  peakDate: string | null;
+  peakEquity: number | null;
+  troughDate: string | null;
+  troughEquity: number | null;
+  recoveryDate: string | null;
+  recovered: boolean;
+  endDate: string | null;
+  durationPeakToTroughDays: number | null;
+  durationToRecoveryDays: number | null;
+  peakDateUnknown: boolean;
+  ongoing: boolean;
+}
+
+export interface BenchmarkComparison {
+  available: boolean;
+  reason: "missing_data" | "missing_first" | "missing_last" | "invalid" | null;
+  firstDate: string | null;
+  lastDate: string | null;
+  accountReturnPct: number | null;
+  benchmarkReturnPct: number | null;
+  diffPctPoints: number | null;
+  startClose: number | null;
+  endClose: number | null;
+  forwardFillSuspected: boolean;
+  disclosure: string;
+}
+
+export interface SameStartBenchmark {
+  available: boolean;
+  reason: "missing_data" | "missing_first" | "missing_last" | "invalid" | null;
+  firstDate: string | null;
+  lastDate: string | null;
+  firstEquity: number | null;
+  firstClose: number | null;
+  lastClose: number | null;
+  points: AccountBenchmarkPoint[];
+  forwardFillSuspected: boolean;
+  disclosure: string;
+}
+
+export type GroupDimension = "buy" | "sell" | "hold" | "stock";
+
+export interface DiagnosticGroupRow {
+  dimension: GroupDimension;
+  key: string;
+  label: string;
+  count: number;
+  wins: number;
+  losses: number;
+  flats: number;
+  winRatePct: number | null;
+  avgReturnPct: number | null;
+  netPnlAmount: number | null;
+  avgPnlAmount: number | null;
+  amountKnown: number;
+  amountCoverage: "realized_pnl" | "partial" | "none";
+  profitLossRatio: number | null;
+  smallSample: boolean;
+  flags: string[];
+}
+
+export type ContributionPrecision =
+  | "precise"
+  | "approximate"
+  | "unknown"
+  | "unavailable";
+
+export interface EntryContribution {
+  reasonCode: string;
+  label: string;
+  periodPnl: number;
+  trades: number;
+  hasOpen: boolean;
+}
+
+export interface ContributionHighlights {
+  precision: ContributionPrecision;
+  note: string;
+  topPositive: EntryContribution | null;
+  topNegative: EntryContribution | null;
+  concentrationPct: number | null;
+  concentrationLabel: string | null;
+  reconcilable: boolean;
+}
+
+export interface ContributionRankingRow extends EntryContribution {
+  rank: number;
+  positiveSharePct: number | null;
+}
+
+export interface GroupDrilldown {
+  dimension: GroupDimension;
+  key: string;
+  label: string;
+  positionIndexes: number[];
+  match: {
+    tradeIndexes: number[];
+    ambiguous: boolean;
+    reason: string | null;
+    matchedPositions: number;
+  };
+}
+
+export interface ComparisonSide {
+  runId: number | null;
+  label: string;
+  dateFrom: string | null;
+  dateTo: string | null;
+  startEquity: number | null;
+  initialCash: number | null;
+  totalReturn: number | null;
+  maxDrawdown: number | null;
+  sharpe: number | null;
+  fees: number | null;
+  closedCount: number | null;
+  dataQuality: string | null;
+  runType: string;
+  baseRunId: number | null;
+  version: string | null;
+  frozenIdentity: string | null;
+  params: Record<string, unknown>;
+  snapshotDays: number;
+  snapshotDates: string[];
+  startPositionsKnown: boolean;
+  startPositions: string | null;
+  startPositionsCount: number | null;
+  startStateLabel: string;
+  feeAssumption: string | null;
+  incomplete?: boolean;
+}
+
+export interface RunComparison {
+  comparable: boolean;
+  reasons: string[];
+  current: ComparisonSide;
+  other: ComparisonSide;
+  differences: Array<{
+    field: string;
+    current: string;
+    other: string;
+    difference: string | null;
+    currentValue?: number | null;
+    otherValue?: number | null;
+    differenceValue?: number | null;
+    valueUnit?: string;
+    differenceUnit?: string;
+  }>;
+  warnings: string[];
+}
+
+export interface SameStartDisplayRow {
+  trade_date: string;
+  sameStartAccountPct: number | null;
+  benchmarkCumulativeReturn: number | null;
+  relativePct: number | null;
+}
+
+export interface BenchmarkAnalysis {
+  source: "local" | "tdx";
+  code: string;
+  name: string;
+  available: boolean;
+  reason: string | null;
+  detail?: string | null;
+  coverage: Record<string, unknown>;
+  points: AccountBenchmarkPoint[];
+  comparison: BenchmarkComparison;
+  same_start: SameStartBenchmark;
+  same_start_display?: SameStartDisplayRow[];
+}
+
+export interface AccountAnalysisData {
+  analysis_version: string;
+  data_version?: string | null;
+  run_id: number | null;
+  available: boolean;
+  empty_reason: string | null;
+  run?: AccountRun | null;
+  summary?: AccountSummary | null;
+  positionStats?: AccountPositionStats | null;
+  snapshots?: AccountSnapshot[];
+  trades?: AccountTrade[];
+  positions?: AccountPosition[];
+  events?: AccountTimelineEvent[];
+  monthlyReturns: MonthlyReturnRow[];
+  drawdownEpisode: DrawdownEpisode;
+  benchmark: BenchmarkAnalysis;
+  benchmarkSource?: "local" | "tdx";
+  contribution: {
+    highlights: ContributionHighlights;
+    ranking: ContributionRankingRow[];
+    reconciliation?: AccountPositionStats["reconciliation"];
+    contributionBasis?: string | null;
+    periodComplete?: boolean;
+    unknownRows?: number;
+  };
+  groups: Record<GroupDimension, DiagnosticGroupRow[]>;
+  groupDrilldowns: Record<string, GroupDrilldown>;
+  diagnosis: {
+    topNegativeBuyGroup: DiagnosticGroupRow | null;
+  };
+  comparison: RunComparison | null;
+  comparisonMeta: {
+    compareRunId: number | null;
+    available: boolean;
+    reason: string | null;
+  } | null;
+  coverage: Record<string, unknown>;
+  units: Record<string, string>;
+  warnings: string[];
+  meta: Record<string, unknown>;
+}
+
+export interface AccountAnalysisEnvelope {
+  schema_version: string;
+  ok: boolean;
+  command: string;
+  request: Record<string, unknown>;
+  data: AccountAnalysisData;
+  meta: Record<string, unknown>;
+  warnings: string[];
+  error: Record<string, unknown> | null;
+}
+
+export async function fetchAccountAnalysis(
+  runId: number,
+  options: {
+    compareRunId?: number | null;
+    benchmarkSource?: "local" | "tdx";
+    includeRaw?: boolean;
+  } = {}
+): Promise<AccountAnalysisEnvelope> {
+  const params = new URLSearchParams({
+    run_id: String(runId),
+    benchmark_source: options.benchmarkSource ?? "local",
+  });
+  if (options.compareRunId != null) {
+    params.set("compare_run_id", String(options.compareRunId));
+  }
+  if (options.includeRaw === false) params.set("include_raw", "false");
+  const res = await fetch("/api/research/account-analysis?" + params.toString());
+  if (!res.ok) {
+    let message = `account analysis ${res.status}`;
+    try {
+      const body = await res.json();
+      const detail = body?.detail ?? body?.error;
+      if (detail) message = String(detail);
+    } catch {
+      // keep status fallback
+    }
+    throw new Error(message);
+  }
+  return res.json();
+}
+
+// ─── 单票买卖点 BS 图（精确生命周期 + 日K/选定日5分钟） ─────────────────────
+export type PositionChartTimePrecision = "intraday" | "day_only";
+export type PositionChartMarkerSource = "trade" | "position_record";
+export interface PositionChartMarker {
+  id: string;
+  side: "BUY" | "SELL";
+  date: string;
+  price: number | null;
+  price_known: boolean;
+  qty: number | null;
+  qty_known: boolean;
+  quantity_source: string;
+  reason_code: string;
+  reason_text: string;
+  source: PositionChartMarkerSource;
+  provenance_run_id: number;
+  notes: string[];
+  time_precision: PositionChartTimePrecision;
+  execution_timestamp_ms: number | null;
+  execution_time: string | null;
+  execution_datetime: string | null;
+  time_label: string | null;
+  timezone: string;
+  time_source: string;
+  raw_fill_timestamp_ms: number | null;
+  raw_decision_timestamp_ms: number | null;
+  raw_fill_time_label: string | null;
+  synthetic_time: boolean;
+  time_issue: string | null;
+  data_quality: string | null;
+  signal_phase: string | null;
+}
+export interface PositionChartDailyBar {
+  date: string;
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number; // API 原始股数（界面按 100 股/手显示；计算保持原始值）
+  amount: number;
+  chg: number;
+  pct: number;
+  turnover: number;
+  price_basis: string;
+  ma5: number | null;
+  ma10: number | null;
+  ma60: number | null;
+}
+export interface PositionChartIntradayBar {
+  timestamp: number;
+  date: string;
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number; // API 原始股数（界面按 100 股/手显示；VWAP 计算保持原始值）
+  amount: number;
+  turnover: number;
+}
+export interface PositionChartNamedCacheInfo {
+  configured: boolean;
+  name: string | null;
+  cache_id: string | null;
+  anchor_date: string | null;
+  provider: string | null;
+  status: string;
+  detail: string | null;
+}
+export interface PositionChartMarketProvenance {
+  source:
+    | "named_cache"
+    | "ordinary_market"
+    | "ordinary_market_post_hoc"
+    | "tdx_1min"
+    | string;
+  label: string;
+  fallback: boolean;
+  fallback_reason: string | null;
+  anchor_date: string | null;
+  named_cache: PositionChartNamedCacheInfo;
+  notes: string[];
+  post_hoc: boolean;
+  resolution?: string;
+  provider?: string;
+  cache_hit?: boolean;
+  fetch_meta?: Record<string, unknown> | null;
+  requested_day?: string;
+}
+export interface PositionChartLegsProvenance {
+  run_id: number;
+  base_chain: number[];
+  base_chain_limited: boolean;
+  inherited: boolean;
+  entry_source: PositionChartMarkerSource;
+  exit_source: PositionChartMarkerSource;
+  trade_leg_count: number;
+  marker_count: number;
+  notes: string[];
+}
+export interface PositionChartDailyCoverage {
+  status: "ok" | "partial" | "missing_entry_bar" | string;
+  entry_bar_available: boolean;
+  exit_bar_available: boolean;
+  pre_truncated: boolean;
+  post_truncated: boolean;
+  pre_available: number;
+  post_available: number;
+  pre_total: number;
+  post_total: number;
+  lifecycle_bar_count: number;
+  missing_lifecycle_dates: string[];
+  calendar_source: string;
+  notes: string[];
+}
+export interface PositionChartDailyWindow {
+  pre_requested: number;
+  post_requested: number;
+  pre_available: number;
+  post_available: number;
+  pre_total: number;
+  post_total: number;
+  bar_count: number;
+  price_basis: string;
+}
+export interface PositionChartQfqProvenance {
+  source: string;
+  adjust: string;
+  fq_type: string;
+  label: string;
+  provider: string;
+  retrieval_date: string | null;
+  history_window_start: string | null;
+  history_window_end: string | null;
+  history_start: string | null;
+  history_end: string | null;
+  requested_days: number;
+  cache_hit: boolean;
+  attempts: number;
+  extended_attempts: number;
+  warmup_bars_before_earliest: number;
+  warmup_required_before_earliest: number;
+  invalid_rows_filtered: number;
+  notes: string[];
+}
+export interface PositionChartPreviousClose {
+  value: number | null;
+  date: string | null;
+  basis: string;
+  label: string;
+  percentage_basis: string;
+  note: string;
+}
+export interface PositionChartIntradayAveragePoint {
+  timestamp: number;
+  value: number;
+}
+export interface PositionChartIntradayAverage {
+  status: "ok" | "unavailable" | string;
+  reason: string | null;
+  label: string;
+  note: string | null;
+  points: PositionChartIntradayAveragePoint[];
+  resolution?: string;
+  expected_bar_count?: number;
+  first_bar_time?: string | null;
+  basis: string;
+  basis_label: string;
+  auction_point: (PositionChartIntradayAveragePoint & {
+    shares: number;
+    amount: number;
+  }) | null;
+  connected_from_auction: boolean;
+  notes: string[];
+}
+export interface PositionChartOpeningPrintRecord {
+  trade_date: string;
+  code: string;
+  time: string;
+  price: number;
+  lots: number;
+  shares: number;
+  amount: number;
+  source: string;
+  retrieved_at: string;
+  status: string;
+  reason?: string | null;
+  validation?: Record<string, unknown>;
+}
+export interface PositionChartOpeningAuctionOverlap {
+  status: "included" | "excluded" | "unknown" | string;
+  reason: string | null;
+  inputs: Record<string, number | string | null> | null;
+  tolerance: Record<string, number> | null;
+  adjusted_first_bar: { volume: number; amount: number } | null;
+  notes: string[];
+  bars_match_daily?: boolean;
+  plus_auction_match_daily?: boolean;
+}
+export interface PositionChartOpeningAuctionDisplay {
+  kind: string;
+  label: string;
+  auction_time: string | null;
+  placement_time: string;
+  timestamp: number;
+  price: number;
+  lots: number;
+  shares: number;
+  amount: number;
+  overlap_status: string;
+  display_note: string;
+}
+export interface PositionChartOpeningAuctionEvidence {
+  status: string;
+  source: string;
+  origin: string | null;
+  cache_hit: boolean;
+  reason: string | null;
+  notes: string[];
+}
+export interface PositionChartOpeningAuction {
+  status: string;
+  available: boolean;
+  record: PositionChartOpeningPrintRecord | null;
+  evidence: PositionChartOpeningAuctionEvidence | null;
+  cross_check: {
+    status: string;
+    official_open: number | null;
+    delta: number | null;
+    confirmable: boolean;
+  } | null;
+  price_sanity: {
+    status: string;
+    price: number;
+    daily_open: number | null;
+    daily_high: number | null;
+    daily_low: number | null;
+    within_daily_range: boolean | null;
+  } | null;
+  overlap: PositionChartOpeningAuctionOverlap;
+  display: PositionChartOpeningAuctionDisplay | null;
+  notes: string[];
+}
+export interface PositionChartDisplayFirstBar {
+  index: number;
+  timestamp: number | null;
+  raw_volume: number;
+  raw_amount: number;
+  display_volume: number;
+  display_amount: number;
+  adjusted_for_auction: boolean;
+  reason: string;
+}
+export interface PositionChartMarkerBasis {
+  placement: string;
+  price: string;
+  note: string;
+}
+export interface PositionChartDailyData {
+  bars: PositionChartDailyBar[];
+  markers: PositionChartMarker[];
+  selected_date: string | null;
+  selected_date_reason: string;
+  entry_bar_available: boolean;
+  exit_bar_available: boolean;
+  pre_truncated: boolean;
+  post_truncated: boolean;
+  missing_lifecycle_dates: string[];
+  window: PositionChartDailyWindow;
+  coverage: PositionChartDailyCoverage;
+  marker_basis?: PositionChartMarkerBasis;
+}
+export interface PositionChartPosition {
+  run_id: number;
+  code: string;
+  name: string;
+  entry_date: string;
+  exit_date: string;
+  entry_price: number | null;
+  exit_price: number | null;
+  qty: number | null;
+  realized_return: number | null;
+  hold_days: number | null;
+  status: string;
+  inherited: boolean;
+  entry_reason_code: string;
+  exit_reason_code: string;
+}
+export interface PositionChartDailyResponse {
+  position: PositionChartPosition;
+  status: string;
+  daily: PositionChartDailyData;
+  provenance: {
+    qfq: PositionChartQfqProvenance;
+    market: PositionChartMarketProvenance;
+    legs: PositionChartLegsProvenance;
+  };
+}
+export interface PositionChartIntradayTimeframe {
+  bar_interval_minutes: number;
+  bar_timestamp: string;
+  timezone: string;
+  sessions: Array<{ start: string; end: string }>;
+}
+export interface PositionChartIntradayCoverage {
+  bar_count: number;
+  complete: boolean;
+  expected_bar_count?: number;
+  resolution?: string;
+  named_cache_status: string | null;
+  named_cache_detail: string | null;
+}
+export interface PositionChartResolutionFallback {
+  used: boolean;
+  requested: string;
+  actual: string;
+  reason: string | null;
+  detail: string | null;
+  attempt_status?: string;
+}
+export interface PositionChartIntradayError {
+  code: string;
+  message: string;
+}
+export interface PositionChartIntradayResponse {
+  position: PositionChartPosition;
+  date: string;
+  status: "ok" | "unavailable" | string;
+  resolution: "1min" | "5min" | string;
+  requested_resolution?: string;
+  resolution_fallback?: PositionChartResolutionFallback;
+  timeframe: PositionChartIntradayTimeframe;
+  bars: PositionChartIntradayBar[];
+  markers: PositionChartMarker[];
+  error: PositionChartIntradayError | null;
+  coverage: PositionChartIntradayCoverage;
+  previous_close: PositionChartPreviousClose;
+  opening_auction: PositionChartOpeningAuction;
+  display_first_bar: PositionChartDisplayFirstBar | null;
+  average: PositionChartIntradayAverage;
+  provenance: {
+    qfq: PositionChartQfqProvenance;
+    market: PositionChartMarketProvenance;
+    legs: PositionChartLegsProvenance;
+  };
+}
+export interface PositionChartQuery {
+  run_id: number;
+  code: string;
+  entry_date: string;
+  exit_date: string;
+}
+async function chartError(res: Response): Promise<Error> {
+  let message = `position chart ${res.status}`;
+  try {
+    const body = await res.json();
+    const code = body?.error ? String(body.error) : "";
+    const detail = body?.detail ? String(body.detail) : "";
+    if (code && detail) message = `${code}: ${detail}`;
+    else if (detail) message = detail;
+    else if (code) message = code;
+  } catch {
+    // keep status-based fallback
+  }
+  return new Error(message);
+}
+export async function fetchAccountPositionChart(
+  query: PositionChartQuery,
+  signal?: AbortSignal
+): Promise<PositionChartDailyResponse> {
+  const params = new URLSearchParams({
+    run_id: String(query.run_id),
+    code: query.code,
+    entry_date: query.entry_date,
+    exit_date: query.exit_date,
+  });
+  const res = await fetch("/api/account/position-chart?" + params.toString(), {
+    signal,
+  });
+  if (!res.ok) throw await chartError(res);
+  return res.json();
+}
+export async function fetchAccountPositionChartIntraday(
+  query: PositionChartQuery & { date: string },
+  signal?: AbortSignal
+): Promise<PositionChartIntradayResponse> {
+  const params = new URLSearchParams({
+    run_id: String(query.run_id),
+    code: query.code,
+    entry_date: query.entry_date,
+    exit_date: query.exit_date,
+    date: query.date,
+  });
+  const res = await fetch(
+    "/api/account/position-chart/intraday?" + params.toString(),
+    { signal }
+  );
+  if (!res.ok) throw await chartError(res);
   return res.json();
 }

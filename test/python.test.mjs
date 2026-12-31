@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseCliVersion, compareVersions, detectCli, meetsMinVersion } from "../lib/python.mjs";
+import { parseCliVersion, compareVersions, detectCli, meetsMinVersion, probeCliCapabilities, REQUIRED_CLI_CAPABILITIES, SIM_TRADE_CLI_LEAF_CAPABILITIES } from "../lib/python.mjs";
 
 test("explicit --python wins", () => {
   const calls = [];
@@ -88,4 +88,39 @@ test("detectCli combines stdout and stderr from the exec result", () => {
   const exec = () => ({ stdout: "", stderr: "dragon-quant 0.7.1\n" });
   const result = detectCli({ env: {}, exec });
   assert.equal(result.version, "0.7.1");
+});
+
+test("probeCliCapabilities probes new sim-trade leaves, not only top-level help", () => {
+  assert.ok(SIM_TRADE_CLI_LEAF_CAPABILITIES.some((p) => p.label === "sim-trade status"));
+  const calls = [];
+  const exec = (_file, args) => {
+    calls.push(args);
+    return "usage: dragon-quant";
+  };
+  const result = probeCliCapabilities({ command: "/venv/bin/python", pythonArg: "/venv/bin/python", exec });
+  assert.equal(result.ok, true);
+  assert.equal(result.missing.length, 0);
+  for (const name of REQUIRED_CLI_CAPABILITIES) assert.ok(result.found.includes(name));
+  for (const probe of SIM_TRADE_CLI_LEAF_CAPABILITIES) {
+    assert.ok(result.found.includes(probe.label), probe.label);
+  }
+  assert.ok(calls.some((args) => args.join(" ").includes("sim-trade start -h")));
+  assert.ok(calls.some((args) => args.join(" ").includes("sim-trade config show -h")));
+  assert.ok(calls.some((args) => args.join(" ").includes("prep -h")));
+});
+
+test("probeCliCapabilities reports missing new leaves separately for older CLI", () => {
+  const exec = (_file, args) => {
+    const text = args.join(" ");
+    if (text.includes("sim-trade")) {
+      return "error: argument action: invalid choice: 'start'";
+    }
+    return "usage: help";
+  };
+  const result = probeCliCapabilities({ command: "/venv/bin/python", exec });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.missing_required, []);
+  assert.ok(result.missing_leaves.includes("sim-trade start"));
+  assert.ok(result.missing_leaves.includes("sim-trade check"));
+  for (const name of REQUIRED_CLI_CAPABILITIES) assert.ok(result.found.includes(name));
 });

@@ -136,3 +136,21 @@ python -m dragon_quant prep --json                        # 完整复盘 JSON（
 - **stock_daily raw 导入与合并**：`scripts/repair_stock_daily_raw.py` 新增 `--import-evidence`（JSON/JSONL，离线不联网），覆盖 `existing_rows ∪ requested_codes`，保留旧窗口日期与元数据（不引入未来日），同日期 raw 替换（`price_basis="none"`），仅当源明确 `missing_dates` 且旧 `volume==amount==0` 时删除已证实无成交 bar；非零/未覆盖/证据缺失整段保旧并标 `unknown` + 报告 errors/uncovered/removed/kept_old。运行时 `merge_daily_rows` 对拉取不完整 raw 序列不再静默丢旧非零 bar（整段保留旧序列）。
 - **opening 修复工具**：`scripts/repair_opening_prints.py` 的 `--import-evidence` 直接支持 JSONL（保留标准 JSON 兼容）；`--calendar-dates` 显式已证日历（与本地多证据并集，不自动采信任意文件日期）；`--expected-pairs/--expected-valid/--expected-missing` 不匹配返回 3 且不写库；报告 `scope` 范围差异/缺失/冲突/错误/有效；缺失/冲突记录只进诊断不写伪记录；证据 `retrieved_at` 非法拒绝。
 - **安全写回工具**：`scripts/apply_snapshot_repair.py` 显式三路径 `--baseline/--final/--target`（必须互不相同、正确类型、默认拒绝默认真实数据路径）；默认 dry-run 只读；expected delta 完全由 baseline vs final 对比生成并核对唯一允许范围（`prep_assets` 的 `stock_daily/dragons` 11-19..12-18 既有行、`auction_opening_prints` 11-12..12-18 新/更新行、`prep_snapshots v2` 与 `auction_snapshots v2` 既有行），其余表/行/删除/越界即 abort 全量不写；目标键须等于 baseline 或 final（drift abort）；单事务 `BEGIN IMMEDIATE` 读核对再原子更新（既有行保留 target row id，新行自动 id），提交前逐键读回与 `PRAGMA quick_check`，幂等重试输出 `noop`；报告仅范围/数量/键摘要，无敏感 payload。
+
+## 2026-12-25 并发治理：prep / auction 锁与批次证据
+
+- `prep` 公共入口按 `prep:<trade_date>` 独占（覆盖 normal/force/recompute/补采；与 `derived_guard` 共享守护共同持有），同交易日串行、不同交易日并行；`save_prep_assets/save_prep_snapshot` 直调同样受锁。`auction` 采集/force/recompute 共用 `auction_v2:<trade_date>`；重算不联网但使旧证据失效。
+- 竞价流程：快照只读命中保持普通 CLI 契约；完整路径在锁内解析有效请求（候选/池/--days 生效语义/prep 血缘）、锁内复查并 SingleFlight 复用成功批次，再采集/逐股资产/评分/发布。`replace_auction_snapshots` 与 `auction_runs` 终态同一 `BEGIN IMMEDIATE` 事务；空池成功清旧快照并记 `empty_pool=true`；失败/部分/空盘口/行情缺失/快照失败均非 `success`；正常/重算/强刷/失败开始与云端恢复使旧证据 `invalidated_at`。
+- 交易前置 `prepare_live_inputs` 用 `require_verified=True`，在途发布/旧库无批次/批次不完整不放行依赖买入；auction 非成功时跳过依赖竞价的 factor 构建，构建后重新核验证据；取消通过 `cancellation_scope` 传入锁等待。JSON payload 键序保持不变，批次证据落在 `auction_runs` 表/`AuctionOutcome.batch`。
+
+## 2026-12-25 主验收增量返修（F1/F2/F3/F4）
+
+- `require_verified=True` 不再走无锁快路径：在 `auction_v2:<date>` 锁内按真实候选/有效参数/池/血缘/T-1 快照内容摘要与 `mode=collect` 解析请求并核对完整批次；重算成功不可冒充采集成功；未匹配则安全补采。普通 CLI 保留旧库历史只读快照契约，但当日已有非 success/失效批次（如 partial）时不返回 `ok=true`/`failed=[]`，改为补采/保留失败；旧库无批次仍只读命中。
+- 失败后同一有效请求的真实成功补采可恢复（旧失败不再污染成功）；并发等待失败仍按标的/原因合并。
+- T-1 prep 快照内容变化（同日期重算/云恢复）在同一事务使依赖该日期的 T 日竞价批次失效；新增 `prep_input:<date>` 锁（序在 auction 与 prep 之间，采集读候选/发布前持共享、prep/恢复写持独占）并在发布前复核内容摘要，采集窗口不能发布过期成功；首次冻结 `auction_prep_lineage` 语义不变。
+- 交易前置证据改为绑定确切 `batch_id`/请求键/快照摘要/`mode=collect`，无证据或二次读取失败/损坏/过期/无 batch_id 旧记录一律阻断（未知不当作成功；`wait=False` 不阻塞主循环、保护性卖出与 stop）。因子证据校验全部 `produced_by` 因子及已产出行数，不再保留一行/单因子即放行。
+
+## 2026-12-25 增量修正 B1 / W1
+
+- 竞价采集/重算整轮持 `derived_guard` 共享（与 purge-derived 独占互斥），避免采集已读旧 T-1 快照后 purge 删除快照又发布基于旧输入的新成功结果；purge 在同一事务删除 `prep_snapshots` 并按请求依赖日期（含旧嵌套血缘）失效相关批次，回滚则删除/失效均回滚。
+- W1 回归覆盖同根两条 auction CLI + 两账户 sim-trade（受管 worker/fake sidecar、隔离 HOME/DQ_DATA_DIR、禁网）：单次采集/单成功批次、无订单、第一账户 `verified_stopped` 时 cron1 仍持锁、最终两账户确认停止；`day_prep` 持久化与运行中 `session.prep` 在 force/重算/恢复后失效并被核验拒绝，默认关闭增强不引入强制校验。

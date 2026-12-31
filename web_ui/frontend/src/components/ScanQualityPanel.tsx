@@ -8,7 +8,6 @@ import { HintIcon } from "./HintIcon";
 import { IconAlert } from "./icons-extra";
 import { fmtNum, fmtPct, fmtPoints, pnlClass } from "../lib/format";
 import {
-  computeHorizonView,
   horizonOptions,
   primaryHorizon,
   type Horizon,
@@ -251,7 +250,7 @@ export function ScanQualityPanel({
   } | null>(null);
   const options = useMemo(() => horizonOptions(data), [data]);
   const view = useMemo(
-    () => (data ? computeHorizonView(data, horizon) : null),
+    () => (data?.horizon_views?.[String(horizon)] ?? null),
     [data, horizon]
   );
   const primary = primaryHorizon(data);

@@ -619,6 +619,10 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                               help="输出完整 JSON（默认人读摘要）")
     factor_build.add_argument("--workspace", default=None,
                             help="workspace 路径（用户因子注册表覆盖）")
+    factor_build.add_argument(
+        "--evidence-strategy", default=None, dest="evidence_strategy",
+        help="仅增量构建指定策略冻结 ref 声明的证据因子（按已有 prep/auction 快照日期；"
+             "需 --from/--to 或 --date；版本与冻结 ref 不一致明确失败）")
 
     factor_list = factor_subs.add_parser(
         "list", help="列出注册表中的因子", usage="dragon-quant factor list [--json]")
@@ -829,7 +833,7 @@ Use \"dragon-quant <command> -h\" for command-specific help.
     buy_p = sub.add_parser(
         "buy",
         help="实盘辅助：给出今日买入建议并记账（纯信号）",
-        usage="dragon-quant buy [--config FILE] [--date YYYYMMDD --at HH:MM] [--force] [--json]",
+        usage="dragon-quant buy [--live] [--config FILE] [--date YYYYMMDD --at HH:MM] [--force] [--json]",
         description="回放当日分时，复用 review-account 共享买点，候选池内所有触发买点的标的均记入买入信号。"
                     "默认输出四类买点逐条诊断；--json 输出完整结果（details[].checks）。",
         epilog="""Examples:
@@ -844,12 +848,14 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                        help="候选数据来源体系 (默认 v2)")
     buy_p.add_argument("--json", dest="json", action="store_true",
                        help="输出完整 JSON（details[].checks 含四类买点诊断）")
+    buy_p.add_argument("--live", action="store_true",
+                       help="实时意图计划（只读共享实时决策；不写信号/不发单）")
 
     # sell 子命令
     sell_p = sub.add_parser(
         "sell",
         help="实盘辅助：给出今日卖出建议并记账（纯信号）",
-        usage="dragon-quant sell [--config FILE] [--date YYYYMMDD --at HH:MM] [--force]",
+        usage="dragon-quant sell [--live] [--config FILE] [--date YYYYMMDD --at HH:MM] [--force] [--json]",
         description="对已买入未卖出的信号回放当日分时，复用 review-account 共享卖出策略，触发即平。",
         epilog="""Examples:
   dragon-quant sell
@@ -874,6 +880,219 @@ Use \"dragon-quant <command> -h\" for command-specific help.
 
     sell_p.add_argument("--json", dest="json", action="store_true",
                         help="输出完整 JSON（含持仓归属与筛选结果）")
+    sell_p.add_argument("--live", action="store_true",
+                        help="实时卖出意图计划（只读共享实时决策；不发单）")
+
+    # sim-trade 子命令（模拟账户生命周期/自动交易 + 配置）
+    sim_p = sub.add_parser(
+        "sim-trade",
+        help="模拟账户自动交易（掘金仿真 gm SDK）",
+        usage="dragon-quant sim-trade {start,status,stop,check,run,config,recover,logs} [options]",
+        description="模拟交易：start/status/stop 管理独立运行生命周期；check 只读验证；run 手动运行；config 管理配置；recover 审计恢复委托；logs 只读查询结构化事件日志。",
+        epilog="""Examples:
+  dragon-quant sim-trade config set --account-id ID --token-stdin --strategy-id SID --endpoint 192.168.9.128:7001
+  dragon-quant sim-trade config show
+  dragon-quant sim-trade check --json
+  dragon-quant sim-trade start                 # 人读终端：就绪后自动进入只读实时监控（Ctrl+C 仅退监控）
+  dragon-quant sim-trade start --detach        # 人读终端：仅启动并返回，不进入监控
+  dragon-quant sim-trade start --json
+  dragon-quant sim-trade start --yes --json    # 非交互/JSON：授权自动安装 Windows 本地 gm sidecar
+  dragon-quant sim-trade status --json
+  dragon-quant sim-trade stop --json
+  dragon-quant sim-trade logs --date 2026-12-26 --level error --json
+  dragon-quant sim-trade logs --follow --json
+  dragon-quant sim-trade run --once --dry-run
+  dragon-quant sim-trade run --poll-seconds 60
+  dragon-quant sim-trade run --yes --json      # 非交互/JSON：授权自动安装 Windows 本地 gm sidecar
+""",
+    )
+    sim_subs = sim_p.add_subparsers(dest="sim_trade_action", metavar="<action>")
+    sim_start = sim_subs.add_parser(
+        "start",
+        help="独立启动当日自动模拟交易（确认子进程就绪与账户锁后返回）",
+        usage="dragon-quant sim-trade start [options]",
+        description="以当前生效仿真账户配置启动受管独立子进程；重复 start 不新开进程；15:00 后拒绝。"
+                    "普通交互式终端就绪后自动进入只读实时中文监控（Ctrl+C 仅退出监控，后台交易继续）；"
+                    "非 TTY、--detach 或 --json 保持一次性启动输出。"
+                    "Windows 无显式 sidecar_cmd 且本地安装缺失/不可用时需授权安装隔离 gm sidecar"
+                    "（交互 TTY 默认 Y，非交互/--json 需 --yes）；macOS 无显式配置返回结构化错误并指向部署文档。",
+    )
+    sim_start.add_argument("--workspace", default=None, help="workspace 路径")
+    sim_start.add_argument("--strategy", default=None,
+                           help="本地策略 ID（builtin:... / user:...；不同于掘金策略 ID --strategy-id）")
+    sim_start.add_argument("--config", help="共享策略参数 JSON 文件")
+    sim_start.add_argument("--poll-seconds", type=int, default=60,
+                           help="等待检查间隔秒数（默认60，≥5）")
+    sim_start.add_argument("--detach", action="store_true",
+                           help="启动成功后立即返回（不进入实时终端监控；后台受管交易继续）")
+    sim_start.add_argument("--astra-shadow", action="store_true",
+                           help="显式开启 Astra 影子观察旁路（固定冻结 A；默认关闭）")
+    sim_start.add_argument("--continuous", action="store_true",
+                           help="显式跨交易日连续运行（进程内休眠/唤醒/每日新会话；"
+                                "不做主机自启；非交易时段/周末/盘后可启动）")
+    sim_start.add_argument("--yes", action="store_true",
+                           help="非交互/--json 下显式授权自动安装/修复 Windows 本地 gm sidecar"
+                                "（仅 Windows 无显式 sidecar_cmd 时生效）")
+    sim_start.add_argument("--json", dest="json", action="store_true",
+                           help="机器可读输出")
+    sim_status = sim_subs.add_parser(
+        "status",
+        help="只读查询模拟交易运行状态与最近安全日志",
+        usage="dragon-quant sim-trade status [--account-id ID] [--json]",
+    )
+    sim_status.add_argument("--account-id", default=None,
+                            help="显式账户 ID（不依赖当前默认账户配置）")
+    sim_status.add_argument("--json", dest="json", action="store_true",
+                            help="机器可读输出")
+    sim_stop = sim_subs.add_parser(
+        "stop",
+        help="协作停止当前账户运行实例（保留委托/持仓）",
+        usage="dragon-quant sim-trade stop [--account-id ID] [--json]",
+    )
+    sim_stop.add_argument("--account-id", default=None,
+                          help="显式账户 ID（不依赖当前默认账户配置）")
+    sim_stop.add_argument("--json", dest="json", action="store_true",
+                          help="机器可读输出")
+    sim_logs = sim_subs.add_parser(
+        "logs",
+        help="只读查询模拟交易结构化事件日志（JSONL）",
+        usage="dragon-quant sim-trade logs [--account-id ID] [--run-id RUN] "
+              "[--date YYYY-MM-DD] [--level LEVEL] [--event NAME] "
+              "[--order-id N] [--tail N] [--follow] [--json]",
+        description="只读查询按账户/日期/运行隔离的 .events.jsonl；支持级别/事件/本地订单过滤与跟踪，"
+                    "不写库/不建目录/不构造 provider/broker/不清理日志。",
+        epilog="""Examples:
+  dragon-quant sim-trade logs --json
+  dragon-quant sim-trade logs --account-id ID --date 2026-12-26 --level ERROR --json
+  dragon-quant sim-trade logs --run-id RUN --event order.sent --event fill.applied
+  dragon-quant sim-trade logs --order-id 12 --tail 50
+  dragon-quant sim-trade logs --follow --json
+""",
+    )
+    sim_logs.add_argument("--account-id", default=None,
+                          help="显式账户 ID（不依赖当前默认账户配置）")
+    sim_logs.add_argument("--run-id", default=None, help="精确 run_id（[A-Za-z0-9_.-]{1,64}）")
+    sim_logs.add_argument("--date", default=None,
+                          help="交易日期 YYYY-MM-DD 或 YYYYMMDD")
+    sim_logs.add_argument("--level", default="info",
+                          help="最低级别 debug|info|warn|error（不区分大小写，默认 info）")
+    sim_logs.add_argument("--event", action="append", default=None,
+                          help="精确事件名（可重复，多个为 OR）")
+    sim_logs.add_argument("--order-id", type=int, default=None,
+                          help="按本地订单号精确匹配 local_order_id")
+    sim_logs.add_argument("--tail", type=int, default=100,
+                          help="返回尾部 N 条（1-1000，默认 100）")
+    sim_logs.add_argument("--follow", action="store_true",
+                          help="持续跟踪新事件（JSON 为 NDJSON 事件行+summary）")
+    sim_logs.add_argument("--shadow", action="store_true",
+                          help="只读查询 Astra 影子观察独立账本（与事件日志过滤互斥）")
+    sim_logs.add_argument("--shadow-account", default="all",
+                          help="影子虚拟账户过滤 all|virtual_a|h_plus|s|r（默认 all）")
+    sim_logs.add_argument("--shadow-scope", default=None,
+                          help="影子 scope_id（默认最新 scope）")
+    sim_logs.add_argument("--json", dest="json", action="store_true",
+                          help="机器可读输出（非 follow 为 JSON，follow 为 NDJSON）")
+    sim_check = sim_subs.add_parser(
+        "check",
+        help="只读登录并验证模拟账户身份/仿真证据/资金/持仓/委托/成交",
+        usage="dragon-quant sim-trade check [--workspace ...] [--strategy ...] [--config ...] [--json]",
+    )
+    sim_check.add_argument("--workspace", default=None, help="workspace 路径（核对当前本地策略）")
+    sim_check.add_argument("--strategy", default=None,
+                           help="本地策略 ID（builtin:... / user:...；核对当前有效策略）")
+    sim_check.add_argument("--config", help="共享策略参数 JSON 文件")
+    sim_check.add_argument("--astra-shadow", action="store_true",
+                           help="只读预检 Astra 影子观察目标（固定冻结 A；不建库/不启动）")
+    sim_check.add_argument("--json", dest="json", action="store_true",
+                           help="机器可读输出")
+    sim_run = sim_subs.add_parser(
+        "run",
+        help="开启自动化模拟交易（默认常驻至收盘；--once 单周期）",
+        usage="dragon-quant sim-trade run [options]",
+        description="09:25 起采集竞价并构建因子，按策略窗口确认买点，每分钟评估卖出；收盘对账后退出。",
+        epilog="""Examples:
+  dragon-quant sim-trade run --once --dry-run
+  dragon-quant sim-trade run --once
+  dragon-quant sim-trade run --poll-seconds 60
+""",
+    )
+    sim_run.add_argument("--once", action="store_true",
+                         help="只执行一个周期后退出（冒烟/外部调度）")
+    sim_run.add_argument("--dry-run", action="store_true",
+                         help="隔离预演：不连券商/不发单/不写信号或交易数据")
+    sim_run.add_argument("--poll-seconds", type=int, default=60,
+                         help="等待检查间隔秒数（默认60，≥5），实时决策按分钟槽位运行")
+    sim_run.add_argument("--config", help="共享策略参数 JSON 文件")
+    sim_run.add_argument("--workspace", default=None, help="workspace 路径")
+    sim_run.add_argument("--strategy", default=None,
+                         help="本地策略 ID（builtin:... / user:...；不同于掘金策略 ID --strategy-id）")
+    sim_run.add_argument("--astra-shadow", action="store_true",
+                         help="显式开启 Astra 影子观察旁路（固定冻结 A；默认关闭）")
+    sim_run.add_argument("--continuous", action="store_true",
+                         help="显式跨交易日连续运行（仅进程内休眠；与 --once/--dry-run 互斥）")
+    sim_run.add_argument("--yes", action="store_true",
+                         help="非交互/--json 下显式授权自动安装/修复 Windows 本地 gm sidecar"
+                              "（仅非 dry-run、Windows 无显式 sidecar_cmd 时生效）")
+    sim_run.add_argument("--json", dest="json", action="store_true",
+                         help="机器可读输出")
+    sim_run.add_argument("--account-id", default=None,
+                         help="掘金仿真账户 ID（覆盖配置/环境变量）")
+    sim_run.add_argument("--token", default=None, help=argparse.SUPPRESS,
+                         dest="token")
+    sim_run.add_argument("--strategy-id", default=None,
+                         help="掘金终端策略 ID（覆盖配置/环境变量；不同于本地 --strategy）")
+    sim_run.add_argument("--endpoint", default=None,
+                         help="掘金终端服务地址 HOST:PORT")
+    sim_run.add_argument("--sidecar-cmd", default=None,
+                         help="显式 sidecar 命令（Windows 默认本地安装，macOS 需配置 SSH 或其他命令）")
+
+    sim_cfg = sim_subs.add_parser(
+        "config", help="模拟账户配置 set/show/clear",
+        usage="dragon-quant sim-trade config {set,show,clear} [options]")
+    sim_cfg_subs = sim_cfg.add_subparsers(dest="sim_trade_config_action", metavar="<action>")
+    cfg_set = sim_cfg_subs.add_parser(
+        "set", help="设置/局部更新模拟账户配置",
+        usage="dragon-quant sim-trade config set [options]")
+    cfg_set.add_argument("--account-id", default=None, help="掘金仿真账户 ID")
+    cfg_set.add_argument("--token", default=None, help=argparse.SUPPRESS)
+    cfg_set.add_argument("--token-stdin", action="store_true",
+                         help="从 stdin 读取 token（TTY 无回显 getpass）")
+    cfg_set.add_argument("--strategy-id", default=None,
+                         help="掘金终端策略 ID（不是本地 --strategy）")
+    cfg_set.add_argument("--endpoint", default=None,
+                         help="掘金终端服务地址 HOST:PORT")
+    cfg_set.add_argument("--sidecar-cmd", default=None,
+                         help="sidecar 启动命令（如 SSH 或自定义命令）")
+    cfg_set.add_argument(
+        "--confirm-simulation-account", action="store_true",
+        help="显式确认当前本地配置的账户/终端策略/终端地址为仿真账户绑定")
+    cfg_set.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
+    cfg_show = sim_cfg_subs.add_parser(
+        "show", help="查看生效配置（token 掩码）",
+        usage="dragon-quant sim-trade config show [--json]")
+    cfg_show.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
+    cfg_clear = sim_cfg_subs.add_parser(
+        "clear", help="删除配置文件（不动数据库）",
+        usage="dragon-quant sim-trade config clear [--json]")
+    cfg_clear.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
+
+    sim_recover = sim_subs.add_parser(
+        "recover", help="精确委托 ID/人工确认未发单的审计恢复",
+        usage="dragon-quant sim-trade recover --order-id N (--broker-order-id ID | --confirm-not-sent) [options]")
+    sim_recover.add_argument("--order-id", type=int, required=True,
+                             help="本地委托 ID（sim_trade_orders.id）")
+    sim_recover.add_argument("--broker-order-id", default=None,
+                             help="券商精确委托 ID（与券商快照校验代码/方向/数量）")
+    sim_recover.add_argument("--cl-ord-id", default=None, help="券商 client order id")
+    sim_recover.add_argument("--confirm-not-sent", action="store_true",
+                             help="人工确认该本地委托从未发送（仅标 cancelled 并审计）")
+    sim_recover.add_argument("--note", default="", help="恢复审计备注")
+    sim_recover.add_argument("--account-id", default=None, help="覆盖配置账户 ID")
+    sim_recover.add_argument("--token", default=None, help=argparse.SUPPRESS)
+    sim_recover.add_argument("--strategy-id", default=None, help="覆盖掘金策略 ID")
+    sim_recover.add_argument("--endpoint", default=None, help="覆盖服务地址")
+    sim_recover.add_argument("--sidecar-cmd", default=None, help="覆盖 sidecar 命令")
+    sim_recover.add_argument("--json", dest="json", action="store_true", help="输出 JSON")
 
     # bs-eval 子命令（离线批量回放 dragons_v2，生成假想买卖点）
     bs_p = sub.add_parser(
@@ -1053,13 +1272,43 @@ Use \"dragon-quant <command> -h\" for command-specific help.
                                   default=None, help="样本账本上一页游标")
     research_quality.add_argument("--json", dest="json", action="store_true")
 
+    research_selection = research_subs.add_parser(
+        "selection",
+        help="最终入榜周/月趋势与汇总（只读；状态筛选不裁剪趋势）",
+        usage=("dragon-quant research selection --from D --to D "
+               "[--caliber strict|loose] [filters] [--json]"))
+    research_selection.add_argument("--from", dest="from_date", required=True)
+    research_selection.add_argument("--to", dest="to_date", required=True)
+    research_selection.add_argument("--caliber", default="strict",
+                                    choices=("strict", "loose"))
+    research_selection.add_argument("--code", default=None,
+                                    help="股票代码包含匹配（与页面筛选同口径）")
+    research_selection.add_argument("--name", default=None,
+                                    help="股票名称包含匹配")
+    research_selection.add_argument("--score-min", dest="score_min", default=None)
+    research_selection.add_argument("--score-max", dest="score_max", default=None)
+    research_selection.add_argument("--return-min", dest="return_min", default=None)
+    research_selection.add_argument("--return-max", dest="return_max", default=None)
+    research_selection.add_argument("--drawdown-min", dest="drawdown_min", default=None)
+    research_selection.add_argument("--drawdown-max", dest="drawdown_max", default=None)
+    research_selection.add_argument("--version-min", dest="version_min", default=None)
+    research_selection.add_argument("--version-max", dest="version_max", default=None)
+    research_selection.add_argument("--json", dest="json", action="store_true")
+
     research_account = research_subs.add_parser(
         "account", help="账户结果读回（不触发回测）",
-        usage="dragon-quant research account --run-id N [--view VIEW] [--json]")
+        usage=("dragon-quant research account --run-id N "
+               "[--view summary|analysis|snapshots|trades|positions|events] "
+               "[--compare-run-id M] [--benchmark-source local|tdx] [--json]"))
     research_account.add_argument("--run-id", dest="run_id", type=int, required=True)
     research_account.add_argument(
         "--view", default="summary",
-        choices=("summary", "snapshots", "trades", "positions", "events"))
+        choices=("summary", "analysis", "snapshots", "trades", "positions",
+                 "events"))
+    research_account.add_argument("--compare-run-id", dest="compare_run_id",
+                                  type=int, default=None)
+    research_account.add_argument("--benchmark-source", dest="benchmark_source",
+                                  choices=("local", "tdx"), default="local")
     research_account.add_argument("--limit", type=int, default=100)
     research_account.add_argument("--cursor", default=None)
     research_account.add_argument("--json", dest="json", action="store_true")

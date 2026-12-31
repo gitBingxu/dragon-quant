@@ -76,6 +76,10 @@ def handle(args, services):
                        "请用 --date 显式指定历史复盘日）")
         _emit_prep_error({"error": message}, as_json)
     except Exception as e:  # 与其它命令一致：错误而非抛栈
+        from dragon_quant.commands._shared import is_lock_busy, lock_busy_payload
+        if is_lock_busy(e):
+            _emit_prep_error({"ok": False, "error": str(e),
+                              **lock_busy_payload(e)}, as_json)
         _emit_prep_error({"error": f"{type(e).__name__}: {e}"}, as_json)
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

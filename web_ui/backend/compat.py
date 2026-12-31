@@ -122,22 +122,14 @@ def _normalize_legacy_partial_reason(rows: list[dict],
     是「时间未成熟」，展示层按 ``partial_missing_bars`` 归类，避免状态列和卡片
     继续显示「窗口未成熟」。只改响应行，不回写库（下次重算会落新 reason）。
     """
-    if not maturity_cutoff:
-        return
-    from dragon_quant.review.strict_metrics import (
-        PARTIAL_MISSING_BARS_REASON,
-        PARTIAL_WINDOW_REASON,
-    )
+    from dragon_quant.research.scan_analysis import normalize_legacy_partial_reason
 
-    for row in rows:
-        if (row.get("strict_review_status") == "partial"
-                and row.get("strict_review_reason") == PARTIAL_WINDOW_REASON
-                and (row.get("trade_date") or "") <= maturity_cutoff):
-            row["strict_review_reason"] = PARTIAL_MISSING_BARS_REASON
+    normalize_legacy_partial_reason(rows, maturity_cutoff)
 
 
 def dragons_payload(dragons, params, default_source: str = "v2", *,
-                    maturity_cutoff: str | None = None) -> dict:
+                    maturity_cutoff: str | None = None,
+                    include_analysis: bool = False) -> dict:
     filters = parse_filters(params)
     sort_by = _first(params, "sort_by") or "composite_score"
     sort_dir = _first(params, "sort_dir") or "desc"
@@ -160,8 +152,53 @@ def dragons_payload(dragons, params, default_source: str = "v2", *,
         coverage_rows, source=source, include_derived_counts=True,
         caliber=caliber, maturity_cutoff=maturity_cutoff,
     )
-    return {"data": rows, "count": len(rows), "summary": summary,
-            "coverage": coverage}
+    payload = {"data": rows, "count": len(rows), "summary": summary,
+               "coverage": coverage}
+    if include_analysis:
+        from dragon_quant.research.scan_analysis import (
+            build_selection_analysis,
+        )
+
+        analysis_rows = rows
+        analysis_summary = summary
+        if filters.get("status"):
+            # 状态筛选只影响详情；趋势分母使用同一已应用筛选但未按状态截断的行。
+            without_status = {key: value for key, value in filters.items()
+                              if key != "status"}
+            analysis_rows = dragons.query_dragons(
+                without_status, sort_by=sort_by, sort_dir=sort_dir,
+                source=source, caliber=caliber)
+            _normalize_legacy_partial_reason(analysis_rows, maturity_cutoff)
+            analysis_summary = dragons.summarize_review_rows(
+                analysis_rows, source=source, include_derived_counts=True,
+                caliber=caliber, maturity_cutoff=maturity_cutoff)
+
+        def _friendly(key: str):
+            value = filters.get(key)
+            return value if value not in (None, "") else None
+
+        friendly = {
+            "code": _friendly("code_like"),
+            "name": _friendly("name_like"),
+            "date_from": _friendly("date_from"),
+            "date_to": _friendly("date_to"),
+            "score_min": _friendly("score_min"),
+            "score_max": _friendly("score_max"),
+            "return_min": _friendly("return_min"),
+            "return_max": _friendly("return_max"),
+            "drawdown_min": _friendly("drawdown_min"),
+            "drawdown_max": _friendly("drawdown_max"),
+            "version_min": _friendly("version_min"),
+            "version_max": _friendly("version_max"),
+        }
+        friendly = {key: value for key, value in friendly.items()
+                    if value is not None}
+        payload["analysis"] = build_selection_analysis(
+            analysis_rows, caliber, summary=analysis_summary,
+            date_from=filters.get("date_from"),
+            date_to=filters.get("date_to"), filters=friendly,
+            source=source)
+    return payload
 
 
 def legacy_summary(dragons, params, default_source: str = "v2") -> dict:
@@ -228,17 +265,31 @@ def create_account_run(payload: dict, *, default_source: str,
         # 研究消融开关不得经普通账户生成入口开启。
         raise ValueError(
             "research_prep_bypass 仅限内部对照实验，不能作为账户参数")
-    result = run_account(
-        date_from=date_from,
-        date_to=date_to,
-        initial_cash=initial_cash,
-        source=source,
-        strategy_name=strategy_name,
-        verbose=False,
-        display_name=display_name,
-        strategy_params=params,
-        **({"selection": selection} if selection is not None else {}),
-    )
+
+    # KR2：仅 JSON true 启用自动命名行情缓存；false/省略保持普通 MarketData 路径，
+    # 且不向注入的调用方新增 kwargs（兼容旧调用签名）。null/字符串/数字等显式拒绝。
+    use_market_cache = False
+    if "use_market_cache" in payload:
+        raw_use_cache = payload.get("use_market_cache")
+        if not isinstance(raw_use_cache, bool):
+            raise ValueError("use_market_cache 必须是布尔值 true/false")
+        use_market_cache = raw_use_cache
+
+    run_kwargs = {
+        "date_from": date_from,
+        "date_to": date_to,
+        "initial_cash": initial_cash,
+        "source": source,
+        "strategy_name": strategy_name,
+        "verbose": False,
+        "display_name": display_name,
+        "strategy_params": params,
+    }
+    if selection is not None:
+        run_kwargs["selection"] = selection
+    if use_market_cache:
+        run_kwargs["use_market_cache"] = True
+    result = run_account(**run_kwargs)
     run = account.get_review_account_run(int(result["run_id"]))
     return {"data": run, "run_id": result["run_id"]}
 

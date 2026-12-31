@@ -111,6 +111,7 @@ def _fin_values(index: int) -> dict:
 EXPECTED_FACTOR_NAMES = (
     "auction_dim_direction", "auction_dim_liquidity", "auction_dim_supply",
     "auction_dim_tail_grab", "auction_dim_vol_price", "auction_direction",
+    "auction_evidence_level", "auction_evidence_written_at_ms",
     "auction_final_slippage_pct", "auction_is_weak", "auction_open_gap_pct",
     "auction_rank", "auction_strength", "auction_strong_to_weak",
     "auction_tail_matched_acceleration", "auction_turnover_pct",
@@ -121,7 +122,9 @@ EXPECTED_FACTOR_NAMES = (
     "five_dim_drive", "five_dim_is_true_dragon", "five_dim_leadership",
     "five_dim_liquidity", "prep_chip_concentration",
     "prep_dim_d1", "prep_dim_d2", "prep_dim_d3", "prep_dim_d4", "prep_dim_d5",
-    "prep_dim_d6", "prep_distance_high60", "prep_feedback_state",
+    "prep_dim_d6", "prep_distance_high60", "prep_evidence_eligible",
+    "prep_evidence_grade", "prep_evidence_position_pct", "prep_evidence_role",
+    "prep_evidence_snapshot_written_at_ms", "prep_feedback_state",
     "prep_high_days", "prep_in_pool_today", "prep_limit_up_suc_rate",
     "prep_main_net_ratio", "prep_mainline_rank", "prep_market_state",
     "prep_position_pct", "prep_review_grade", "prep_review_score",

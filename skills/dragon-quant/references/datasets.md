@@ -35,7 +35,7 @@
 
 ## 授权
 
-`datasets/schema/query/scan-quality/account/signals/snapshots/strategy` 与 `experiments list/show` 为 T0 只读；`experiments run` 是 T1，必须真实 `--run-id` 与 `--confirm`。不开放任意 SQL 或系统表；不读取凭据/Cookie。
+`datasets/schema/query/scan-quality/selection/account/signals/snapshots/strategy` 与 `experiments list/show` 为 T0 只读；`experiments run` 是 T1，必须真实 `--run-id` 与 `--confirm`。`research selection` 与 `research account --view analysis` 是与 Dashboard 同源的共享分析（`analysis_version`、`horizon_views`、`summary`/`trends`/`monthlyReturns`/`drawdownEpisode`/`benchmark`/`contribution`/`groups`/`groupDrilldowns`/`comparison`）；CLI/API 默认离线，只有显式 `--benchmark-source tdx` 才联网读真实指数收盘（Web 默认 TDX，显式 `benchmark_source=local` 深链离线），缺日不填充。不开放任意 SQL 或系统表；不读取凭据/Cookie。
 
 ## 过滤器
 

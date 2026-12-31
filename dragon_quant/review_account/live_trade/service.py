@@ -19,10 +19,19 @@ def _make_config(source: str, strategy_params: Optional[dict],
     return cfg
 
 
-def _strategy_runtime(selection, cfg):
+def _strategy_runtime(selection, cfg, *, read_only=False):
     from dragon_quant.review_account.service import _build_strategy_runtime
 
+    if read_only:
+        return _build_strategy_runtime_readonly(selection, cfg)
     runtime, resolver, _ref = _build_strategy_runtime(selection, cfg)
+    return runtime, resolver
+
+
+def _build_strategy_runtime_readonly(selection, cfg):
+    from dragon_quant.review_account.service import _build_strategy_runtime
+
+    runtime, resolver, _ref = _build_strategy_runtime(selection, cfg, read_only=True)
     return runtime, resolver
 
 
@@ -56,25 +65,45 @@ def _make_trader(cfg: StrategyConfig, source: str, services, *,
 def run_buy(trade_date: str, source: str = "v2", verbose: bool = True,
             as_of: Optional[str] = None, strategy_params: Optional[dict] = None,
             force: bool = False, services=None, selection=None) -> dict:
-    """执行买入信号回放。
+    """执行买入信号回放（与 sell/cycle 共用信号账本锁，读状态至写入全程持有）。"""
+    from dragon_quant.infra.storage.resource_locks import resource_lock
 
-    ``services`` 为可选 M2 装配注入口：传入且其 ``providers`` 非空时，行情/
-    分时使用 ``services.providers.tdx``（TDX，无 Cookie）；不传保持既有构造路径。
-    策略、成交、信号与输出不变。
-
-    ``selection`` 为 workspace 策略选择；省略时复用内建规则（旧行为不变）。
-    """
-    cfg = _make_config(source, strategy_params, selection)
-    runtime, resolver = _strategy_runtime(selection, cfg)
-    try:
-        result = _make_trader(cfg, source, services, runtime=runtime,
-                              resolver=resolver).buy(trade_date, as_of, force=force)
-    finally:
-        closer = getattr(resolver, "close", None)
-        if callable(closer):
-            closer()
+    with resource_lock("signal_ledger", "global"):
+        cfg = _make_config(source, strategy_params, selection)
+        runtime, resolver = _strategy_runtime(selection, cfg)
+        try:
+            result = _make_trader(cfg, source, services, runtime=runtime,
+                                  resolver=resolver).buy(
+                                      trade_date, as_of, force=force)
+        finally:
+            closer = getattr(resolver, "close", None)
+            if callable(closer):
+                closer()
     if verbose:
         _print_buy(trade_date, result)
+    return result
+
+
+def run_cycle(trade_date: str, source: str = "v2",
+              strategy_params: Optional[dict] = None,
+              services=None, selection=None) -> dict:
+    """模拟交易单周期：一次回放同时结算买卖与当前 bar 新决策。
+
+    复用与 ``buy``/``sell`` 相同的策略/成交/费用与影子状态；不打印（由调用方
+    格式化），不修改 ``run_buy``/``run_sell`` 行为；与 buy/sell 共用信号账本锁。
+    """
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    with resource_lock("signal_ledger", "global"):
+        cfg = _make_config(source, strategy_params, selection)
+        runtime, resolver = _strategy_runtime(selection, cfg)
+        try:
+            result = _make_trader(cfg, source, services, runtime=runtime,
+                                  resolver=resolver).cycle(trade_date)
+        finally:
+            closer = getattr(resolver, "close", None)
+            if callable(closer):
+                closer()
     return result
 
 
@@ -86,18 +115,22 @@ def run_sell(trade_date: str, source: str = "v2", verbose: bool = True,
 
     ``only_strategy_id`` 仅按持仓归属筛选（不替换退出规则）；省略时评估全部归属。
     """
-    cfg = _make_config(source, strategy_params, selection)
-    runtime, resolver = _strategy_runtime(selection, cfg)
-    trader = _make_trader(cfg, source, services, runtime=runtime, resolver=resolver)
-    kwargs = {"force": force}
-    if only_strategy_id is not None:
-        kwargs["only_strategy_id"] = only_strategy_id
-    try:
-        result = trader.sell(trade_date, as_of, **kwargs)
-    finally:
-        closer = getattr(resolver, "close", None)
-        if callable(closer):
-            closer()
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    with resource_lock("signal_ledger", "global"):
+        cfg = _make_config(source, strategy_params, selection)
+        runtime, resolver = _strategy_runtime(selection, cfg)
+        trader = _make_trader(cfg, source, services, runtime=runtime,
+                              resolver=resolver)
+        kwargs = {"force": force}
+        if only_strategy_id is not None:
+            kwargs["only_strategy_id"] = only_strategy_id
+        try:
+            result = trader.sell(trade_date, as_of, **kwargs)
+        finally:
+            closer = getattr(resolver, "close", None)
+            if callable(closer):
+                closer()
     if verbose:
         _print_sell(trade_date, result)
     return result

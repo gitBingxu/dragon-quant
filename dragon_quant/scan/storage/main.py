@@ -18,6 +18,8 @@ Phase F 的固定写入顺序（与迁移前 ``orchestrator`` 逐项一致）::
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -199,6 +201,24 @@ def _record_error(errors: list[str], message: str,
         on_error(message)
 
 
+def _scan_persist_lock(fn):
+    """scan 实时写按 (source, scan_date) 协调（不同 top 共享龙头锁）。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        from dragon_quant.infra.storage.resource_locks import resource_lock
+
+        try:
+            bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+            scan_date = bound.arguments.get("scan_date_fmt") or ""
+            source = bound.arguments.get("source") or "v2"
+        except (TypeError, ValueError):
+            scan_date, source = "", "v2"
+        with resource_lock("dragons", f"{source}:{scan_date}"):
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+@_scan_persist_lock
 def persist_scan_result(
     *,
     scan_id: str,

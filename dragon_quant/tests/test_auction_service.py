@@ -148,6 +148,10 @@ class _CollectHarness:
     def __enter__(self):
         self.stack = ExitStack()
         opt, calls = self.opts, self.calls
+        self._patch("dragon_quant.infra.assets.db.latest_auction_run",
+                    return_value=None)
+        self._patch("dragon_quant.infra.assets.db.get_current_auction_batch",
+                    return_value=None)
         snapshot = opt.get("snapshot", _snapshot())
         dragons = opt.get("dragons", [])
         legacy_dates = opt.get("legacy_dates")

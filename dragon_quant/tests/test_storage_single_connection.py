@@ -46,7 +46,8 @@ def _sqlite_connect_call_sites(root: Path) -> list[str]:
 
 def test_only_three_sqlite_connection_sites():
     """四个连接点：dragon.db 写、assets.db 写、共享严格只读（mode=ro）、
-    独立命名行情缓存（显式 opt-in；仅缓存读走 ``open_readonly``）。
+    独立命名行情缓存（显式 opt-in；仅缓存读走 ``open_readonly``）；
+    Astra 影子观察独立 SQLite（仅显式 --astra-shadow worker 单写者；查询走 ``open_readonly``）。
 
     只读点单独成文件是为了让 research 永远无法通过写连接读取；其他模块仍不得
     直接 ``sqlite3.connect``。
@@ -56,4 +57,5 @@ def test_only_three_sqlite_connection_sites():
         "dragon_quant/infra/storage/connection.py",
         "dragon_quant/infra/storage/readonly.py",
         "dragon_quant/review_account/market_cache_store.py",
+        "dragon_quant/sim_trade/astra_shadow/store.py",
     ]

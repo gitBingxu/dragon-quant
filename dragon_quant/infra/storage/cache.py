@@ -203,11 +203,22 @@ class DataCache:
         if not self._cache_dir:
             return
         self._cache_dir.mkdir(parents=True, exist_ok=True)
+        target = self._cache_dir / f"{key}.json"
+        tmp = self._cache_dir / f".{key}.{uuid.uuid4().hex}.tmp"
         try:
             safe = _to_json_safe(data)
-            with open(self._cache_dir / f"{key}.json", "w", encoding="utf-8") as f:
-                json.dump({"data": safe, "ts": clock.now().timestamp()}, f, ensure_ascii=False)
+            # 同目录临时文件 + os.replace：并发读/崩溃不会看到半份缓存。
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"data": safe, "ts": clock.now().timestamp()}, f,
+                          ensure_ascii=False)
+                f.flush()
+            os.replace(tmp, target)
         except Exception as e:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
             print(f"  ⚠️ 缓存持久化失败 {key}: {e}", file=sys.stderr)
 
     def load_persisted(self, key: str, max_age: int = 86400) -> Optional[Any]:

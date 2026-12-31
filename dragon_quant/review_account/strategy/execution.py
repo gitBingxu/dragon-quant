@@ -101,6 +101,27 @@ def notional_quantity(cfg: StrategyConfig, price: float) -> int:
     return buy_quantity(cfg.initial_cash, cfg.initial_cash, price, cfg)
 
 
+def planned_buy_quantity(cfg: StrategyConfig, price: float,
+                         position_pct: float | None = None) -> int:
+    """信号买入数量（`_fill_buy` 与 sim-trade 决策数量共用的唯一实现）。
+
+    `position_pct` 为 0–100 的显式仓位比例；0<position_pct<100 时按比例缩小
+    并向下取整到整手（与 `_fill_buy` 既定语义逐位一致），其余情况沿用
+    `notional_quantity`。
+    """
+    qty = notional_quantity(cfg, price)
+    if qty and position_pct is not None and 0 < position_pct < 100:
+        qty = int(qty * position_pct / 100 / cfg.lot_size) * cfg.lot_size
+    return qty
+
+
+def is_half_sell(reason_code: str, fraction: float | None = None) -> bool:
+    """卖出决策是否为半仓腿（与 `sell_quantity` / `apply_sell_fill` 同一判定）。"""
+    if fraction is not None:
+        return abs(fraction - 0.5) < 1e-9
+    return reason_code in _HALF_REASONS
+
+
 def apply_sell_fill(position: Position, price: float, reason_code: str, cfg: StrategyConfig,
                     fraction: float | None = None) -> dict:
     """卖出成交的仓位记账原语（TradingEngine._fill 与 live_trade.SignalEngine._fill_sell 共用）。

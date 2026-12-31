@@ -488,6 +488,8 @@ class CompositeTableSource:
         if conn is None:
             return ShardBatch(shards=[], failed=[])
         try:
+            # 同一连接内显式只读事务，保证跨表读到一致快照（push 导出分区一致）。
+            conn.execute("BEGIN")
             for spec in self.specs:
                 if not _partition_matches(spec, partition):
                     continue
@@ -505,6 +507,10 @@ class CompositeTableSource:
                 if shard is not None:
                     shards.append(shard)
         finally:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
             conn.close()
         return ShardBatch(shards=shards, failed=failed)
 
@@ -636,34 +642,63 @@ class CompositeTableSource:
     def restore(self, partition: str, shards: list[AssetShard], *,
                 force: bool = False) -> RestoreReport:
         report = RestoreReport()
-        with assets_db._lock:
-            conn = assets_db._connect(path=self.db_path)
-            try:
-                assets_db._ensure_schema(conn)
-                conn.execute("BEGIN IMMEDIATE")
-                for shard in shards:
-                    if shard.source != self.name:
-                        continue
-                    if not has_spec(self.name, shard.asset_type):
-                        report.failed.append({
-                            "key": f"{shard.source}:{shard.asset_type}",
-                            "reason": "未知同步单元"})
-                        continue
-                    spec = spec_for(self.name, shard.asset_type)
-                    outcome = self._restore_shard(conn, spec, partition, shard, force)
-                    report.restored += outcome["inserted"]
-                    report.skipped += outcome["skipped"]
-                    report.rows_inserted += outcome["inserted"]
-                    report.rows_skipped += outcome["skipped"]
-                    report.rows_filled += outcome["filled"]
-                    report.conflicts.extend(outcome["conflicts"])
-                    report.deferred.extend(outcome["deferred"])
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                conn.close()
+        from dragon_quant.infra.storage.resource_locks import (
+            multiple_resource_locks,
+        )
+
+        root = assets_db._assets_resource_root(self.db_path)
+        lock_specs = []
+        kind = codec.partition_kind(partition)
+        if self.name == "prepsnap":
+            lock_specs = [("derived_guard", "global", True),
+                          ("prep_input", partition, False),
+                          ("prep", partition, False)]
+        elif self.name == "auctionsnap":
+            lock_specs = [("auction_v2", partition, False)]
+        elif self.name == "dragons":
+            lock_specs = [("dragons", f"v2:{partition}", False)]
+        elif self.name == "factor":
+            lock_specs = [("derived_guard", "global", True),
+                          ("factor", partition if kind == "date" else f"static:{partition}", False)]
+        elif self.name == "fin":
+            lock_specs = [("factor", f"fin:{partition}", False)]
+        with multiple_resource_locks(lock_specs, root=root):
+            with assets_db._lock:
+                conn = assets_db._connect(path=self.db_path)
+                try:
+                    assets_db._ensure_schema(conn)
+                    conn.execute("BEGIN IMMEDIATE")
+                    for shard in shards:
+                        if shard.source != self.name:
+                            continue
+                        if not has_spec(self.name, shard.asset_type):
+                            report.failed.append({
+                                "key": f"{shard.source}:{shard.asset_type}",
+                                "reason": "未知同步单元"})
+                            continue
+                        spec = spec_for(self.name, shard.asset_type)
+                        outcome = self._restore_shard(conn, spec, partition, shard, force)
+                        report.restored += outcome["inserted"]
+                        report.skipped += outcome["skipped"]
+                        report.rows_inserted += outcome["inserted"]
+                        report.rows_skipped += outcome["skipped"]
+                        report.rows_filled += outcome["filled"]
+                        report.conflicts.extend(outcome["conflicts"])
+                        report.deferred.extend(outcome["deferred"])
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+            if self.name == "auctionsnap":
+                assets_db.mark_auction_evidence_invalidated(
+                    partition, reason="auction_snapshots_restored",
+                    db_path=self.db_path)
+            elif self.name == "prepsnap":
+                assets_db.mark_auction_evidence_invalidated(
+                    partition, reason="prep_snapshots_restored",
+                    db_path=self.db_path, include_prep_dependents=True)
         return report
 
     def _restore_shard(self, conn, spec: TableSpec, partition: str,

@@ -74,6 +74,7 @@ def _run_not_found(run_id: int, reason: str | None = None) -> dict:
 
 def account_summary(run_id: int) -> dict:
     from dragon_quant.review_account import evaluation, research_reads
+    from .account_analysis import run_quality_warning
 
     run, reason, read_warnings = _load_run(run_id)
     if run is None:
@@ -91,9 +92,9 @@ def account_summary(run_id: int) -> dict:
         warnings.append(
             "corrupt_json_fields=" + ",".join(run["_corrupt"])
             + "：相关字段按默认值展示，账户摘要不宣称完整")
-    quality = (run.get("run_meta") or {}).get("data_quality")
-    if quality and quality != "ok":
-        warnings.append(f"run_meta.data_quality={quality}；收益口径可能降级")
+    quality_warning = run_quality_warning(run.get("run_meta"))
+    if quality_warning:
+        warnings.append(quality_warning)
     if not run.get("start_state_recorded") and run.get("base_run_id"):
         warnings.append("增量批次缺少可验证期初状态记录；不可复现性由原始批次承担")
     if ledger_truncated:
@@ -128,7 +129,7 @@ def account_summary(run_id: int) -> dict:
         warnings=warnings,
         meta={
             "data_quality": ("degraded" if (read_warnings or run.get("_corrupt")
-                                            or ledger_truncated)
+                                            or ledger_truncated or quality_warning)
                              else ("ok" if snapshots or trades or positions
                                    else "empty")),
             "ledger_truncated": ledger_truncated,
@@ -151,13 +152,21 @@ _VIEW_DATASETS = {
 
 
 def account_view(run_id: int, view: str, *, limit: int | None = None,
-                 cursor: str | None = None) -> dict:
+                 cursor: str | None = None,
+                 compare_run_id: int | None = None,
+                 benchmark_source: str = "local",
+                 provider_factory=None, reader=None) -> dict:
     if view == "summary":
         return account_summary(run_id)
+    if view == "analysis":
+        return account_analysis(
+            run_id, compare_run_id=compare_run_id,
+            benchmark_source=benchmark_source,
+            provider_factory=provider_factory, reader=reader)
     dataset = _VIEW_DATASETS.get(view)
     if dataset is None:
         raise InvalidRequest(
-            f"--view 只接受 summary/{'/'.join(_VIEW_DATASETS)}（收到 {view!r}）")
+            f"--view 只接受 summary/analysis/{'/'.join(_VIEW_DATASETS)}（收到 {view!r}）")
     run, reason, warnings = _load_run(run_id)
     if run is None:
         return _run_not_found(run_id, reason)
@@ -198,3 +207,183 @@ def validate_run_id(raw) -> int:
     if value is None:
         raise InvalidRequest("缺少 --run-id")
     return value
+
+
+_BENCHMARK_SOURCES = ("local", "tdx")
+_MAX_ANALYSIS_ROWS = 200_000
+
+
+def _positive_int(raw, field: str) -> int:
+    value = normalize_int(raw, field)
+    if value is None or value <= 0:
+        raise InvalidRequest(f"{field} 必须是正整数：{raw!r}")
+    return value
+
+
+def account_analysis(
+    run_id: int,
+    *,
+    compare_run_id: Optional[int] = None,
+    benchmark_source: str = "local",
+    provider_factory=None,
+    reader=None,
+    max_rows: int = _MAX_ANALYSIS_ROWS,
+) -> dict:
+    """Shared read-only account analysis use case (CLI and Web)."""
+    from .account_analysis import (
+        ACCOUNT_ANALYSIS_VERSION,
+        build_account_analysis_bundle,
+        build_missing_run_analysis,
+    )
+    from .envelope import envelope
+
+    value = _positive_int(run_id, "--run-id")
+    compare_value = None
+    if compare_run_id is not None:
+        compare_value = _positive_int(compare_run_id, "--compare-run-id")
+        if compare_value == value:
+            raise InvalidRequest("--compare-run-id 不能与 --run-id 相同（自身不可作历史批次对比）")
+    source = str(benchmark_source or "local").strip().lower()
+    if source not in _BENCHMARK_SOURCES:
+        raise InvalidRequest(
+            f"--benchmark-source 只接受 local|tdx（收到 {benchmark_source!r}）")
+
+    if reader is None:
+        from dragon_quant.review_account import research_reads as reader
+    if hasattr(reader, "account_bundle"):
+        bundle = reader.account_bundle(
+            [value] + ([compare_value] if compare_value is not None else []),
+            max_rows=max_rows)
+        bundle_ok = bool(bundle.get("ok"))
+        bundle_reason = bundle.get("reason")
+        bundle_detail = bundle.get("detail")
+        bundle_runs = bundle.get("runs") or {}
+        bundle_truncated = bool(bundle.get("truncated"))
+    else:  # pragma: no cover - DI seam for custom reader modules
+        raise InvalidRequest("reader 缺少 account_bundle 只读事务入口")
+
+    request = {
+        "run_id": value,
+        "view": "analysis",
+        "compare_run_id": compare_value,
+        "benchmark_source": source,
+    }
+    if not bundle_ok:
+        reason = bundle_reason or "read_failed"
+        data = build_missing_run_analysis(value, reason, benchmark_source=source)
+        warnings = [str(bundle_detail)] if bundle_detail else []
+        if reason == "schema_mismatch":
+            warnings.append("本地账户表结构缺少分析所需列（旧 schema）；不构造空结果冒充完整")
+        return envelope(
+            command="research account",
+            request=request,
+            data=data,
+            ok=True,
+            warnings=warnings,
+            meta={
+                "data_quality": "degraded",
+                "empty_reason": reason,
+                "returned": 0,
+                "truncated": False,
+                "next_cursor": None,
+                "analysis_version": ACCOUNT_ANALYSIS_VERSION,
+                "benchmark_source": source,
+                "ledger_truncated": False,
+            },
+        )
+
+    current = bundle_runs.get(value) or {
+        "run": None, "snapshots": [], "trades": [], "positions": [],
+        "events": [], "truncated": False, "corrupt_count": 0}
+    if not current.get("run"):
+        data = build_missing_run_analysis(
+            value, "run_not_found", benchmark_source=source)
+        return envelope(
+            command="research account",
+            request=request,
+            data=data,
+            ok=True,
+            warnings=["run_id 不在 review_account_runs；不构造空账户冒充结果"],
+            meta={
+                "data_quality": "degraded",
+                "empty_reason": "run_not_found",
+                "returned": 0,
+                "truncated": False,
+                "next_cursor": None,
+                "analysis_version": ACCOUNT_ANALYSIS_VERSION,
+                "benchmark_source": source,
+                "ledger_truncated": False,
+            },
+        )
+
+    compare_bundle = None
+    compare_truncated = False
+    if compare_value is not None:
+        other = bundle_runs.get(compare_value) or {
+            "run": None, "snapshots": [], "trades": [],
+            "positions": [], "events": [], "truncated": False,
+            "corrupt_count": 0}
+        compare_truncated = bool(other.get("truncated"))
+        compare_bundle = {
+            "run_id": compare_value,
+            "run": other.get("run"),
+            "snapshots": other.get("snapshots") or [],
+            "trades": other.get("trades") or [],
+            "positions": other.get("positions") or [],
+            "events": other.get("events") or [],
+            "truncated": compare_truncated,
+            "reason": None if other.get("run") else "run_not_found",
+        }
+
+    from dragon_quant.review_account import evaluation
+
+    current_truncated = bool(current.get("truncated", bundle_truncated))
+    warnings: list[str] = []
+    if current_truncated:
+        warnings.append(
+            f"账户分析读取达到上限 {max_rows} 行：当前批次账本/证据被截断，"
+            "数据质量降级且不输出精确归因排名")
+    if compare_truncated:
+        warnings.append(
+            "对比批次账本/证据被截断：不输出同口径批次差值")
+    run_raw = current.get("run") or {}
+    if run_raw.get("_corrupt"):
+        warnings.append(
+            "corrupt_json_fields=" + ",".join(
+                str(item) for item in (run_raw.get("_corrupt") or []))
+            + "：相关字段按默认值展示，分析不宣称完整")
+    data = build_account_analysis_bundle(
+        run=run_raw,
+        snapshots=current.get("snapshots") or [],
+        trades=current.get("trades") or [],
+        positions=current.get("positions") or [],
+        events=current.get("events") or [],
+        evaluation=evaluation,
+        benchmark_source=source,
+        benchmark_provider_factory=provider_factory,
+        compare_bundle=compare_bundle,
+        max_rows_exceeded=current_truncated,
+        warnings=warnings,
+    )
+    return envelope(
+        command="research account",
+        request=request,
+        data=data,
+        ok=True,
+        warnings=list(data.get("warnings") or []),
+        meta={
+            "data_quality": (data.get("meta") or {}).get("data_quality", "ok"),
+            "empty_reason": data.get("empty_reason"),
+            "returned": 1,
+            "truncated": bundle_truncated,
+            "next_cursor": None,
+            "analysis_version": ACCOUNT_ANALYSIS_VERSION,
+            "benchmark_source": source,
+            "ledger_truncated": current_truncated,
+            "data_version": data.get("data_version"),
+            "caveats": [
+                "账户分析只读已保存回测结果，不触发回测/重算/写库",
+                "默认 benchmark_source=local 不触网；显式 tdx 才读取真实不复权指数收盘",
+            ],
+        },
+    )

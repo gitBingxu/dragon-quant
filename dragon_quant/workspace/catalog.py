@@ -40,6 +40,7 @@ class StrategyDescriptor:
     entrypoint: str = "create_strategy"
     parameters: dict = field(default_factory=dict)
     required_factors: list[str] = field(default_factory=list)
+    evidence_factors: list[str] = field(default_factory=list)
     data_requirements: list[str] = field(default_factory=list)
     path: Optional[Path] = None      # 用户策略的 strategy.json 路径
     errors: list[str] = field(default_factory=list)
@@ -58,6 +59,7 @@ class StrategyDescriptor:
             "entrypoint": self.entrypoint,
             "parameters": dict(self.parameters),
             "required_factors": list(self.required_factors),
+            "evidence_factors": list(self.evidence_factors),
             "data_requirements": list(self.data_requirements),
             "path": str(self.path) if self.path else None,
             "valid": self.valid,
@@ -223,6 +225,7 @@ def load_user_descriptor(root: Path, descriptor_rel: str) -> StrategyDescriptor:
     parameters = data.get("parameters") or {}
     errors.extend(_validate_parameter_schema(parameters))
     errors.extend(_validate_str_list(data.get("required_factors"), "required_factors"))
+    errors.extend(_validate_str_list(data.get("evidence_factors"), "evidence_factors"))
     errors.extend(_validate_str_list(data.get("data_requirements"), "data_requirements"))
 
     return StrategyDescriptor(
@@ -234,6 +237,7 @@ def load_user_descriptor(root: Path, descriptor_rel: str) -> StrategyDescriptor:
         entrypoint=entrypoint if isinstance(entrypoint, str) else "create_strategy",
         parameters=dict(parameters) if isinstance(parameters, dict) else {},
         required_factors=list(data.get("required_factors") or []),
+        evidence_factors=list(data.get("evidence_factors") or []),
         data_requirements=list(data.get("data_requirements") or []),
         path=descriptor_path,
         errors=errors,

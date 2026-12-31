@@ -2,7 +2,7 @@
 
 **何时读我**：用户问“识别质量有没有改善 / 为什么这批扫描入选差 / 某笔账户交易为什么亏 / 哪个卖出规则在拖后腿 / 把历史证据找出来”时。
 
-**边界**：`research` 全部读本地存量；不构造 provider、不触网、不建目录/库/schema/cache/报告（`experiments run` 例外，写实验报告）。字段与过滤器以 `research schema` 和 JSON 输出为唯一契约；不手写 SQL、不复制评分权重或策略参数数值。
+**边界**：`research` 默认全部读本地存量；不构造 provider、不触网、不建目录/库/schema/cache/报告（`experiments run` 例外，写实验报告）。**唯一联网例外**是显式 `research account --view analysis --benchmark-source tdx`（只读不复权指数真实收盘，只读不写库）。字段与过滤器以 `research schema` 和 JSON 输出为唯一契约；不手写 SQL、不复制评分权重或策略参数数值。
 
 ## 1. 研究问题 → 覆盖 → 样本 → 基线 → 实验 → 解释
 
@@ -15,10 +15,11 @@
 
 ## 2. 常用路径
 
-- **扫描诊断**：`research scan-quality --from D1 --to D2 --json` → 看 `coverage`（原始贡献、canonical 候选、成熟样本、排除）、`baseline`、`groups`、`diffs_vs_baseline`、`coverage_gap`；`status=insufficient_data` 时读 `reason` 与 `read_errors`。需要逐样本账本时加 `--include-samples`，用 `--sample-limit` / `--sample-cursor` 分页（默认不含，cursor 绑定区间）。
+- **扫描诊断**：`research scan-quality --from D1 --to D2 --json` → 看 `coverage`（原始贡献、canonical 候选、成熟样本、排除）、`baseline`、`groups`、`diffs_vs_baseline`、`coverage_gap`、`horizon_views`（1/3/5 日窗口的页面同形差值/有效样本/主窗口额外指标）；`status=insufficient_data` 时读 `reason` 与 `read_errors`。需要逐样本账本时加 `--include-samples`，用 `--sample-limit` / `--sample-cursor` 分页（默认不含，cursor 绑定区间）。候选研究分母与最终入榜榜单不同，不得相减推算。
+- **最终入榜趋势**：`research selection --from D1 --to D2 --caliber strict|loose [--code/--name/--score-min/--score-max/--return-min/--return-max/--drawdown-min/--drawdown-max/--version-min/--version-max] --json` → `trends.week/month[]` 与 `summary`；严格成熟=严格已审 completed 且排除 partial 原因，宽松命中分母=宽松 completed ∩ 严格成熟；状态筛选只影响明细，不裁剪趋势分母（`filters` 回显不含 status）。
 - **候选溯源**：`research query --dataset scan_candidates --scan-id <id>` 与 `--dataset scan_runs`；同一 code 同日多次扫描的去重是研究方选择，工具不替你决定。
 - **历史入选与严格回测**：`dragons` / `review_strict`；严格结论缺失表示未回测，不是 0 收益。
-- **账户复盘**：`review-account --json` 取真实 `run_id` → `research account --run-id N --view summary|snapshots|trades|positions|events`；父 run 固定 v2，收益率/回撤/胜率是百分比点（1.0=1%）；`meta.data_quality` / `ledger_truncated` / `caveats` 说明回测撮合、费用与账本是否截断。
+- **账户复盘**：先运行 `review-account --json`（或 `research query --dataset account_runs --json`）取得**真实 run_id**，不要用“最新批次”猜；再 `research account --run-id N --view summary|analysis|snapshots|trades|positions|events`（`analysis` 增加 `--compare-run-id M`、`--benchmark-source local|tdx`）。`--view analysis` 返回 `analysis_version=account_analysis_v1`：核心指标、月度收益、最大回撤峰谷/修复区间、基准比较与覆盖、贡献质量/排名、四维分组与原始持仓/交割证据索引；`comparison` 仅在区间、实际快照覆盖、期初状态（继承仓）、冻结 `strategy_ref`、费用假设与行情质量可核实同口径时给差值，否则并列+原因。父 run 固定 v2；百分比字段与百分点差以 `1.0 = 1%` 表示，金额为元，夏普为年化（252 日、无风险 0；不可算为 null）；缺失/截断/损坏读 `empty_reason`、`data_quality`、`ledger_truncated`、`corrupt_json_fields`，不以 0 冒充，截断时不输出精确排名。默认 `benchmark_source=local` 离线且当前无本地可信指数资产时明确 `local_index_source_unavailable`（CLI/API 默认 local）；Web Dashboard 无 URL 参数默认 TDX（核心先由 local 主事务呈现再补充，显式 `?benchmark_source=local` 深链离线），历史 TDX 用 `get_kline_history(end_date=实际末日, days=覆盖真实日距)` 与显式状态，只取真实正数收盘，缺日不向前填充、缺首/尾不输出差值。`comparison.differences` 同时提供 `currentValue/otherValue/differenceValue/valueUnit/differenceUnit`（不可比为 null）；任一账本截断或关键字段损坏不宣称同口径并降级 `meta.data_quality`；对比自身 `run_id` 按输入校验拒绝；`include_raw=false` 省略原始数组、`groupDrilldowns` 与 `summary.ledger_rows`。既有 `experiments list/show` 只读报告继续复用（查看不重算）。
 - **信号**：`research signals --status open|closed|all`；含平仓腿与半仓腿、原因码；不是券商成交，未存诊断字段标 unavailable。
 - **快照**：`research snapshots --kind prep|auction`；只读已存、固定 v2、不采集、不重算；prep `--code` 只认结构化股票键，未知旧结构返回 `code_filter_unsupported`；大字段默认不返回，需要时用 `research query --fields result|analysis` 显式选择。
 - **规则核对**：`research strategy --kind scan`（当前评分器权重/门槛元信息）或 `--kind account --run-id N`（该批次冻结参数）；current 不补历史。

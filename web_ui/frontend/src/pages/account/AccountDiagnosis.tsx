@@ -13,12 +13,11 @@ import {
   BUY_REASON_LABELS,
   SELL_REASON_LABELS,
   type ContributionHighlights,
+  type DiagnosticGroupRow,
   type DrawdownEpisode,
+  type GroupDimension,
+  type GroupDrilldown,
   type MonthlyReturnRow,
-  buildPositionGroups,
-  getContributionHighlights,
-  matchTradesToPositions,
-  positionGroupKey,
 } from "../../lib/accountCompute";
 
 const DIMENSIONS: Array<{
@@ -288,11 +287,12 @@ export function ContributionSidePanel({
 export function ContributionTable({
   stats,
   ledgerRows,
+  highlights,
 }: {
   stats: AccountPositionStats | null;
   ledgerRows?: AccountLedgerRow[] | null;
+  highlights: ContributionHighlights;
 }) {
-  const highlights = useMemo(() => getContributionHighlights(stats), [stats]);
   const [selectedReason, setSelectedReason] = useState<string | null>(null);
   useEffect(() => {
     setSelectedReason(null);
@@ -611,8 +611,12 @@ export function AccountDiagnosis({
   trades,
   stats,
   ledgerRows,
+  highlights,
   episode,
   monthly,
+  groupsByDimension,
+  groupDrilldowns,
+  topNegativeGroup,
   onSelectMonth,
   onViewRange,
 }: {
@@ -620,43 +624,44 @@ export function AccountDiagnosis({
   trades: AccountTrade[];
   stats: AccountPositionStats | null;
   ledgerRows?: AccountLedgerRow[] | null;
+  highlights: ContributionHighlights;
   episode: DrawdownEpisode;
   monthly: MonthlyReturnRow[];
+  groupsByDimension: Record<GroupDimension, DiagnosticGroupRow[]>;
+  groupDrilldowns: Record<string, GroupDrilldown>;
+  topNegativeGroup: DiagnosticGroupRow | null;
   onSelectMonth: (row: MonthlyReturnRow) => void;
   onViewRange: (dateFrom: string, dateTo: string, source: string) => void;
 }) {
-  const [dimension, setDimension] = useState<"buy" | "sell" | "hold" | "stock">("buy");
+  const [dimension, setDimension] = useState<GroupDimension>("buy");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const groups = useMemo(
-    () => buildPositionGroups(positions, dimension),
-    [positions, dimension]
-  );
+  const groups = groupsByDimension[dimension] ?? [];
   useEffect(() => {
     setSelectedKey(null);
   }, [dimension]);
 
   const selected = groups.find((row) => row.key === selectedKey) ?? null;
+  const selectedDrilldown =
+    selected ? groupDrilldowns[`${dimension}:${selected.key}`] ?? null : null;
   const rawPositions = useMemo(() => {
-    if (!selected) return [];
-    return (positions || []).filter(
-      (row) =>
-        (row.status || "closed") === "closed" &&
-        positionGroupKey(row, dimension) === selected.key
-    );
-  }, [positions, selected, dimension]);
-  const rawTrades = useMemo(
-    () => matchTradesToPositions(rawPositions, trades),
-    [rawPositions, trades]
-  );
+    if (!selectedDrilldown) return [];
+    return selectedDrilldown.positionIndexes
+      .map((index) => positions[index])
+      .filter((row): row is AccountPosition => Boolean(row));
+  }, [selectedDrilldown, positions]);
+  const rawTrades = useMemo(() => {
+    const match = selectedDrilldown?.match;
+    return {
+      ambiguous: Boolean(match?.ambiguous),
+      reason: match?.reason ?? null,
+      trades: (match?.tradeIndexes ?? [])
+        .map((index) => trades[index])
+        .filter((row): row is AccountTrade => Boolean(row)),
+    };
+  }, [selectedDrilldown, trades]);
   const positionColumns = useMemo(rawPositionColumns, []);
   const tradeColumns = useMemo(rawTradeColumns, []);
-
-  const topNegative = useMemo(() => {
-    const rows = buildPositionGroups(positions, "buy").filter(
-      (row) => row.netPnlAmount != null && row.netPnlAmount < 0
-    );
-    return rows.sort((a, b) => (a.netPnlAmount ?? 0) - (b.netPnlAmount ?? 0))[0] ?? null;
-  }, [positions]);
+  const topNegative = topNegativeGroup;
 
   return (
     <div className="grid gap-3">
@@ -668,7 +673,11 @@ export function AccountDiagnosis({
             <h3 className="panel-title">本段贡献与对账</h3>
           </header>
           <div className="panel-body">
-            <ContributionTable stats={stats} ledgerRows={ledgerRows} />
+            <ContributionTable
+              stats={stats}
+              ledgerRows={ledgerRows}
+              highlights={highlights}
+            />
           </div>
         </section>
       </div>

@@ -94,7 +94,7 @@ def test_target_names_equal_registry_prep_plus_retired():
     assert set(maintenance.RETIRED_FACTOR_NAMES) <= set(TARGET)
     assert set(maintenance.REBUILD_FACTOR_NAMES) == set(TARGET) - set(
         maintenance.RETIRED_FACTOR_NAMES)
-    assert len(TARGET) == 25
+    assert len(TARGET) == 30
 
 
 def test_dry_run_counts_and_protected(seeded):

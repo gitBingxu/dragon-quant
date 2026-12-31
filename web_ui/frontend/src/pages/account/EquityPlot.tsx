@@ -154,16 +154,18 @@ export function EquityPlot({
       })}
 
       <path d={chart.equityArea} fill="url(#equity-return-color)" fillOpacity="0.08" data-series="equity-area" />
-      <path
-        d={chart.benchmarkPath}
-        fill="none"
-        stroke={BENCH_COLOR}
-        strokeWidth="1.6"
-        strokeDasharray={BENCH_DASH}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        data-series="benchmark"
-      />
+      {chart.benchmarkPath ? (
+        <path
+          d={chart.benchmarkPath}
+          fill="none"
+          stroke={BENCH_COLOR}
+          strokeWidth="1.6"
+          strokeDasharray={BENCH_DASH}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          data-series="benchmark"
+        />
+      ) : null}
       <path
         d={chart.equityPath}
         fill="none"

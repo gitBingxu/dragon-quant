@@ -191,7 +191,8 @@ def publish_parameter_variant(ref: dict, params: dict) -> dict:
             raise
         result = _manifest_ref(variant_manifest)
     result["workspace"] = str(workspace)
-    for key in ("workspace_id", "required_factors", "factor_versions"):
+    for key in ("workspace_id", "required_factors", "evidence_factors",
+                "factor_versions"):
         if key in ref:
             result[key] = ref[key]
     return result

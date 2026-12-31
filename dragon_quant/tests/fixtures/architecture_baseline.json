@@ -14,6 +14,51 @@
         "sqlite_autoindex_auction_assets_1"
       ]
     },
+    "auction_runs": {
+      "columns": [
+        "id",
+        "batch_id",
+        "trade_date",
+        "source",
+        "mode",
+        "request_key",
+        "request_json",
+        "input_digest",
+        "status",
+        "candidate_codes_json",
+        "candidate_count",
+        "saved_json",
+        "saved_count",
+        "empty_json",
+        "empty_count",
+        "failed_json",
+        "failed_count",
+        "quote_missing_json",
+        "quote_missing_count",
+        "failure_json",
+        "snapshot_saved_count",
+        "snapshot_ok",
+        "snapshot_digest",
+        "publish_error",
+        "empty_pool",
+        "exit_code",
+        "result_mode",
+        "result_payload_json",
+        "render_names_json",
+        "warnings_json",
+        "started_at",
+        "finished_at",
+        "invalidated_at",
+        "invalidated_reason",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "idx_auction_runs_date_status",
+        "idx_auction_runs_request",
+        "sqlite_autoindex_auction_runs_1"
+      ]
+    },
     "auction_snapshots": {
       "columns": [
         "id",
@@ -766,6 +811,179 @@
         "sqlite_autoindex_sector_blacklist_1"
       ]
     },
+    "sim_trade_account_state": {
+      "columns": [
+        "account_id",
+        "trade_date",
+        "realized_today",
+        "sold_today",
+        "consecutive_losses",
+        "peak_equity",
+        "cum_inout",
+        "flow_asof",
+        "updated_at"
+      ],
+      "indexes": [
+        "sqlite_autoindex_sim_trade_account_state_1"
+      ]
+    },
+    "sim_trade_continuous_days": {
+      "columns": [
+        "account_id",
+        "trade_date",
+        "status",
+        "run_id",
+        "started_at",
+        "finished_at",
+        "reconciliation_ok",
+        "final_equity",
+        "detail_json"
+      ],
+      "indexes": [
+        "idx_sim_cont_days_status",
+        "sqlite_autoindex_sim_trade_continuous_days_1"
+      ]
+    },
+    "sim_trade_day_prep": {
+      "columns": [
+        "account_id",
+        "trade_date",
+        "identity",
+        "ok",
+        "buy_allowed",
+        "result_json",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "sqlite_autoindex_sim_trade_day_prep_1"
+      ]
+    },
+    "sim_trade_fills": {
+      "columns": [
+        "id",
+        "account_id",
+        "order_id",
+        "trade_date",
+        "exec_id",
+        "exec_type",
+        "price",
+        "volume",
+        "amount",
+        "commission",
+        "executed_at",
+        "applied",
+        "raw_json",
+        "created_at"
+      ],
+      "indexes": [
+        "idx_sim_trade_fills_order",
+        "sqlite_autoindex_sim_trade_fills_1"
+      ]
+    },
+    "sim_trade_ledger_positions": {
+      "columns": [
+        "id",
+        "account_id",
+        "code",
+        "name",
+        "qty",
+        "entry_price",
+        "cost",
+        "entry_date",
+        "entry_ts",
+        "highest_price",
+        "highest_return",
+        "last_eval_bar_ts",
+        "late_eval_ts",
+        "took_profit_half",
+        "half_exit_qty",
+        "half_exit_date",
+        "half_exit_price",
+        "strategy_ref_json",
+        "strategy_id",
+        "opened_order_id",
+        "opened_fill_id",
+        "status",
+        "closed_ts",
+        "realized_pnl",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "idx_sim_ledger_pos_account"
+      ]
+    },
+    "sim_trade_orders": {
+      "columns": [
+        "id",
+        "account_id",
+        "trade_date",
+        "decision_ts",
+        "code",
+        "name",
+        "symbol",
+        "side",
+        "leg",
+        "qty",
+        "ref_price",
+        "order_type",
+        "reason_code",
+        "reason_text",
+        "strategy_id",
+        "strategy_ref_json",
+        "status",
+        "local_skip_reason",
+        "cl_ord_id",
+        "client_order_id",
+        "broker_order_id",
+        "submitted_at",
+        "filled_qty",
+        "filled_vwap",
+        "commission",
+        "reject_reason",
+        "raw_json",
+        "created_at",
+        "updated_at"
+      ],
+      "indexes": [
+        "idx_sim_trade_orders_account",
+        "idx_sim_trade_orders_date",
+        "sqlite_autoindex_sim_trade_orders_1"
+      ]
+    },
+    "sim_trade_recovery_audit": {
+      "columns": [
+        "id",
+        "account_id",
+        "order_id",
+        "action",
+        "detail_json",
+        "created_at"
+      ],
+      "indexes": [
+        "idx_sim_recovery_audit_account"
+      ]
+    },
+    "sim_trade_unresolved": {
+      "columns": [
+        "id",
+        "account_id",
+        "issue_key",
+        "kind",
+        "code",
+        "permanent",
+        "status",
+        "detail_json",
+        "created_at",
+        "updated_at",
+        "resolved_at"
+      ],
+      "indexes": [
+        "idx_sim_unresolved_account",
+        "sqlite_autoindex_sim_trade_unresolved_1"
+      ]
+    },
     "vpa_analysis": {
       "columns": [
         "id",
@@ -810,6 +1028,14 @@
     ],
     "auction_direction": [
       "vf74ec48fdf3e",
+      "source"
+    ],
+    "auction_evidence_level": [
+      "vb21c3a262d06",
+      "source"
+    ],
+    "auction_evidence_written_at_ms": [
+      "v9cc743444711",
       "source"
     ],
     "auction_final_slippage_pct": [
@@ -940,6 +1166,26 @@
       "va8b1fc5e965d",
       "source"
     ],
+    "prep_evidence_eligible": [
+      "v94b4f2890078",
+      "source"
+    ],
+    "prep_evidence_grade": [
+      "v96a8dc8e3bc6",
+      "source"
+    ],
+    "prep_evidence_position_pct": [
+      "ve8e1f637f2d2",
+      "source"
+    ],
+    "prep_evidence_role": [
+      "v186312542b88",
+      "source"
+    ],
+    "prep_evidence_snapshot_written_at_ms": [
+      "v32672fa08fbc",
+      "source"
+    ],
     "prep_feedback_state": [
       "vd6cb916ffa65",
       "source"
@@ -1037,7 +1283,7 @@
     "auction/snapshots.json": "e9ed4cd0a22c3ca8d1fc8f0311193bdd62f6f876931ec947861fb8d105a4af84",
     "auction/stdout_collect.txt": "a24e8accb674a8633d7576c7581e3fd84a0d3e5906537ea151e1120d1403d4aa",
     "auction/stdout_snapshot.txt": "e5d727004160676def2f51a03db41d587dbc32a4b9fc712ccacf860647dcc066",
-    "factor/build_single_day.json": "8de600af671be2af760b1890f818881127dc2b473d75dce64e4959c3755fb56e",
+    "factor/build_single_day.json": "3c857b513649ac58cd91f995d49bb10bf354747d242ecaba8204b99fa998fd0c",
     "factor/decision_review_auction.json": "a9da955e4a1240277d29e863cb585527032315811c7744a795c6e3148c34308e",
     "factor/decision_review_prep.json": "fcf2e414bbcc1609b3eb63dec055d2bc56d28b09f254aee54fec77864caf28b0",
     "factor/eval_success.json": "0f9039c8f149de4a4e6af7857b5d64edbc7d0f5ed44b98be0a873460559aaf25",

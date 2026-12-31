@@ -507,5 +507,9 @@ def _persist_result(entry: dict, result: dict, *,
             source=entry.get("source", "v2"),
         )
     except Exception as ex:
+        from dragon_quant.infra.storage.lock import LockBusy
+
+        if isinstance(ex, LockBusy):
+            raise
         if verbose:
             print(f"  ⚠️ 写入失败: {ex}", file=sys.stderr)

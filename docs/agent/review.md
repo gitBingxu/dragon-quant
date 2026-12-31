@@ -10,6 +10,7 @@
 - 权益主线按原批次累计收益红涨绿跌、零收益灰色，上证基准按首日收盘重新归一为灰色虚线，回撤为独立面积图；图/数据表/提示与相对收益差同源，并与原批次累计收益分开标注。
 - 贡献口径统一识别 `precise` 与 `period_pnl`；对账失败、`period_complete=false` 或缺金额/`not_provided` 时不输出精确归因排名。生命周期分组（卖点/持有天数等）只用已平仓 `realized_pnl`，不回填 `period_pnl`，展示实际覆盖数；零收益组不同时标全赢/全亏。分组交割按对应持仓期间配对，重复开仓/未平/部分退出无法可靠归属时只展示原始持仓或明示。
 - 历史批次对比只在实际快照日期序列、期初状态（继承仓）、区间、行情质量、费用假设（若已提供）与冻结 `run_meta.strategy_ref` 身份可核实同口径时给差值，否则并列展示并注明差异；冻结版本从 `strategy_ref` 提取。历史批次列表前端按需取全（超过默认 20 条时旧批次深链仍可用）。实验报告按验证/测试/压力分栏且查看不触发重算，缺阶段变体保留原始原因。
+- 共享分析入口：操盘页的指标、回撤、基准、分组、贡献与历史比较由共享 Python 用例提供（CLI `research account --run-id N --view analysis` / Web `GET /api/research/account-analysis`，字段单位、`include_raw=false`、历史对比门禁与 Web 默认 TDX / 显式 `benchmark_source=local`、CLI/API 默认 `local` 离线以 [trading](trading.md) 与 [development](development.md) 为准）。`analysis.available=false` 显示明确原因，不以 0 或普通空账户冒充。
 
 ## 命令
 
@@ -141,3 +142,7 @@ python -m dragon_quant review --ui-only               # 仅看结果
 - 新增独立研究口径 `tradable_open_v1`（`evaluate_tradable_open`）：T+1 开盘入场，
   一字板（`high==low`）排除、不顺延；固定 1/3/5 持有期收盘净收益，扣固定成本。
   它只作可成交估算，不替代历史严格公式，也不宣称真实成交。
+
+## 2026-12-25 并发治理
+
+- review 回写（宽松/严格侧表 + 龙头镜像 review 字段）与 scan 龙头写共用 `dragons:<source>:<trade_date>` 锁；写入口失败为结构化 `lock_busy`（非零），不再把 busy 吞成单条 warning；dry-run 只读零锁文件。

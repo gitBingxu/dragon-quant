@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Mapping
 from dataclasses import asdict
+from datetime import date
 from typing import Optional
 
 from dragon_quant.review_account.models import Position, StrategyConfig
@@ -55,6 +57,17 @@ class StrategyRuntimeError(ValueError, RuntimeError):
     def __init__(self, strategy_id: str, message: str):
         self.strategy_id = strategy_id
         super().__init__(f"策略 {strategy_id} 执行失败：{message}")
+
+
+class EvidenceFactorError(StrategyRuntimeError):
+    """证据因子读取/版本/reader 基础设施故障（必须阻断新买，卖出保持独立）。
+
+    与合法的单票/单日缺失（FactorValue=MISSING 且原因正常）严格区分：
+    读取异常、未冻结/漂移版本、reader 不可用、损坏的因子行均上抛本异常，
+    不得降级为 MISSING 让策略按旧基础预算继续买入。
+    """
+
+    evidence_error = True
 
 
 class FrozenReferenceError(StrategyRuntimeError):
@@ -164,7 +177,8 @@ class UserStrategyRuntime:
 
     def __init__(self, *, selection, instance, controls: StrategyConfig,
                  factor_reader=None, strategy_ref: Optional[dict] = None,
-                 required_factors=None, factor_versions=None):
+                 required_factors=None, factor_versions=None,
+                 evidence_factors=None, trading_calendar=None):
         self.selection = selection
         self.instance = instance
         self.controls = controls
@@ -176,9 +190,18 @@ class UserStrategyRuntime:
         self.required_factors = tuple(
             required_factors if required_factors is not None
             else selection.descriptor.required_factors or ())
+        raw_evidence = (
+            evidence_factors if evidence_factors is not None
+            else getattr(selection.descriptor, "evidence_factors", None) or ())
+        self.evidence_factors = tuple(
+            name for name in raw_evidence
+            if name and name not in self.required_factors)
         self.factor_versions = dict(factor_versions or {})
+        self.trading_calendar: tuple[str, ...] = ()
+        self.set_trading_calendar(trading_calendar)
         self.last_note: Optional[str] = None
         self.last_note_code: Optional[str] = None
+        self.last_evidence_degraded: Optional[str] = None
 
     # ── 决策 ──
     def evaluate_entry(self, *, candidate, row, cfg, prev_row, hist_rows,
@@ -189,11 +212,17 @@ class UserStrategyRuntime:
         if row is None:
             return None
         candidate = candidate or {}
-        factors = self._factors(code=candidate.get("code"),
-                                factor_date=candidate.get("trade_date") or row.get("date"),
-                                timestamp=timestamp, phase=phase)
+        factors = self._required_factors(
+            code=candidate.get("code"),
+            factor_date=candidate.get("trade_date") or row.get("date"),
+            timestamp=timestamp, phase=phase)
         if not self._required_factors_ok(factors):
             return None
+        evidence = self._evidence_factors(
+            candidate=candidate, trade_date=trade_date,
+            timestamp=timestamp, phase=phase)
+        if evidence:
+            factors = {**factors, **evidence}
         ctx = self._context(candidate=candidate, row=row, position=None,
                             account=account, trade_date=trade_date,
                             timestamp=timestamp, phase=phase, factors=factors)
@@ -209,9 +238,11 @@ class UserStrategyRuntime:
         self.last_note_code = None
         if row is None:
             return None
-        factors = self._factors(code=position.code,
-                                factor_date=row.get("date"),
-                                timestamp=timestamp, phase=phase)
+        # 退出只读取 required_factors；证据因子（evidence_factors）不参与退出，
+        # 因此不会因证据缺失/读取故障阻断卖出。
+        factors = self._required_factors(code=position.code,
+                                         factor_date=row.get("date"),
+                                         timestamp=timestamp, phase=phase)
         # 退出的缺失处理显式声明：必要因子缺失 → 不产生自定义退出信号并告警。
         if not self._required_factors_ok(factors, for_exit=True):
             return None
@@ -258,18 +289,187 @@ class UserStrategyRuntime:
             position=position, account=account,
             parameters=dict(self.parameters), factors=factors)
 
-    def _factors(self, *, code, factor_date, timestamp, phase) -> dict:
-        if self.factor_reader is None:
+    def _required_factors(self, *, code, factor_date, timestamp, phase) -> dict:
+        if not self.required_factors or self.factor_reader is None:
             return {}
         if not code:
             return {}
         try:
             return self.factor_reader.values_for(
                 trade_date=factor_date, code=code, as_of_ms=timestamp,
-                phase=phase, versions=self.factor_versions)
+                phase=phase, versions=self.factor_versions,
+                names=self.required_factors)
         except Exception as exc:  # noqa: BLE001 - 读取故障必须显式失败，不伪造缺失
             raise StrategyRuntimeError(
                 self.strategy_id, f"因子读取失败：{type(exc).__name__}: {exc}") from exc
+
+    @staticmethod
+    def _iso_day(value) -> Optional[date]:
+        if not isinstance(value, str):
+            return None
+        try:
+            return date.fromisoformat(value.strip())
+        except ValueError:
+            return None
+
+    def set_trading_calendar(self, calendar) -> None:
+        """注入引擎权威交易日列表（仅用于证据严格 T-1 校验；不猜自然日/最近快照）。"""
+        if not isinstance(calendar, (list, tuple, set, frozenset)):
+            self.trading_calendar = ()
+            return
+        days: list[str] = []
+        for item in calendar:
+            if not isinstance(item, str):
+                continue
+            parsed = self._iso_day(item)
+            if parsed is not None:
+                text = parsed.isoformat()
+                if text not in days:
+                    days.append(text)
+        self.trading_calendar = tuple(sorted(days))
+
+    def _strict_prev_trading_day(self, trade_date) -> Optional[str]:
+        parsed_t = self._iso_day(trade_date)
+        if parsed_t is None:
+            return None
+        prev: Optional[date] = None
+        for raw in self.trading_calendar:
+            day = self._iso_day(raw)
+            if day is None:
+                continue
+            if day < parsed_t and (prev is None or day > prev):
+                prev = day
+        return prev.isoformat() if prev is not None else None
+
+    def _evidence_prep_date(self, candidate, trade_date):
+        """prep 证据必须精确等于引擎权威日历推算的严格 T-1。"""
+        entry_priority = (candidate.get("entry_priority")
+                          if isinstance(candidate, dict) else None)
+        prep_block = (entry_priority.get("prep")
+                      if isinstance(entry_priority, dict) else None)
+        source_date = (prep_block.get("source_date")
+                       if isinstance(prep_block, dict) else None)
+        parsed_source = self._iso_day(source_date)
+        if parsed_source is None:
+            return None, "prep_source_date_invalid"
+        parsed_t = self._iso_day(trade_date)
+        if parsed_t is None:
+            return None, "trade_date_invalid"
+        if not (parsed_source < parsed_t):
+            return None, "prep_source_date_not_before_t"
+        strict_prev = self._strict_prev_trading_day(trade_date)
+        if strict_prev is None:
+            return None, "prep_strict_prev_unavailable"
+        if parsed_source.isoformat() != strict_prev:
+            return None, "prep_source_date_not_strict_prev"
+        return strict_prev, None
+
+    def _evidence_factors(self, *, candidate, trade_date, timestamp, phase) -> dict:
+        """读取证据因子：合法单票缺失回落旧预算；读取/版本/reader 故障上抛。"""
+        self.last_evidence_degraded = None
+        if not self.evidence_factors:
+            return {}
+        from dragon_quant.infra.factor.registry import compute_version, get_spec
+        from dragon_quant.strategy_sdk import (
+            FACTOR_STATUS_MISSING, FACTOR_STATUS_OK, FACTOR_STATUS_UNAVAILABLE,
+            FactorValue,
+        )
+
+        def _missing(names, reason):
+            return {name: FactorValue(name=name, status=FACTOR_STATUS_MISSING,
+                                      reason=reason) for name in names}
+
+        # 版本与来源配置预检：缺冻结版本/版本漂移/未知来源均属于基础设施故障。
+        groups: dict[str, list[str]] = {}
+        for name in self.evidence_factors:
+            try:
+                spec = get_spec(name)
+            except Exception as exc:  # noqa: BLE001
+                raise EvidenceFactorError(
+                    self.strategy_id, f"证据因子未注册：{name}") from exc
+            frozen = self.factor_versions.get(name)
+            if not isinstance(frozen, str) or not frozen:
+                raise EvidenceFactorError(
+                    self.strategy_id, f"证据因子缺少冻结版本：{name}")
+            current = compute_version(spec)
+            if current != frozen:
+                raise EvidenceFactorError(
+                    self.strategy_id,
+                    f"证据因子版本不一致：{name} 冻结={frozen} 当前={current}")
+            source = getattr(spec, "source", "") or ""
+            if source not in ("prep", "auction"):
+                raise EvidenceFactorError(
+                    self.strategy_id,
+                    f"证据因子来源不支持：{name} source={source!r}")
+            groups.setdefault(source, []).append(name)
+        code = candidate.get("code") if isinstance(candidate, dict) else None
+        if not isinstance(code, str) or not code.strip():
+            out: dict = {}
+            for names in groups.values():
+                out.update(_missing(names, "candidate_code_missing"))
+            return out
+        if self.factor_reader is None:
+            raise EvidenceFactorError(
+                self.strategy_id, "证据因子读取器不可用（factor_reader=None）")
+        trade_date_text = trade_date if isinstance(trade_date, str) else ""
+        result: dict = {}
+        infra_markers = (
+            "version_not_frozen", "version_mismatch", "factor_read_error",
+            "factor_reader_unavailable", "available_at 无法解析",
+            "factor_value_missing", "read_error", "not_frozen",
+        )
+        for source, names in groups.items():
+            if source == "prep":
+                group_date, reason = self._evidence_prep_date(
+                    candidate, trade_date_text)
+            else:
+                group_date = trade_date_text
+                reason = (None if self._iso_day(trade_date_text) is not None
+                          else "trade_date_invalid")
+            if reason or not group_date:
+                result.update(_missing(names, reason or "factor_date_invalid"))
+                continue
+            try:
+                values = self.factor_reader.values_for(
+                    trade_date=group_date, code=code, as_of_ms=timestamp,
+                    phase=phase, versions=self.factor_versions,
+                    names=tuple(names))
+            except Exception as exc:  # noqa: BLE001 - 读取故障必须上抛禁止新买
+                message = (f"证据因子读取失败（{source}@{group_date}）："
+                           f"{type(exc).__name__}: {exc}")
+                self.last_evidence_degraded = message
+                raise EvidenceFactorError(self.strategy_id, message) from exc
+            if not isinstance(values, Mapping):
+                message = (f"证据因子读取结果非法（{source}@{group_date}）："
+                           f"{type(values).__name__}")
+                self.last_evidence_degraded = message
+                raise EvidenceFactorError(self.strategy_id, message)
+            for name in names:
+                value = values.get(name)
+                if value is None:
+                    message = f"证据因子读取结果缺失：{name}@{group_date}"
+                    self.last_evidence_degraded = message
+                    raise EvidenceFactorError(self.strategy_id, message)
+                if isinstance(value, Mapping):
+                    status = value.get("status")
+                    reason_text = str(value.get("reason") or "")
+                else:
+                    status = getattr(value, "status", None)
+                    reason_text = str(getattr(value, "reason", "") or "")
+                if status == FACTOR_STATUS_OK:
+                    result[name] = value
+                    continue
+                has_infra = any(marker in reason_text for marker in infra_markers)
+                if status in (FACTOR_STATUS_MISSING, FACTOR_STATUS_UNAVAILABLE) \
+                        and not has_infra:
+                    # 合法单票/单时点缺失：沿用旧逻辑（策略跳过双证据上限）。
+                    result[name] = value
+                    continue
+                message = (f"证据因子不可用：{name} status={status!r} "
+                           f"reason={reason_text or 'unknown'}")
+                self.last_evidence_degraded = message
+                raise EvidenceFactorError(self.strategy_id, message)
+        return result
 
     def _required_factors_ok(self, factors: dict, *, for_exit: bool = False) -> bool:
         if not self.required_factors:
@@ -376,11 +576,14 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
 
     def __init__(self, *, selection, controls: StrategyConfig, init_payload: dict,
                  factor_reader=None, strategy_ref=None, required_factors=None,
-                 factor_versions=None, timeout: float = 20.0):
+                 factor_versions=None, evidence_factors=None,
+                 trading_calendar=None, timeout: float = 20.0):
         super().__init__(selection=selection, instance=None, controls=controls,
                          factor_reader=factor_reader, strategy_ref=strategy_ref,
                          required_factors=required_factors,
-                         factor_versions=factor_versions)
+                         factor_versions=factor_versions,
+                         evidence_factors=evidence_factors,
+                         trading_calendar=trading_calendar)
         import queue
         import subprocess
         import sys
@@ -518,7 +721,9 @@ def build_legacy_builtin_runtime(cfg: StrategyConfig) -> BuiltinStrategyRuntime:
 
 def build_user_runtime(selection, controls: StrategyConfig, *,
                        factor_reader=None, strategy_ref=None,
-                       required_factors=None, factor_versions=None) -> UserStrategyRuntime:
+                       required_factors=None, factor_versions=None,
+                       evidence_factors=None,
+                       trading_calendar=None) -> UserStrategyRuntime:
     """构造用户策略实例（显式执行路径才导入模块）。"""
     config = selection.workspace
     if config is None:
@@ -533,19 +738,25 @@ def build_user_runtime(selection, controls: StrategyConfig, *,
         factor_reader=factor_reader,
         strategy_ref=(strategy_ref or {"schema_version": 1,
                                        "strategy_id": selection.strategy_id}),
-        required_factors=required_factors, factor_versions=factor_versions)
+        required_factors=required_factors, factor_versions=factor_versions,
+        evidence_factors=evidence_factors,
+        trading_calendar=trading_calendar)
 
 
 def build_runtime_for_selection(selection, controls: StrategyConfig, *,
                                 factor_reader=None, strategy_ref=None,
-                                required_factors=None, factor_versions=None):
+                                required_factors=None, factor_versions=None,
+                                evidence_factors=None,
+                                trading_calendar=None):
     if selection.descriptor.source == "builtin":
         return build_builtin_runtime(controls, parameters=selection.parameters,
                                      strategy_ref=strategy_ref)
     return build_user_runtime(selection, controls, factor_reader=factor_reader,
                               strategy_ref=strategy_ref,
                               required_factors=required_factors,
-                              factor_versions=factor_versions)
+                              factor_versions=factor_versions,
+                              evidence_factors=evidence_factors,
+                              trading_calendar=trading_calendar)
 
 
 def ref_identity(ref: Optional[dict]) -> tuple:
@@ -553,8 +764,11 @@ def ref_identity(ref: Optional[dict]) -> tuple:
     ref = ref or {}
     versions = ref.get("factor_versions") or {}
     version_key = tuple(sorted((str(k), str(v)) for k, v in versions.items()))
+    evidence = ref.get("evidence_factors")
+    evidence_key = (tuple(sorted(str(n) for n in evidence))
+                    if isinstance(evidence, (list, tuple)) else ())
     return (ref.get("workspace_id"), ref.get("strategy_id"), ref.get("snapshot_id"),
-            ref.get("params_hash"), version_key)
+            ref.get("params_hash"), version_key, evidence_key)
 
 
 class FrozenRuntimeProvider:
@@ -686,15 +900,23 @@ class FrozenRuntimeProvider:
         selection = StrategySelection(strategy_id=strategy_id, descriptor=descriptor,
                                       workspace=config, parameters=parameters)
         required = tuple(ref.get("required_factors") or descriptor.required_factors or ())
+        # 旧 ref 无 evidence_factors → []（历史冻结身份不可改写）。
+        raw_evidence = (ref.get("evidence_factors")
+                        if "evidence_factors" in ref else ())
+        evidence = tuple(
+            name for name in (raw_evidence or ())
+            if name and name not in required)
         versions = dict(ref.get("factor_versions") or {})
-        reader = (self.factor_reader_factory(required, versions)
-                  if self.factor_reader_factory is not None and required else None)
+        names = tuple(dict.fromkeys((*required, *evidence)))
+        reader = (self.factor_reader_factory(names, versions)
+                  if self.factor_reader_factory is not None and names else None)
         if self.worker_factory is not None:
             return self.worker_factory(selection, self.controls, ref,
                                        required, versions, snapshot_root, reader)
         return build_user_runtime(selection, self.controls, factor_reader=reader,
                                   strategy_ref=ref, required_factors=required,
-                                  factor_versions=versions)
+                                  factor_versions=versions,
+                                  evidence_factors=evidence)
 
 
 def make_runtime_resolver(base_selection, controls: StrategyConfig, *,
@@ -745,10 +967,13 @@ def make_worker_factory(timeout: float = 20.0):
             "descriptor_rel": descriptor_rel,
             "params": ref.get("params") or {},
         }
+        evidence = tuple(name for name in (
+            ref.get("evidence_factors") or ()) if name and name not in required)
         return WorkerUserStrategyRuntime(
             selection=selection, controls=controls, init_payload=init_payload,
             factor_reader=reader, strategy_ref=ref, required_factors=required,
-            factor_versions=versions, timeout=timeout)
+            factor_versions=versions, evidence_factors=evidence,
+            timeout=timeout)
 
     return factory
 

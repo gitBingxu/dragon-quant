@@ -114,6 +114,57 @@ class TestReviewPackageIsPure(unittest.TestCase):
             "orchestrator.py").read_text(encoding="utf-8"))
 
 
+class TestAstraShadowBoundaries(unittest.TestCase):
+    """Astra 影子包：独立观察进程无 broker/凭证/正式库写入/网络。"""
+
+    SHADOW_DIR = (REPO_ROOT / "dragon_quant" / "sim_trade" / "astra_shadow")
+
+    def test_shadow_never_imports_broker_or_trading_entry(self):
+        forbidden = (
+            "dragon_quant.sim_trade.broker",
+            "dragon_quant.sim_trade.jimeng",
+            "dragon_quant.sim_trade.jimeng_sidecar",
+            "dragon_quant.sim_trade.storage",
+            "dragon_quant.sim_trade.ledger",
+            "dragon_quant.sim_trade.main",
+            "dragon_quant.sim_trade.worker",
+            "dragon_quant.review_account.live_trade.trader",
+            "dragon_quant.review_account.live_trade.storage",
+        )
+        offenders = {}
+        for path in sorted(self.SHADOW_DIR.glob("*.py")):
+            hits = _hits(path, forbidden)
+            if hits:
+                offenders[path.name] = hits
+        self.assertEqual(offenders, {})
+
+    def test_shadow_never_imports_network_or_pandas(self):
+        forbidden = ("socket", "urllib", "requests", "http.client", "pandas")
+        offenders = {}
+        for path in sorted(self.SHADOW_DIR.glob("*.py")):
+            hits = _hits(path, forbidden)
+            if hits:
+                offenders[path.name] = hits
+        self.assertEqual(offenders, {})
+
+    def test_shadow_has_no_direct_broker_rpc_or_formal_writes(self):
+        forbidden_tokens = (
+            "_send_batch", "order_volume", "get_execution_reports",
+            "save_review_account_results", "save_prep_snapshot",
+            "buy_sell_signals", "sim_trade_orders", "sim_trade_fills",
+        )
+        blob = "\n".join(path.read_text(encoding="utf-8")
+                          for path in sorted(self.SHADOW_DIR.glob("*.py")))
+        for token in forbidden_tokens:
+            self.assertNotIn(token, blob, token)
+
+    def test_shadow_package_root_is_lazy(self):
+        text = (self.SHADOW_DIR / "__init__.py").read_text(encoding="utf-8")
+        self.assertNotIn("\nimport dragon_quant", text)
+        self.assertIn("__getattr__", text)
+        self.assertIn("NullAstraShadowObserver", text)
+
+
 if __name__ == "__main__":
     unittest.main()
 

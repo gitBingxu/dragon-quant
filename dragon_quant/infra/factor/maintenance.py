@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 # 退役后不再重建的旧五维评分因子（唯一权威已迁到 prep_review_*）。
@@ -264,8 +265,22 @@ def _delete_models(conn: sqlite3.Connection) -> int:
 
 
 def apply_purge(plan: PurgePlan) -> dict:
-    """单事务复核 + 固定顺序删除；计数变化/异常即回滚并返回审计。"""
+    """单事务复核 + 固定顺序删除；计数变化/异常即回滚并返回审计。
 
+    锁在连接/事务之前获取：
+    - ``derived_guard`` 独占（与 prep/factor 写入口的共享守护互斥）；
+    - 命令层已持有时同线程同键可重入。
+    """
+    from dragon_quant.infra.storage.resource_locks import resource_lock
+
+    path = plan.db_path or _resolve_path(None)
+    root = Path(path).expanduser().parent
+    with resource_lock("derived_guard", "global", root=root):
+        return _apply_purge_locked(plan, path)
+
+
+def _apply_purge_locked(plan: PurgePlan, path: str) -> dict:
+    """已在 derived_guard 独占锁内：单事务复核 + 删除。"""
     path = plan.db_path or _resolve_path(None)
     conn = _open_read(path)
     if conn is not None:
@@ -301,8 +316,23 @@ def apply_purge(plan: PurgePlan) -> dict:
             deleted["factor_registry"] = int(conn.execute(
                 f"DELETE FROM factor_registry WHERE factor_name IN ({ph})",
                 names).rowcount or 0)
+        from dragon_quant.infra.assets import db as assets_db
+
+        prep_dates = []
+        if _table_exists(conn, "prep_snapshots"):
+            prep_dates = [
+                str(row[0]) for row in conn.execute(
+                    "SELECT DISTINCT trade_date FROM prep_snapshots "
+                    "ORDER BY trade_date")
+                if row[0]
+            ]
         deleted["prep_snapshots"] = int(
             conn.execute("DELETE FROM prep_snapshots").rowcount or 0)
+        # 删除实际依赖快照与使关联竞价批次失效在同一条 SQLite 事务内完成；
+        # 若后续保护计数变化/异常回滚，二者均回滚（旧库无 auction_runs 兼容）。
+        assets_db.invalidate_auction_evidence_for_prep_dates_conn(
+            conn, prep_dates, source="v2",
+            reason="prep_snapshots_purged")
 
         # 提交前复核保护表计数未变（防止清理过程中被并发写入）。
         if _count_protected(conn) != plan.protected:

@@ -23,7 +23,7 @@ from dragon_quant.infra.factor.types import FactorSpec
 FREQUENCIES = ("1d", "5m", "event", "1q")
 SOURCES = ("scan", "vpa", "prep", "auction", "computed", "fin")
 DIRECTIONS = ("higher_better", "lower_better", "neutral")
-UNITS = ("score", "pct", "ratio", "count", "flag", "cny", "cny_per_share")
+UNITS = ("score", "pct", "ratio", "count", "flag", "cny", "cny_per_share", "ms")
 AVAILABLE_PHASES = ("auction", "open", "close", "prep")
 PIT_RULES = ("recorded", "derived", "asof")
 SCOPES = ("candidate", "dragon")

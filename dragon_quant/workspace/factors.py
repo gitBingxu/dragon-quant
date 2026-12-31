@@ -316,38 +316,80 @@ class FactorReader:
         self.versions = {str(k): str(v) for k, v in (versions or {}).items() if v}
         self._cache: dict[tuple, dict] = {}
 
-    def _day(self, trade_date: str) -> dict:
-        versions = dict(self.versions)
-        key = (trade_date, tuple(sorted(versions.items())))
+    def _day(self, trade_date: str, *, names=None, versions=None) -> dict:
+        requested = tuple(names) if names is not None else self.names
+        version_map = ({str(k): str(v) for k, v in versions.items() if v}
+                       if versions is not None else dict(self.versions))
+        key = (trade_date, tuple(requested),
+               tuple(sorted(version_map.items())))
         if key in self._cache:
             return self._cache[key]
         from dragon_quant.infra.factor import storage as fstore
 
         payload = fstore.get_day_values(
-            trade_date, names=list(self.names) or None,
-            versions=versions or None, db_path=self.db_path)
+            trade_date, names=list(requested) or None,
+            versions=version_map or None, db_path=self.db_path)
         self._cache[key] = payload
         return payload
 
+    def invalidate(self, trade_date: Optional[str] = None) -> None:
+        """清缓存：指定日期只清该日，None 清全部（重建/批次失效后调用）。"""
+        if trade_date is None:
+            self._cache.clear()
+            return
+        target = str(trade_date)
+        self._cache = {key: value for key, value in self._cache.items()
+                       if key[0] != target}
+
     def values_for(self, *, trade_date: str, code: Optional[str],
-                   as_of_ms: int, phase: str = "", versions=None) -> dict:
+                   as_of_ms: int, phase: str = "", versions=None,
+                   names=None) -> dict:
         from dragon_quant.strategy_sdk import (
             FACTOR_STATUS_MISSING, FACTOR_STATUS_OK, FACTOR_STATUS_UNAVAILABLE,
             FactorValue,
         )
 
+        requested = tuple(names) if names is not None else self.names
+        requested = tuple(n for n in requested if n)
         if versions is not None:
-            # 显式冻结版本优先；调用方不传时用实例冻结版本。
-            self.versions = {str(k): str(v) for k, v in versions.items() if v} or self.versions
+            effective = {str(k): str(v) for k, v in versions.items() if v}
+            strict = True
+        elif self.versions:
+            effective = dict(self.versions)
+            strict = True
+        else:
+            # 兼容旧路径：未提供任何冻结版本（legacy workspace 测试）沿用注册表
+            # 默认版本解析；不修改实例 self.versions。
+            effective = {}
+            strict = False
         if not code:
             return {name: FactorValue(name=name, status=FACTOR_STATUS_MISSING,
-                                      reason="无标的代码") for name in self.names}
-        payload = self._day(trade_date)
-        values = (payload.get("values") or {}).get(code, {})
-        available = (payload.get("available_at") or {}).get(code, {})
-        resolved = payload.get("resolved_versions") or {}
+                                      reason="无标的代码") for name in requested}
         out: dict = {}
-        for name in self.names:
+        query_names: list[str] = []
+        query_versions: dict[str, str] = {}
+        for name in requested:
+            if strict and name not in effective:
+                out[name] = FactorValue(
+                    name=name, status=FACTOR_STATUS_MISSING,
+                    reason="version_not_frozen")
+                continue
+            if name in query_names:
+                continue
+            query_names.append(name)
+            if strict:
+                query_versions[name] = effective[name]
+        if query_names:
+            payload = self._day(
+                trade_date, names=tuple(query_names),
+                versions=(query_versions if strict else None))
+            values = (payload.get("values") or {}).get(code, {})
+            available = (payload.get("available_at") or {}).get(code, {})
+            resolved = payload.get("resolved_versions") or {}
+        else:
+            payload = {}
+            values, available, resolved = {}, {}, {}
+        for name in query_names:
             if name not in values:
                 out[name] = FactorValue(name=name, status=FACTOR_STATUS_MISSING,
                                         reason="该时点无值")

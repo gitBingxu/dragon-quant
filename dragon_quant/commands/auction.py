@@ -96,23 +96,22 @@ def _emit(outcome, as_json: bool):
 
 
 def handle(args, services):
-    """采集最近 N 日龙头的当日集合竞价盘口 + 行情，落原始资产并计算快照。
-
-    默认输出人读摘要（参与标的强弱 + 汇总）；--json 输出完整 JSON。
-    """
+    """采集最近 N 日龙头当日集合竞价盘口+行情，落资产并计算快照；--json 输出完整 JSON。"""
     from dragon_quant.review_account.auction.main import run_auction, run_auction_recompute
 
     as_json = getattr(args, "json", False)
     recompute = getattr(args, "recompute", None)
     today = _resolve_trade_date(None)
-    if recompute is not None:
-        outcome = run_auction_recompute(recompute, services=services, today=today)
-    else:
-        outcome = run_auction(
-            pool=getattr(args, "pool", "prep"),
-            days=getattr(args, "days", None),
-            services=services,
-            today=today,
-            force=getattr(args, "force", False),
-        )
+    try:
+        if recompute is not None:
+            outcome = run_auction_recompute(recompute, services=services, today=today)
+        else:
+            outcome = run_auction(
+                pool=getattr(args, "pool", "prep"), days=getattr(args, "days", None),
+                services=services, today=today, force=getattr(args, "force", False))
+    except Exception as exc:
+        from dragon_quant.commands import _shared
+        _shared.exit_lock_busy(exc, as_json=as_json, prefix="❌ 集合竞价失败：",
+            base={"mode": "recompute" if recompute is not None else "collect",
+                  "trade_date": recompute if recompute is not None else today})
     _emit(outcome, as_json)

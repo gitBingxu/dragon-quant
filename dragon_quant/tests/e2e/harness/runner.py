@@ -220,11 +220,12 @@ def _spawn(
     env: Mapping[str, str],
     timeout: int,
     cwd: str | os.PathLike[str] | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess:
     kwargs: dict[str, object] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
         "text": True,
     }
     if os.name == "nt":  # pragma: no cover - CI is POSIX
@@ -238,7 +239,8 @@ def _spawn(
         **kwargs,  # type: ignore[arg-type]
     )
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        stdout, stderr = process.communicate(
+            input=input_text, timeout=timeout)
     except subprocess.TimeoutExpired:
         _terminate(process)
         stdout, stderr = process.communicate()
@@ -547,6 +549,7 @@ def run_module(
     timeout: int = 60,
     allow_localhost: bool = False,
     env_override: Mapping[str, object] | None = None,
+    input_text: str | None = None,
 ) -> CliResult:
     argv = list(args)
     _validate_command_args(argv, sandbox)
@@ -555,7 +558,7 @@ def run_module(
     preflight(sandbox, allow_localhost=allow_localhost, env=env)
     _clear_artifacts(sandbox, "injection.json")
     command = [sys.executable, "-m", module, *argv]
-    completed = _spawn(command, env, timeout=timeout)
+    completed = _spawn(command, env, timeout=timeout, input_text=input_text)
     _verify_marker(sandbox, expected_clock_mode=clock_mode)
     return CliResult(
         returncode=completed.returncode,
@@ -572,6 +575,7 @@ def run_cli(
     timeout: int = 60,
     allow_localhost: bool = False,
     env_override: Mapping[str, object] | None = None,
+    input_text: str | None = None,
 ) -> CliResult:
     return run_module(
         "dragon_quant",
@@ -580,6 +584,7 @@ def run_cli(
         timeout=timeout,
         allow_localhost=allow_localhost,
         env_override=env_override,
+        input_text=input_text,
     )
 
 

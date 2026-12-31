@@ -14,7 +14,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import asdict, fields, is_dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -1821,6 +1821,413 @@ class TestTdxHistoryProviderContract(unittest.TestCase):
                     provider.get_5min_kline_for(CODE, at("2026-12-18", "09:30")), [])
                 self.assertEqual(
                     provider.get_kline_history(CODE, days=5).status, "error")
+
+
+class TestWebAutoMarketCache(unittest.TestCase):
+    """KR1-KR4：Web 自动命名行情缓存（服务层自动模式 + 真实 API 冷/热）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+        self.daily_map, self.five_map = default_maps()
+
+    @contextmanager
+    def _service_patches(self, captured_runs, build_calls=None):
+        def fake_build(selection, cfg, *, use_worker=None):
+            if build_calls is not None:
+                build_calls.append(use_worker)
+            runtime = build_builtin_runtime(cfg)
+
+            def resolver(owner, ref):
+                return build_builtin_runtime(cfg)
+
+            resolver.close = lambda: None
+            return runtime, resolver, runtime.strategy_ref
+
+        def fake_create(**kwargs):
+            captured_runs.append({
+                "kwargs": kwargs,
+                "meta": json.loads(kwargs["run_meta_json"]),
+            })
+            return 100 + len(captured_runs)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch(
+                "dragon_quant.review_account.service._build_strategy_runtime",
+                side_effect=fake_build))
+            stack.enter_context(patch(
+                "dragon_quant.review_account.simulator.candidate_loader",
+                return_value=lambda day, **kw: [dict(CAND)]))
+            stack.enter_context(patch(
+                "dragon_quant.review_account.market.prep_snapshot_for",
+                return_value=(None, None, "missing")))
+            stack.enter_context(patch(
+                "dragon_quant.review_account.storage.create_review_account_run",
+                side_effect=fake_create))
+            yield
+
+    def _run_service(self, provider, captured, **kwargs):
+        from dragon_quant.review_account.service import run_review_account
+        services = SimpleNamespace(providers=SimpleNamespace(tdx=provider))
+        kwargs.setdefault("verbose", False)
+        with self._service_patches(captured):
+            return run_review_account(services=services, **kwargs)
+
+    def test_auto_cache_name_stage_and_day_boundaries(self):
+        from dragon_quant.review_account.cached_market import (
+            auto_cache_name, close_gate_stage,
+        )
+        from dragon_quant.review_account.market_cache_store import (
+            validate_cache_name,
+        )
+        self.assertEqual(close_gate_stage(datetime(2026, 12, 18, 15, 4, tzinfo=SH)),
+                         "preclose")
+        self.assertEqual(close_gate_stage(datetime(2026, 12, 18, 15, 5, tzinfo=SH)),
+                         "postclose")
+        for moment, expected in (
+            (datetime(2026, 12, 18, 9, 0, tzinfo=SH), "webui-20261218-preclose"),
+            (datetime(2026, 12, 18, 15, 5, tzinfo=SH), "webui-20261218-postclose"),
+            (datetime(2026, 12, 19, 15, 5, tzinfo=SH), "webui-20261219-postclose"),
+        ):
+            self.assertEqual(auto_cache_name(moment), expected)
+            self.assertEqual(validate_cache_name(expected), expected)
+
+    def test_service_auto_mode_cold_warm_shared_name_meta_and_plain_path(self):
+        with fixed_env(self.tmp):  # 2026-12-18 15:30 周五盘后
+            captured = []
+            cold_client = FakeClient(self.daily_map, self.five_map)
+            cold = self._run_service(
+                make_provider(cold_client), captured,
+                date_from="2026-12-14", date_to="2026-12-18",
+                use_market_cache=True)
+            self.assertEqual(cold["market_cache"]["name"],
+                             "webui-20261218-postclose")
+            self.assertEqual(cold["market_cache"]["anchor_date"], "2026-12-18")
+            self.assertGreater(len(cold_client.calls), 0)
+            meta = captured[-1]["meta"]
+            self.assertEqual(meta["market_cache"]["name"],
+                             "webui-20261218-postclose")
+            self.assertEqual(meta["market_cache"]["cache_id"],
+                             cold["market_cache"]["cache_id"])
+            self.assertEqual(meta["requested_date_to"], "2026-12-18")
+            self.assertFalse(meta["date_to_clamped"])
+
+            # 同请求热调用：零 TDX、同 cache_id、同 input_digest、run_meta 复用统计
+            warm_client = FakeClient(self.daily_map, self.five_map)
+            warm = self._run_service(
+                make_provider(warm_client), captured,
+                date_from="2026-12-14", date_to="2026-12-18",
+                use_market_cache=True)
+            self.assertEqual(warm_client.calls, [])
+            self.assertEqual(warm["market_cache"]["tdx_daily_calls"], 0)
+            self.assertEqual(warm["market_cache"]["tdx_intraday_calls"], 0)
+            self.assertEqual(warm["market_cache"]["cache_id"],
+                             cold["market_cache"]["cache_id"])
+            self.assertEqual(warm["market_cache"]["input_digest"],
+                             cold["market_cache"]["input_digest"])
+            self.assertEqual(
+                captured[-1]["meta"]["market_cache"]["input_digest"],
+                warm["market_cache"]["input_digest"])
+
+            # 同阶段不同策略 / 日期范围 / 初始资金共用同一自动名称与缓存
+            other_client = FakeClient(self.daily_map, self.five_map)
+            selection = SimpleNamespace(
+                strategy_id="user:demo", parameters={},
+                descriptor=SimpleNamespace(source="user"))
+            other = self._run_service(
+                make_provider(other_client), captured,
+                date_from="2026-12-15", date_to="2026-12-18",
+                initial_cash=250000.0, selection=selection,
+                use_market_cache=True)
+            self.assertEqual(other_client.calls, [])
+            self.assertEqual(other["market_cache"]["name"],
+                             "webui-20261218-postclose")
+            self.assertEqual(other["market_cache"]["cache_id"],
+                             cold["market_cache"]["cache_id"])
+            self.assertEqual(
+                captured[-1]["meta"]["market_cache"]["name"],
+                "webui-20261218-postclose")
+
+            # false / 默认：保持普通 MarketData 路径，不写 market_cache 元数据
+            plain_client = FakeClient(self.daily_map, self.five_map)
+            plain = self._run_service(
+                make_provider(plain_client), captured,
+                date_from="2026-12-14", date_to="2026-12-18",
+                use_market_cache=False)
+            self.assertNotIn("market_cache", plain)
+            self.assertNotIn("market_cache", captured[-1]["meta"])
+            self.assertGreater(len(plain_client.calls), 0)
+
+    def test_auto_mode_rejects_conflicting_cache_options(self):
+        from dragon_quant.review_account.service import run_review_account
+        with self.assertRaises(ValueError) as ctx:
+            run_review_account("2026-12-14", "2026-12-18", verbose=False,
+                               use_market_cache=True, market_cache="x")
+        self.assertIn("use_market_cache", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            run_review_account("2026-12-14", "2026-12-18", verbose=False,
+                               use_market_cache=True, market_cache_only=True)
+        with self.assertRaises(ValueError):
+            run_review_account("2026-12-14", "2026-12-18", verbose=False,
+                               use_market_cache=1)
+
+    def test_calendar_clamp_default_false_and_strict_cutoff_scope(self):
+        with fixed_env(self.tmp, datetime(2026, 12, 18, 14, 0, tzinfo=SH)):
+            locked = cached_market(FakeClient(self.daily_map, self.five_map),
+                                   name="no-clamp")
+            self.assertFalse(locked.clamp_calendar_end)
+            with self.assertRaises(MarketCacheCutoffError):
+                locked.calendar("2026-11-01", "2026-12-18")
+
+            auto = CachedAccountMarket(
+                name="auto-clamp",
+                provider=make_provider(FakeClient(self.daily_map, self.five_map)),
+                clamp_calendar_end=True)
+            self.assertEqual(auto.calendar("2026-11-01", "2026-12-18")[-1],
+                             "2026-12-17")
+            # daily/intraday 的严格 cutoff 不因 calendar clamp 放宽
+            with self.assertRaises(MarketCacheCutoffError):
+                auto.daily(CODE, "2026-12-18")
+            with self.assertRaises(MarketCacheCutoffError):
+                auto.intraday(CODE, "2026-12-18")
+
+        with fixed_env(self.tmp, datetime(2026, 12, 18, 15, 30, tzinfo=SH)):
+            locked2 = cached_market(FakeClient(self.daily_map, self.five_map),
+                                    name="locked")
+            locked2.calendar("2026-11-01", "2026-12-18")
+            with self.assertRaises(MarketCacheCutoffError):
+                locked2.calendar("2026-11-01", "2026-12-21")
+
+            auto2 = CachedAccountMarket(
+                name="auto-weekend",
+                provider=make_provider(FakeClient(self.daily_map, self.five_map)),
+                clamp_calendar_end=True)
+            # 周末、节假日（无当日指数日K）、将来结束日都收敛到 anchor
+            for end in ("2026-12-19", "2026-12-21", "2026-12-31"):
+                self.assertEqual(
+                    auto2.calendar("2026-11-01", end)[-1], "2026-12-18", end)
+            with self.assertRaises(MarketCacheCutoffError):
+                auto2.daily(CODE, "2026-12-21")
+            with self.assertRaises(MarketCacheCutoffError):
+                auto2.intraday(CODE, "2026-12-21")
+            # 全量无交易日明确失败
+            with self.assertRaises(DataCoverageError):
+                auto2.calendar("2026-12-19", "2026-12-20")
+            with self.assertRaises(DataCoverageError):
+                auto2.calendar("2026-12-21", "2026-12-22")
+
+    def test_service_auto_mode_clamps_intraday_weekend_holiday_and_future_end(self):
+        # 盘中当日（14:00）：锚定上一交易日，请求 end 今日收敛到 17
+        with fixed_env(self.tmp, datetime(2026, 12, 18, 14, 0, tzinfo=SH)):
+            captured = []
+            client = FakeClient(self.daily_map, self.five_map)
+            result = self._run_service(
+                make_provider(client), captured,
+                date_from="2026-12-14", date_to="2026-12-18",
+                display_name="2026-12-14 ~ 2026-12-18",
+                use_market_cache=True)
+            self.assertEqual(result["date_to"], "2026-12-17")
+            self.assertEqual(result["display_name"],
+                             "2026-12-14 ~ 2026-12-17")
+            self.assertEqual(result["snapshots"][-1].trade_date, "2026-12-17")
+            meta = captured[-1]["meta"]
+            self.assertEqual(meta["requested_date_to"], "2026-12-18")
+            self.assertIs(meta["date_to_clamped"], True)
+            self.assertEqual(meta["market_cache"]["name"],
+                             "webui-20261218-preclose")
+            self.assertEqual(meta["market_cache"]["anchor_date"], "2026-12-17")
+            self.assertEqual(captured[-1]["kwargs"]["date_to"], "2026-12-17")
+            self.assertEqual(captured[-1]["kwargs"]["display_name"],
+                             "2026-12-14 ~ 2026-12-17")
+
+        # 同日 15:05 之后：新名字（postclose）、anchors 今日、不再钳制
+        with fixed_env(self.tmp, datetime(2026, 12, 18, 15, 30, tzinfo=SH)):
+            captured = []
+            result = self._run_service(
+                make_provider(FakeClient(self.daily_map, self.five_map)), captured,
+                date_from="2026-12-14", date_to="2026-12-18",
+                display_name="2026-12-14 ~ 2026-12-18",
+                use_market_cache=True)
+            self.assertEqual(result["date_to"], "2026-12-18")
+            self.assertEqual(result["display_name"],
+                             "2026-12-14 ~ 2026-12-18")
+            meta = captured[-1]["meta"]
+            self.assertEqual(meta["requested_date_to"], "2026-12-18")
+            self.assertIs(meta["date_to_clamped"], False)
+            self.assertEqual(meta["market_cache"]["name"],
+                             "webui-20261218-postclose")
+            self.assertEqual(meta["market_cache"]["anchor_date"], "2026-12-18")
+
+        # 下一自然日 + 周末结束日：新名字且收敛到周五
+        with fixed_env(self.tmp, datetime(2026, 12, 19, 10, 0, tzinfo=SH)):
+            captured = []
+            result = self._run_service(
+                make_provider(FakeClient(self.daily_map, self.five_map)), captured,
+                date_from="2026-12-14", date_to="2026-12-19",
+                display_name="2026-12-14 ~ 2026-12-19",
+                use_market_cache=True)
+            self.assertEqual(result["date_to"], "2026-12-18")
+            self.assertEqual(result["display_name"],
+                             "2026-12-14 ~ 2026-12-18")
+            meta = captured[-1]["meta"]
+            self.assertEqual(meta["requested_date_to"], "2026-12-19")
+            self.assertIs(meta["date_to_clamped"], True)
+            self.assertEqual(meta["market_cache"]["name"],
+                             "webui-20261219-preclose")
+            self.assertEqual(meta["market_cache"]["anchor_date"], "2026-12-18")
+
+        # 节假日（周一无指数日K）结束日同样收敛到最近完整交易日
+        with fixed_env(self.tmp, datetime(2026, 12, 21, 15, 30, tzinfo=SH)):
+            captured = []
+            result = self._run_service(
+                make_provider(FakeClient(self.daily_map, self.five_map)), captured,
+                date_from="2026-12-14", date_to="2026-12-21",
+                display_name="2026-12-14 ~ 2026-12-21",
+                use_market_cache=True)
+            self.assertEqual(result["date_to"], "2026-12-18")
+            meta = captured[-1]["meta"]
+            self.assertEqual(meta["requested_date_to"], "2026-12-21")
+            self.assertIs(meta["date_to_clamped"], True)
+            self.assertEqual(meta["market_cache"]["name"],
+                             "webui-20261221-postclose")
+            self.assertEqual(meta["market_cache"]["anchor_date"], "2026-12-18")
+
+        # 将来结束日收敛到 anchor
+        with fixed_env(self.tmp, datetime(2026, 12, 18, 15, 30, tzinfo=SH)):
+            captured = []
+            result = self._run_service(
+                make_provider(FakeClient(self.daily_map, self.five_map)), captured,
+                date_from="2026-12-14", date_to="2026-12-25",
+                display_name="2026-12-14 ~ 2026-12-25",
+                use_market_cache=True)
+            self.assertEqual(result["date_to"], "2026-12-18")
+            self.assertEqual(result["display_name"],
+                             "2026-12-14 ~ 2026-12-18")
+            meta = captured[-1]["meta"]
+            self.assertEqual(meta["requested_date_to"], "2026-12-25")
+            self.assertIs(meta["date_to_clamped"], True)
+
+    def test_service_auto_mode_no_trading_day_fails_and_explicit_name_still_strict(self):
+        with fixed_env(self.tmp, datetime(2026, 12, 18, 15, 30, tzinfo=SH)):
+            captured = []
+            with self.assertRaises(DataCoverageError):
+                self._run_service(
+                    make_provider(FakeClient(self.daily_map, self.five_map)),
+                    captured, date_from="2026-12-21", date_to="2026-12-22",
+                    use_market_cache=True)
+            self.assertEqual(captured, [])
+
+            with self.assertRaises(MarketCacheCutoffError):
+                self._run_service(
+                    make_provider(FakeClient(self.daily_map, self.five_map)),
+                    captured, date_from="2026-12-14", date_to="2026-12-25",
+                    market_cache="explicit-stale")
+            self.assertEqual(captured, [])
+
+        # 显式命名盘中请求今日仍严格报错（不因自动模式支持 clamp 而放宽）
+        with fixed_env(self.tmp, datetime(2026, 12, 18, 14, 0, tzinfo=SH)):
+            captured = []
+            with self.assertRaises(MarketCacheCutoffError):
+                self._run_service(
+                    make_provider(FakeClient(self.daily_map, self.five_map)),
+                    captured, date_from="2026-12-14", date_to="2026-12-18",
+                    market_cache="explicit-intraday")
+            self.assertEqual(captured, [])
+
+    def test_web_post_auto_cache_real_service_intraday_clamp_warm_reuse_and_errors(self):
+        from fastapi.testclient import TestClient
+
+        from dragon_quant.infra.provider import tdx as tdx_module
+        from web_ui.backend import deps as backend_deps
+        from web_ui.backend.app import create_app
+        from web_ui.backend.settings import DashboardSettings
+
+        captured = []
+        build_calls = []
+
+        class _Account:
+            def get_review_account_run(self, run_id):
+                for index, entry in enumerate(captured, start=101):
+                    if index != run_id:
+                        continue
+                    kw = entry["kwargs"]
+                    return {
+                        "id": run_id,
+                        "source": kw["source"],
+                        "display_name": kw["display_name"],
+                        "strategy_name": kw["strategy_name"],
+                        "strategy_params": json.loads(kw["strategy_params_json"]),
+                        "date_from": kw["date_from"],
+                        "date_to": kw["date_to"],
+                        "initial_cash": kw["initial_cash"],
+                        "base_equity": kw.get("base_equity"),
+                        "final_equity": kw["final_equity"],
+                        "total_return": kw["total_return"],
+                        "max_drawdown": kw["max_drawdown"],
+                        "trade_count": kw["trade_count"],
+                        "win_rate": kw["win_rate"],
+                        "created_at": "2026-12-18 14:00:00",
+                        "run_meta": entry["meta"],
+                    }
+                return None
+
+        with fixed_env(self.tmp, datetime(2026, 12, 18, 14, 0, tzinfo=SH)), \
+                self._service_patches(captured, build_calls):
+            cold_client = FakeClient(self.daily_map, self.five_map)
+            cold_provider = make_provider(cold_client)
+            warm_client = FakeClient(self.daily_map, self.five_map)
+            warm_provider = make_provider(warm_client)
+            holder = {"provider": cold_provider}
+            with patch.object(tdx_module, "TdxProvider",
+                              side_effect=lambda: holder["provider"]):
+                app = create_app(DashboardSettings(
+                    workspace_path=str(Path(self.tmp) / "missing-ws")))
+                app.dependency_overrides[backend_deps.account_repository] = \
+                    lambda: _Account()
+                client = TestClient(app, base_url="http://localhost")
+                body = {"date_from": "2026-12-14", "date_to": "2026-12-18",
+                        "use_market_cache": True}
+                first = client.post("/api/account/runs", json=body)
+                self.assertEqual(first.status_code, 201, first.text)
+                data = first.json()["data"]
+                self.assertEqual(data["date_to"], "2026-12-17")
+                self.assertEqual(data["display_name"],
+                                 "2026-12-14 ~ 2026-12-17")
+                meta = data["run_meta"]
+                self.assertEqual(meta["requested_date_to"], "2026-12-18")
+                self.assertIs(meta["date_to_clamped"], True)
+                self.assertEqual(meta["market_cache"]["name"],
+                                 "webui-20261218-preclose")
+                self.assertEqual(meta["market_cache"]["anchor_date"],
+                                 "2026-12-17")
+                self.assertGreater(len(cold_client.calls), 0)
+                # 现有依赖闭包仍以 use_worker=True 调用服务
+                self.assertTrue(build_calls and build_calls[-1] is True)
+
+                # 热调用：新 provider 实例零 TDX 调用，同 cache_id/digest
+                holder["provider"] = warm_provider
+                second = client.post("/api/account/runs", json=body)
+                self.assertEqual(second.status_code, 201, second.text)
+                warm_meta = second.json()["data"]["run_meta"]
+                self.assertEqual(warm_client.calls, [])
+                self.assertEqual(warm_meta["market_cache"]["cache_id"],
+                                 meta["market_cache"]["cache_id"])
+                self.assertEqual(warm_meta["market_cache"]["input_digest"],
+                                 meta["market_cache"]["input_digest"])
+                self.assertEqual(
+                    warm_meta["market_cache"]["tdx_daily_calls"], 0)
+                self.assertEqual(
+                    warm_meta["market_cache"]["tdx_intraday_calls"], 0)
+
+                # 无交易日：错误经现有 API error 返回，不落库也不静默回落
+                before = len(captured)
+                bad = client.post("/api/account/runs", json={
+                    "date_from": "2026-12-21", "date_to": "2026-12-22",
+                    "use_market_cache": True})
+                self.assertEqual(bad.status_code, 400, bad.text)
+                self.assertIn("交易日", bad.json()["error"])
+                self.assertEqual(len(captured), before)
 
 
 if __name__ == "__main__":

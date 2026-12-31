@@ -46,6 +46,38 @@ def normalize_cli_date(d: str) -> str:
     return d
 
 
+def is_lock_busy(exc: BaseException) -> bool:
+    """命令层统一判断共享资源互斥异常（经公共存储门面，不 deep import）。"""
+    from dragon_quant.infra.storage.manager import is_lock_busy as _is
+
+    return _is(exc)
+
+
+def lock_busy_payload(exc: BaseException) -> dict:
+    """命令层统一结构化 busy 诊断（脱敏；不泄露凭据）。"""
+    from dragon_quant.infra.storage.manager import lock_busy_payload as _payload
+
+    return _payload(exc)
+
+
+def exit_lock_busy(exc: BaseException, *, as_json: bool,
+                   base: Optional[dict] = None,
+                   prefix: str = "❌ 操作失败：", exit_code: int = 1) -> None:
+    """命令层统一 busy 出口：非 busy 原样上抛；busy 输出结构化诊断并退出。"""
+    import json
+    import sys
+
+    if not is_lock_busy(exc):
+        raise exc
+    payload = {"ok": False, **(base or {}), "error": str(exc),
+               **lock_busy_payload(exc)}
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"{prefix}{exc}", file=sys.stderr)
+    sys.exit(exit_code)
+
+
 def resolve_trade_date(raw: Optional[str]) -> str:
     """解析交易日：显式 --date 优先，否则取 Asia/Shanghai 当前日期。"""
     if raw:

@@ -138,3 +138,8 @@ flowchart LR
 | review-account / buy 消费 `auction_snapshots` | ✅ 已接线（`assets_db.list_auction_snapshots`）：`auction_ranking_enabled` / `auction_veto_enabled` 任一开启才读取；`SEMANTICS_VERIFIED=False` 期间 unverified → A 恒 Unknown |
 | `auction` 采集池改为 prep 推荐 | ✅ 默认 `--pool prep`；空推荐集/缺失回退 legacy；`--pool legacy` 可复现旧口径 |
 | assets 同步 push / pull / status / verify | ⚠️ M1 仅 `doctor`（连通性门槛）；push/pull 在 M2-M4 |
+
+## 2026-12-25 并发治理增量
+
+- 业务写入口通过 `infra/storage/resource_locks.py` 按实际存储根 + 资源键（`auction_v2:<date>`、`prep:<date>`、`factor:<date>`、`dragons:v2:<date>`、`derived_guard` 等）串行；现有 `assets_sync.lock` 保留。`push` 非 dry-run 按目标资源共享锁逐分区一致导出；`pull --apply` 写恢复入口走业务锁并使受影响 `auction_runs` 证据失效；`purge-derived --apply` 持 `derived_guard` 独占，与 prep/factor 共享写互斥。
+- `assets.db` 新增本地协调表 `auction_runs`（写路径惰性建表、不进入同步）；竞价快照整日替换与批次终态同一短事务，旧 running 在后来持有者标 interrupted。详见 `docs/solutions/2026-12-25-cli-resource-locks.md`。

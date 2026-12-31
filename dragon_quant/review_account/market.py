@@ -411,7 +411,171 @@ def collect_candidates_ex(calendar: list[str], day: str, cfg, loader,
         auction_rows=ctx["auction_rows"],
         auction_verified_rows=ctx["auction_verified_rows"],
     )
+    try:
+        diag = _candidate_pool_diagnostic(
+            snap=snap, snapshot_date=snapshot_date,
+            version=(snap.get("version") if isinstance(snap, dict) else None),
+            pool=pool, ctx=ctx, cfg=cfg, source=source, reason=reason)
+        if isinstance(diag, dict):
+            ctx["candidate_diagnostic"] = diag
+    except Exception:  # noqa: BLE001 - 诊断旁路失败绝不影响候选/交易
+        try:
+            ctx["candidate_diagnostic"] = {
+                "pool_source": str(ctx.get("pool_source") or "unknown"),
+                "pool_empty": not pool,
+                "effective_count": len(pool),
+                "data_state": "unavailable",
+                "prep_unavailable_reason": "diagnostic_error",
+            }
+        except Exception:  # noqa: BLE001
+            pass
     return pool, ctx
+
+
+_FALLBACK_REASON_KEYS = (
+    "data_insufficient", "hard_risk", "suspended", "illiquid",
+    "not_mainline", "score_below_floor", "grade_no_position",
+    "confidence_insufficient", "position_below_min_unit", "compute_error",
+    "market_budget_zero", "market_budget_unknown",
+)
+
+
+def _diag_reason_keys() -> tuple[str, ...]:
+    try:
+        from dragon_quant.review_account.prep.review.gates import REASON_CODES
+    except Exception:  # noqa: BLE001 - 诊断纯旁路，不因导入失败影响候选池
+        return _FALLBACK_REASON_KEYS
+    keys = tuple(str(item) for item in REASON_CODES if isinstance(item, str))
+    return keys or _FALLBACK_REASON_KEYS
+
+
+def _finite_number(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _candidate_pool_diagnostic(*, snap, snapshot_date, version, pool, ctx,
+                               cfg, source: str, reason) -> dict:
+    """实际候选上下文的结构化诊断（只读、有限值、无额外 I/O）。
+
+    仅投影已知安全标量与固定 reason 计数；缺失保持缺键（不伪造 0 / 市场
+    状态）。不能仅因空池推断 market_state。
+    """
+    diag: dict = {
+        "pool_source": str(ctx.get("pool_source") or "unknown")[:32],
+        "pool_empty": not pool,
+        "effective_count": len(pool) if isinstance(pool, list) else 0,
+        "filter_enabled": bool(getattr(cfg, "prep_verdict_filter_enabled", True)),
+    }
+    fallback_reason = ctx.get("fallback_reason")
+    if isinstance(fallback_reason, str) and fallback_reason:
+        diag["fallback_reason"] = fallback_reason[:64]
+    if isinstance(snapshot_date, str) and snapshot_date:
+        diag["prep_snapshot_date"] = snapshot_date[:32]
+    if isinstance(version, str) and version:
+        diag["prep_version"] = version[:32]
+    elif _finite_number(version) is not None:
+        diag["prep_version"] = str(version)[:32]
+    if not isinstance(snap, dict):
+        diag["data_state"] = "unavailable"
+        reason_text = str(reason or ("source_not_v2" if source != "v2" else "missing"))
+        if reason_text:
+            diag["prep_unavailable_reason"] = reason_text[:64]
+        return diag
+    version_num = _snapshot_version(snap.get("version"))
+    review_payload = snap.get("review") if isinstance(snap.get("review"), dict) else None
+    review_candidates = snap.get("review_candidates")
+    if version_num is not None and version_num >= _REVIEW_SNAPSHOT_VERSION:
+        if (isinstance(review_payload, dict)
+                and review_payload.get("enabled") is False):
+            diag["data_state"] = "review_disabled"
+            review_reason = review_payload.get("reason")
+            if isinstance(review_reason, str) and review_reason:
+                diag["prep_unavailable_reason"] = review_reason[:64]
+        elif (isinstance(review_payload, dict)
+              and review_payload.get("compute_error") is not None):
+            diag["data_state"] = "review_error"
+            diag["prep_unavailable_reason"] = "review_compute_error"
+        elif not isinstance(review_candidates, list):
+            diag["data_state"] = "review_missing"
+        else:
+            diag["data_state"] = "available"
+            known_keys = _diag_reason_keys()
+            known_set = set(known_keys)
+            total = len(review_candidates)
+            eligible_count = 0
+            reason_counts: dict[str, int] = {}
+            for item in review_candidates:
+                if not isinstance(item, dict):
+                    continue
+                position = _finite_number(item.get("position_pct")) or 0.0
+                eligible = (item.get("eligibility") == "eligible"
+                            and position > 0)
+                if eligible:
+                    eligible_count += 1
+                    continue
+                reason_code = item.get("reason_code")
+                if isinstance(reason_code, str) and reason_code:
+                    key = reason_code if reason_code in known_set else "other"
+                    reason_counts[key] = int(reason_counts.get(key) or 0) + 1
+            diag["review_candidates_count"] = total
+            diag["review_eligible_count"] = eligible_count
+            if total > eligible_count:
+                diag["excluded_count"] = total - eligible_count
+            if reason_counts:
+                ordered: dict[str, int] = {}
+                for key in known_keys:
+                    if key in reason_counts:
+                        ordered[key] = reason_counts[key]
+                if "other" in reason_counts:
+                    ordered["other"] = reason_counts["other"]
+                diag["reason_counts"] = ordered
+            budget_report = (
+                review_payload.get("position_budget")
+                if isinstance(review_payload, dict) else None)
+            if isinstance(review_payload, dict):
+                market = review_payload.get("market")
+                if isinstance(market, dict):
+                    state = market.get("state")
+                    if isinstance(state, str) and state:
+                        diag["market_state"] = state[:40]
+                    score = _finite_number(market.get("score"))
+                    if score is not None:
+                        diag["market_score"] = round(score, 2)
+                if isinstance(budget_report, dict):
+                    status = budget_report.get("status")
+                    if isinstance(status, str) and status:
+                        diag["budget_status"] = status[:40]
+            # 实际执行预算是 review.position_budget.limit_pct；sentiment.position_pct
+            # 只是比例输入。报告明确 unknown 时不得用其他猜测覆盖；报告缺失时
+            # 才回退情绪仓位估算，并用 budget_source 明确区分来源。
+            budget_pct = None
+            budget_source = None
+            if isinstance(budget_report, dict):
+                report_status = budget_report.get("status")
+                if report_status != "unknown":
+                    limit = _finite_number(budget_report.get("limit_pct"))
+                    if limit is not None:
+                        budget_pct = round(limit, 2)
+                        budget_source = "review_position_budget"
+            else:
+                sentiment = snap.get("sentiment")
+                if isinstance(sentiment, dict):
+                    raw_budget = _finite_number(sentiment.get("position_pct"))
+                    if raw_budget is not None:
+                        budget_pct = round(raw_budget * 100.0, 2)
+                        budget_source = "sentiment_estimate"
+            if budget_pct is not None:
+                diag["market_budget_pct"] = budget_pct
+                if budget_source:
+                    diag["budget_source"] = budget_source
+    elif isinstance(snap.get("candidates"), list) and snap["candidates"]:
+        diag["data_state"] = "legacy_snapshot"
+    else:
+        diag["data_state"] = "empty_snapshot"
+    return diag
 
 
 def collect_candidates(calendar: list[str], day: str, cfg, loader) -> list[dict]:

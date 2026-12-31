@@ -45,6 +45,30 @@ export interface ScanQuality {
   warnings: string[];
   read_errors?: string[];
   caveats: string[];
+  horizon_options?: number[];
+  primary_horizon?: number;
+  horizon_views?: Record<string, import("../lib/scanCompute").HorizonView>;
+}
+
+export interface SelectionAnalysisTrends {
+  week: import("../lib/scanCompute").SelectionTrendPoint[];
+  month: import("../lib/scanCompute").SelectionTrendPoint[];
+}
+
+export interface SelectionAnalysis {
+  analysis_version: string;
+  available: boolean;
+  empty_reason: string | null;
+  source: "v2";
+  caliber: "strict" | "loose";
+  date_from: string | null;
+  date_to: string | null;
+  filters: Record<string, unknown>;
+  summary: Record<string, unknown> | null;
+  trends: SelectionAnalysisTrends;
+  coverage: Record<string, unknown>;
+  units: Record<string, string>;
+  notes: string[];
 }
 
 export async function fetchScanQuality(

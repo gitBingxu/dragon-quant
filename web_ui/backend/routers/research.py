@@ -23,12 +23,14 @@ from ..deps import (
     account_repository,
     assets_repository,
     bar_calendar_loader,
+    benchmark_provider_factory,
     candidate_loader_factory,
     clock_module,
     dashboard_settings,
     factor_storage,
     local_bars_loader,
     prep_snapshot_reader,
+    research_account_reader,
     scan_repository,
 )
 from ..errors import ApiError
@@ -80,6 +82,86 @@ def scan_quality(date_from: str | None = None, date_to: str | None = None,
         load_bars=load_bars,
         load_calendar=load_calendar,
     )
+
+
+@router.get("/api/research/selection", response_model=None)
+def selection(date_from: str | None = None, date_to: str | None = None,
+              caliber: str = "strict", code: str | None = None,
+              name: str | None = None, score_min: str | None = None,
+              score_max: str | None = None, return_min: str | None = None,
+              return_max: str | None = None, drawdown_min: str | None = None,
+              drawdown_max: str | None = None, version_min: str | None = None,
+              version_max: str | None = None):
+    from dragon_quant.research import main as research
+    from dragon_quant.research.envelope import InvalidRequest
+
+    if not date_from or not date_to:
+        raise ApiError(400, "invalid_request", "selection 需要 date_from 与 date_to")
+    if str(caliber).strip().lower() not in ("strict", "loose"):
+        raise ApiError(400, "invalid_request", "caliber 只接受 strict|loose")
+    try:
+        return research.selection(
+            date_from=date_from, date_to=date_to, caliber=caliber,
+            code=code, name=name, score_min=score_min, score_max=score_max,
+            return_min=return_min, return_max=return_max,
+            drawdown_min=drawdown_min, drawdown_max=drawdown_max,
+            version_min=version_min, version_max=version_max)
+    except InvalidRequest as exc:
+        raise ApiError(400, exc.code, exc.message) from exc
+
+
+def _positive_query_int(raw: str | None, field: str) -> int:
+    if raw is None or str(raw).strip() == "":
+        raise ApiError(400, "invalid_request", f"缺少 {field}")
+    if not str(raw).strip().isdigit() or int(str(raw).strip()) <= 0:
+        raise ApiError(400, "invalid_request", f"{field} 必须是正整数")
+    return int(str(raw).strip())
+
+
+@router.get("/api/research/account-analysis", response_model=None)
+def account_analysis(run_id: str | None = None, compare_run_id: str | None = None,
+                     benchmark_source: str = "local",
+                     include_raw: bool = True,
+                     reader=Depends(research_account_reader),
+                     provider_factory=Depends(benchmark_provider_factory)):
+    from dragon_quant.research import main as research
+    from dragon_quant.research.envelope import InvalidRequest
+
+    value = _positive_query_int(run_id, "run_id")
+    compare_value = None
+    if compare_run_id is not None and str(compare_run_id).strip() != "":
+        compare_value = _positive_query_int(compare_run_id, "compare_run_id")
+    source = str(benchmark_source or "local").strip().lower()
+    if source not in ("local", "tdx"):
+        raise ApiError(400, "invalid_request",
+                       "benchmark_source 只接受 local|tdx")
+    try:
+        payload = research.account(
+            run_id=value, view="analysis",
+            compare_run_id=compare_value, benchmark_source=source,
+            provider_factory=provider_factory if source == "tdx" else None,
+            reader=reader)
+    except InvalidRequest as exc:
+        raise ApiError(400, exc.code, exc.message) from exc
+    if not include_raw and isinstance(payload.get("data"), dict):
+        stripped = dict(payload)
+        data = dict(payload["data"])
+        # include_raw=False 只保留可独立消费的分析结果：原始证据数组、
+        # 引用这些数组下标的 groupDrilldowns 与 summary.ledger_rows 一并省略。
+        for key in ("snapshots", "trades", "positions", "events",
+                    "positionStats", "groupDrilldowns"):
+            data.pop(key, None)
+        summary = data.get("summary")
+        if isinstance(summary, dict) and "ledger_rows" in summary:
+            compact_summary = dict(summary)
+            compact_summary.pop("ledger_rows", None)
+            data["summary"] = compact_summary
+        stripped["data"] = data
+        stripped_meta = dict(payload.get("meta") or {})
+        stripped_meta["include_raw"] = False
+        stripped["meta"] = stripped_meta
+        payload = stripped
+    return payload
 
 
 @router.post("/api/account/experiments", response_model=None)

@@ -42,6 +42,44 @@ function run(args) {
   });
 }
 
+test("warn when new sim-trade leaf capabilities are missing but old ones exist", () => {
+  const { skillDir } = makeInstall();
+  const report = run({
+    targets: [target(skillDir)],
+    capabilities: {
+      ok: false,
+      found: ["scan", "dragons"],
+      missing: ["sim-trade status"],
+      missing_required: [],
+      missing_leaves: ["sim-trade status"],
+      error: "invalid choice",
+    },
+  });
+  const check = report.checks.find((c) => c.id === "cli.capabilities");
+  assert.equal(check.status, "warn");
+  assert.match(check.detail, /sim-trade status/);
+  assert.match(check.detail, /旧能力仍可用/);
+  assert.match(check.fix, /升级 dragon-quant CLI/);
+});
+
+test("warn when required old leaf capabilities are missing", () => {
+  const { skillDir } = makeInstall();
+  const report = run({
+    targets: [target(skillDir)],
+    capabilities: {
+      ok: false,
+      found: [],
+      missing: ["scan"],
+      missing_required: ["scan"],
+      missing_leaves: [],
+      error: null,
+    },
+  });
+  const check = report.checks.find((c) => c.id === "cli.capabilities");
+  assert.equal(check.status, "warn");
+  assert.match(check.detail, /旧必需能力缺失/);
+});
+
 test("ok when install clean and CLI meets min", () => {
   const { skillDir } = makeInstall();
   const report = run({ targets: [target(skillDir)] });

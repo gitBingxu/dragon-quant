@@ -609,6 +609,27 @@ def _run_collection(trade_date: str, tdx: TdxProvider, calendar: list,
     return assets_db.get_prep_assets(trade_date)   # 读回：快照 = 资产的纯函数
 
 
+def _prep_resource_lock(fn):
+    """装饰器：按交易日 prep 锁 + 共享派生守护包裹 run_prep（保持原函数节点）。"""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        from dragon_quant.infra.storage.resource_locks import (
+            multiple_resource_locks,
+        )
+
+        trade_date = args[0] if args else kwargs.get("trade_date")
+        with multiple_resource_locks([
+                ("derived_guard", "global", True),
+                ("prep_input", trade_date, False),
+                ("prep", trade_date, False),
+        ], root=assets_db._assets_resource_root()):
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+@_prep_resource_lock
 def run_prep(trade_date: str, recompute: bool = False, *,
              force: bool = False, now: Optional[datetime] = None,
              on_plan: Optional[Callable[[PrepPlan], None]] = None,

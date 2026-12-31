@@ -109,6 +109,8 @@ def handle(args, services):
         }
         if result.get("market_cache") is not None:
             payload["market_cache"] = result.get("market_cache")
+        if result.get("evidence_prepare") is not None:
+            payload["evidence_prepare"] = result.get("evidence_prepare")
         print(json.dumps(payload, ensure_ascii=False, indent=2))
 
     if getattr(args, "ui", False):

@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Optional
 
 from dragon_quant.review_account.strategy.execution import (
-    apply_sell_fill, daily_fallback_sell_price, fee, fill_price, notional_quantity, track_peak,
+    apply_sell_fill, daily_fallback_sell_price, fee, fill_price, track_peak,
 )
 from dragon_quant.review_account.market import at, event_date
 from dragon_quant.review_account.models import (
@@ -378,10 +378,9 @@ class SignalEngine:
 
     def _fill_buy(self, order: dict, row: dict, price: float, day: str) -> dict | None:
         """成交买入；预算不足（qty=0）返回 None，与回测 `_fill` 的不建仓语义一致。"""
-        qty = notional_quantity(self.cfg, price)
-        pct = order.get("position_pct")
-        if qty and pct is not None and 0 < pct < 100:
-            qty = int(qty * pct / 100 / self.cfg.lot_size) * self.cfg.lot_size
+        from dragon_quant.review_account.strategy.execution import planned_buy_quantity
+
+        qty = planned_buy_quantity(self.cfg, price, order.get("position_pct"))
         if not qty:
             return None
         signal = self._fill_signal(order, row, price, day)

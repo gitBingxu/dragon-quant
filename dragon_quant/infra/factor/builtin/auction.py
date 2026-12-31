@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime
 from typing import TypeGuard
+from zoneinfo import ZoneInfo
 
 from dragon_quant.infra.factor.types import (
     FactorContext,
@@ -38,6 +40,9 @@ _DIRECTION_MAPPING = {"bull": 1.0, "neutral": 0.0, "bear": -1.0}
 CONFIG_VERSION = "auction_v2_baseline"
 CONFIG_HASH = "d16623308182"
 _CONFIG_PARAMS = {"config_version": CONFIG_VERSION, "config_hash": CONFIG_HASH}
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+#: 竞价等级证据映射（强3/中2/弱1；缺失/未知无行）。
+LEVEL_MAPPING = {"强": 3.0, "中": 2.0, "弱": 1.0}
 
 
 def _rows(ctx: FactorContext) -> dict[str, dict]:
@@ -329,6 +334,90 @@ def compute_strong_to_weak(ctx: FactorContext) -> FactorFrame:
     return _flag(ctx, "strong_to_weak")
 
 
+# ─── 原始证据因子（ASTRA-F01 KR1，新增 2 个，不改既有 17 因子） ──────────
+
+
+def _shanghai_epoch_ms(value) -> int | None:
+    """created_at（SQLite 本地时间字符串）按上海时区解析为 epoch 毫秒。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_SHANGHAI)
+    else:
+        parsed = parsed.astimezone(_SHANGHAI)
+    return int(round(parsed.timestamp() * 1000))
+
+
+def _evidence_row(ctx: FactorContext, code: str) -> dict | None:
+    """证据因子的公共门槛：v2/无 error/未验证 False/非明细缺失/ok/日期==T。
+
+    ``strength`` 若存在必须是严格数值（非 bool/字符串/数组），否则同样拒绝：
+    避免既有 ``auction_strength`` 因 ``float("55")``/``float(True)`` 强制转换把
+    旧策略应拒绝的非法字段变成有效证据。
+    """
+    if code in (ctx.source_rows.get("duplicate_codes") or ()):
+        return None
+    row = _rows(ctx).get(code)
+    if not _v2_row(row):
+        return None
+    if _status(row) != "ok":
+        return None
+    if str(row.get("trade_date")) != str(ctx.trade_date):
+        return None
+    raw_strength = row.get("strength")
+    if raw_strength is not None and (
+            isinstance(raw_strength, bool)
+            or not isinstance(raw_strength, (int, float))):
+        return None
+    return row
+
+
+def compute_evidence_level(ctx: FactorContext) -> FactorFrame:
+    mapping = ctx.params.get("mapping") or LEVEL_MAPPING
+    values: dict[str, float] = {}
+    counters = _counters(ctx, {"missing": 0})
+    for code in ctx.codes:
+        row = _evidence_row(ctx, code)
+        if row is None:
+            counters["missing"] += 1
+            continue
+        level = row.get("level")
+        if isinstance(level, str) and level in mapping:
+            values[code] = float(mapping[level])
+        else:
+            counters["missing"] += 1
+    expected_empty = (not values and len(ctx.codes) > 0
+                      and counters["missing"] == len(ctx.codes))
+    return _frame(ctx, values, counters, expected_empty=expected_empty)
+
+
+def compute_evidence_written_at_ms(ctx: FactorContext) -> FactorFrame:
+    values: dict[str, float] = {}
+    counters = _counters(ctx, {"missing": 0})
+    for code in ctx.codes:
+        row = _evidence_row(ctx, code)
+        if row is None:
+            counters["missing"] += 1
+            continue
+        stamp = _shanghai_epoch_ms(row.get("created_at"))
+        if stamp is None:
+            counters["missing"] += 1
+            continue
+        values[code] = float(stamp)
+    expected_empty = (not values and len(ctx.codes) > 0
+                      and counters["missing"] == len(ctx.codes))
+    return _frame(ctx, values, counters, expected_empty=expected_empty)
+
+
 _SPEC_FIELDS = SpecDefaults(
     frequency="1d",
     source=SOURCE,
@@ -485,6 +574,25 @@ SPECS: tuple[FactorSpec, ...] = (
         direction="higher_better", unit="ratio",
         params=_params(),
         description="tail_matched_acceleration；front_rate≤0 不写行",
+        **_SPEC_FIELDS,
+    ),
+    # ── 2 个原始证据因子（ASTRA-F01 KR1；default_enabled=False）──
+    FactorSpec(
+        name="auction_evidence_level", label="竞价证据等级",
+        compute=compute_evidence_level,
+        impl_key=f"{IMPL_PREFIX}.evidence_level.v1",
+        direction="higher_better", unit="score",
+        params=_params(mapping=LEVEL_MAPPING),
+        description="强3/中2/弱1；要求 v2/无 error/unverified False/非明细缺失/ok/日期==T",
+        **_SPEC_FIELDS,
+    ),
+    FactorSpec(
+        name="auction_evidence_written_at_ms", label="竞价证据写入时刻",
+        compute=compute_evidence_written_at_ms,
+        impl_key=f"{IMPL_PREFIX}.evidence_written_at_ms.v1",
+        direction="neutral", unit="ms",
+        params=_params(),
+        description="每行 created_at 按上海时区解析的 epoch 毫秒；同门槛，无效→无行",
         **_SPEC_FIELDS,
     ),
 )

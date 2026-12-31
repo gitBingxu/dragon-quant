@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
-  AccountBenchmarkPoint,
   AccountSnapshot,
   AccountTrade,
+  BenchmarkAnalysis,
+  SameStartBenchmark,
 } from "../../api/account";
 import { EmptyState } from "../../components/EmptyState";
 import { HintIcon } from "../../components/HintIcon";
 import { Section } from "../../components/Section";
 import { Badge } from "../../components/Badge";
 import { fmtMoney, fmtNum, fmtPct, pnlClass } from "../../lib/format";
-import { buildSameStartBenchmark } from "../../lib/accountCompute";
 import { EquityChart } from "./EquityChart";
 import { EquityDataTable } from "./EquityDataTable";
 import { BENCH_COLOR, BENCH_DASH, segmentColor } from "./equityTheme";
@@ -21,14 +21,27 @@ function fmtSignedPoints(value: number | null): string {
 
 export function EquityCurve({
   data,
-  benchmark,
+  sameStart,
+  sameStartDisplay = [],
+  benchmarkMeta = null,
   trades = [],
   benchmarkLoading = false,
+  benchmarkSource = "tdx",
+  onBenchmarkSourceChange,
 }: {
   data: AccountSnapshot[];
-  benchmark: AccountBenchmarkPoint[];
+  sameStart: SameStartBenchmark;
+  benchmarkMeta?: BenchmarkAnalysis | null;
+  sameStartDisplay?: Array<{
+    trade_date: string;
+    sameStartAccountPct: number | null;
+    benchmarkCumulativeReturn: number | null;
+    relativePct: number | null;
+  }>;
   trades?: AccountTrade[];
   benchmarkLoading?: boolean;
+  benchmarkSource?: "local" | "tdx";
+  onBenchmarkSourceChange?: (source: "local" | "tdx") => void;
 }) {
   const [showTable, setShowTable] = useState(false);
   const [showBenchmark, setShowBenchmark] = useState(true);
@@ -46,32 +59,43 @@ export function EquityCurve({
     () => (selectedDate ? trades.filter((row) => row.trade_date === selectedDate) : []),
     [trades, selectedDate]
   );
-  const sameStart = useMemo(
-    () => buildSameStartBenchmark(data, benchmark),
-    [data, benchmark]
-  );
-  const benchmarkReady = sameStart.available && sameStart.points.length > 0;
+  const sameStartResolved: SameStartBenchmark =
+    sameStart ?? {
+      available: false,
+      reason: "missing_data",
+      firstDate: null,
+      lastDate: null,
+      firstEquity: null,
+      firstClose: null,
+      lastClose: null,
+      points: [],
+      forwardFillSuspected: false,
+      disclosure: "",
+    };
+  const benchmarkReady =
+    sameStartResolved.available && sameStartResolved.points.length > 0;
   const benchByDate = useMemo(
     () =>
       new Map(
-        (benchmarkReady ? sameStart.points : []).map((point) => [
+        (benchmarkReady ? sameStartResolved.points : []).map((point) => [
           point.trade_date,
           point,
         ])
       ),
-    [benchmarkReady, sameStart.points]
+    [benchmarkReady, sameStartResolved.points]
   );
-  const firstEquity = data[0]?.total_equity ?? null;
+  const displayByDate = useMemo(
+    () =>
+      new Map(
+        sameStartDisplay.map((row) => [row.trade_date, row])
+      ),
+    [sameStartDisplay]
+  );
   const selectedBench = selected ? benchByDate.get(selected.trade_date) ?? null : null;
-  const selectedSameStartPct =
-    selected && firstEquity != null && firstEquity > 0 && selected.total_equity != null
-      ? (selected.total_equity / firstEquity - 1) * 100
-      : null;
-  const selectedRelativePct =
-    selectedSameStartPct != null && selectedBench?.cumulative_return != null
-      ? selectedSameStartPct - selectedBench.cumulative_return
-      : null;
-  const disclosure = `${sameStart.disclosure} 账户主线按原批次累计收益着色（正收益红色、负收益绿色、零收益灰色）；基准为灰色虚线，回撤为下方独立面积图。`;
+  const selectedDisplay = selected ? displayByDate.get(selected.trade_date) ?? null : null;
+  const selectedSameStartPct = selectedDisplay?.sameStartAccountPct ?? null;
+  const selectedRelativePct = selectedDisplay?.relativePct ?? null;
+  const disclosure = `${sameStartResolved.disclosure} 账户主线按原批次累计收益着色（正收益红色、负收益绿色、零收益灰色）；基准为灰色虚线，回撤为下方独立面积图。`;
 
   return (
     <Section
@@ -86,29 +110,59 @@ export function EquityCurve({
       descriptionClassName="hidden sm:block"
       right={
         <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="seg" role="group" aria-label="基准数据来源">
+            <button
+              type="button"
+              className="seg-item"
+              aria-label="本地只读基准"
+              title="本地只读基准（不触网）"
+              data-active={benchmarkSource === "local"}
+              aria-pressed={benchmarkSource === "local"}
+              onClick={() => onBenchmarkSourceChange?.("local")}
+            >
+              <span className="hidden sm:inline">本地只读</span>
+              <span className="sm:hidden">本地</span>
+            </button>
+            <button
+              type="button"
+              className="seg-item"
+              aria-label="显式 TDX 基准"
+              title="显式 TDX 基准（联网读取不复权指数真实收盘）"
+              data-active={benchmarkSource === "tdx"}
+              aria-pressed={benchmarkSource === "tdx"}
+              onClick={() => onBenchmarkSourceChange?.("tdx")}
+            >
+              <span className="hidden sm:inline">显式 TDX 基准</span>
+              <span className="sm:hidden">TDX</span>
+            </button>
+          </div>
           <div className="seg" role="group" aria-label="图表基准显示">
             <button
               type="button"
               className="seg-item"
+              aria-label="同起点基准"
               data-active={showBenchmark}
               aria-pressed={showBenchmark}
               onClick={() => setShowBenchmark(true)}
             >
-              同起点基准
+              <span className="hidden sm:inline">同起点基准</span>
+              <span className="sm:hidden">同起点</span>
             </button>
             <button
               type="button"
               className="seg-item"
+              aria-label="仅账户权益"
               data-active={!showBenchmark}
               aria-pressed={!showBenchmark}
               onClick={() => setShowBenchmark(false)}
             >
-              仅账户权益
+              <span className="hidden sm:inline">仅账户权益</span>
+              <span className="sm:hidden">仅权益</span>
             </button>
           </div>
           <button
             type="button"
-            className="btn btn-subtle btn-sm"
+            className="btn btn-subtle btn-sm hidden sm:inline-flex"
             onClick={() => setShowTable((prev) => !prev)}
           >
             {showTable ? "隐藏数据表" : "数据表"}
@@ -134,7 +188,13 @@ export function EquityCurve({
               <span role="status">正在读取上证基准…</span>
             ) : !benchmarkReady ? (
               <span className="text-caption text-warning">
-                基准缺日可能沿用前一有效收盘；{sameStart.disclosure}
+                基准来源：
+                {benchmarkMeta?.source === "tdx" ? "显式 TDX" : "本地只读"}；
+                {benchmarkMeta?.available
+                  ? "指数缺日不向前填充，首末缺失时不输出差值。"
+                  : benchmarkMeta?.detail ||
+                    benchmarkMeta?.reason ||
+                    "基准数据不足，不展示差额。"}
               </span>
             ) : null}
             {last ? (
@@ -151,7 +211,7 @@ export function EquityCurve({
           </div>
           <EquityChart
             data={data}
-            benchmark={showBenchmark && benchmarkReady ? sameStart.points : []}
+            benchmark={showBenchmark && benchmarkReady ? sameStartResolved.points : []}
             onSelectDate={setSelectedDate}
           />
           <div
@@ -244,7 +304,8 @@ export function EquityCurve({
       {showTable ? (
         <EquityDataTable
           data={data}
-          benchmark={benchmarkReady ? sameStart.points : []}
+          benchmark={benchmarkReady ? sameStartResolved.points : []}
+          sameStartDisplay={sameStartDisplay}
         />
       ) : null}
     </Section>

@@ -1,8 +1,10 @@
 """assets.db schema 常量（唯一 DDL 事实源）。
 
-- ``BASE_SCHEMA``：15 张表的 ``CREATE TABLE IF NOT EXISTS`` 与索引；
-- ``TABLE_NAMES``：assets.db 物理表全集（4 张 prep/auction 资产 + dragons 镜像 +
+- ``BASE_SCHEMA``：15 张可同步资产表的 ``CREATE TABLE IF NOT EXISTS`` 与索引；
+- ``COORDINATION_SCHEMA``：本地协调表 ``auction_runs`` DDL（仅写路径惰性建表）；
+- ``TABLE_NAMES``：assets.db 可同步资产表全集（4 张 prep/auction 资产 + dragons 镜像 +
   5 张 ``factor_*`` + 5 张 ``fin_*``）；
+- ``COORDINATION_TABLES``：仅本地运行协调、**不进入云端同步**的表（``auction_runs``）；
 - ``_REQUIRED_COLUMNS`` / ``_WRITE_REQUIRED_COLUMNS`` / ``_COLUMN_MIGRATIONS``：
   wrong-DB 识别与表驱动列迁移。
 
@@ -29,6 +31,9 @@ TABLE_NAMES = (
     "fin_field_calibrations",
     "fin_xdxr_records",
 )
+
+#: 仅本机运行协调表：不进入 assets_sync 的任何 unit spec（避免同步运行态）。
+COORDINATION_TABLES = ("auction_runs",)
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS prep_assets (
@@ -262,6 +267,57 @@ CREATE TABLE IF NOT EXISTS fin_xdxr_records (
 );
 """
 
+#: 本地运行协调表 DDL：只在写路径（migrate=True）惰性建表；旧库只读查询/快照命中
+#: 不触发任何 DDL 或锁文件副作用，也不进入云端同步。
+COORDINATION_SCHEMA = """
+-- ─── 本地竞价批次证据（运行协调；不进入云端同步）──────────────────────────
+-- 约束：同一 (trade_date, source) 只保留一个有效批次；新批次开始/重算/失败/
+-- 强刷/云端恢复都会使旧证据失效。快照整日替换与最终批次状态同一短事务提交。
+CREATE TABLE IF NOT EXISTS auction_runs (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id              TEXT NOT NULL UNIQUE,
+    trade_date            TEXT NOT NULL,
+    source                TEXT NOT NULL DEFAULT 'v2',
+    mode                  TEXT NOT NULL DEFAULT 'collect',
+    request_key           TEXT NOT NULL,
+    request_json          TEXT NOT NULL DEFAULT '{}',
+    input_digest          TEXT NOT NULL DEFAULT '',
+    status                TEXT NOT NULL DEFAULT 'running',
+    candidate_codes_json  TEXT NOT NULL DEFAULT '[]',
+    candidate_count       INTEGER NOT NULL DEFAULT 0,
+    saved_json            TEXT NOT NULL DEFAULT '[]',
+    saved_count           INTEGER NOT NULL DEFAULT 0,
+    empty_json            TEXT NOT NULL DEFAULT '[]',
+    empty_count           INTEGER NOT NULL DEFAULT 0,
+    failed_json           TEXT NOT NULL DEFAULT '[]',
+    failed_count          INTEGER NOT NULL DEFAULT 0,
+    quote_missing_json    TEXT NOT NULL DEFAULT '[]',
+    quote_missing_count   INTEGER NOT NULL DEFAULT 0,
+    failure_json          TEXT,
+    snapshot_saved_count  INTEGER NOT NULL DEFAULT 0,
+    snapshot_ok           INTEGER NOT NULL DEFAULT 0,
+    snapshot_digest       TEXT,
+    publish_error         TEXT,
+    empty_pool            INTEGER NOT NULL DEFAULT 0,
+    exit_code             INTEGER NOT NULL DEFAULT 0,
+    result_mode           TEXT,
+    result_payload_json   TEXT,
+    render_names_json     TEXT,
+    warnings_json         TEXT,
+    started_at            TEXT NOT NULL,
+    finished_at           TEXT,
+    invalidated_at        TEXT,
+    invalidated_reason    TEXT,
+    created_at            TEXT DEFAULT (datetime('now','localtime')),
+    updated_at            TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_auction_runs_date_status
+    ON auction_runs(trade_date, source, status);
+CREATE INDEX IF NOT EXISTS idx_auction_runs_request
+    ON auction_runs(request_key);
+
+"""
+
 # 形状探针（读路径 / wrong-DB 识别）：只校验 NOT NULL 核心列，旧库缺 quote_json 也能读。
 _REQUIRED_COLUMNS = {
     "prep_assets": ("trade_date", "asset_type", "payload_json"),
@@ -292,6 +348,10 @@ _REQUIRED_COLUMNS = {
 _WRITE_REQUIRED_COLUMNS = {
     **_REQUIRED_COLUMNS,
     "auction_assets": ("trade_date", "code", "items_json", "quote_json"),
+    "auction_runs": (
+        "batch_id", "trade_date", "source", "request_key", "status",
+        "started_at",
+    ),
 }
 
 # 表驱动列迁移：新增可空列 = 注册一行；只在写路径执行。

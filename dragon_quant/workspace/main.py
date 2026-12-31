@@ -397,13 +397,55 @@ def freeze_strategy(selection: StrategySelection) -> dict:
                               or rel.endswith("/strategy.json")),
             factors=sorted(rel for rel in frozen_files
                            if rel.startswith("factors/")))
-        required, versions = _freeze_factor_versions(frozen_config,
-                                                     selection.descriptor)
+        required, evidence, versions = _freeze_factor_versions(
+            frozen_config, selection.descriptor)
         ref["required_factors"] = list(required)
+        ref["evidence_factors"] = list(evidence)
         ref["factor_versions"] = dict(versions)
         return ref
     return snapshots.builtin_ref(strategy_id=selection.strategy_id,
                                  params=selection.parameters)
+
+
+def existing_frozen_ref(selection: StrategySelection) -> dict:
+    """只读获取已发布的冻结策略引用（不写快照/workspace；缺失明确报错）。"""
+    if selection.descriptor.source != "user":
+        return snapshots.builtin_ref(strategy_id=selection.strategy_id,
+                                     params=selection.parameters)
+    config = selection.workspace
+    if config is None:
+        raise WorkspaceError("用户策略缺少 workspace，无法读取冻结快照")
+    files = snapshots.collect_snapshot_files(config, selection.descriptor)
+    snapshot_id = snapshots.compute_snapshot_id(files, selection.parameters)
+    target = snapshots.snapshot_dir(config, snapshot_id)
+    if not target.is_dir():
+        raise WorkspaceError(
+            f"只读模式未找到匹配的冻结快照 {snapshot_id}；"
+            "请先执行一次非只读运行以发布快照，或在 live 模式使用已冻结策略")
+    verified = snapshots.verify_snapshot(config, snapshot_id)
+    if not verified["ok"]:
+        raise WorkspaceError(
+            f"冻结快照 {snapshot_id} 校验失败（缺失/哈希不一致），拒绝只读执行")
+    manifest = verified["manifest"]
+    ok, reason = snapshots.snapshot_compatible(manifest)
+    if not ok:
+        raise WorkspaceError(reason)
+    ref = snapshots._manifest_ref(manifest)
+    ref["workspace"] = str(Path(config.root).resolve())
+    frozen_files = ref.get("files") or {}
+    frozen_config = WorkspaceConfig(
+        root=snapshots.snapshot_dir(config, snapshot_id),
+        workspace_id=config.workspace_id, revision=1,
+        strategies=sorted(rel for rel in frozen_files
+                          if rel == "strategy.json"
+                          or rel.endswith("/strategy.json")),
+        factors=sorted(rel for rel in frozen_files if rel.startswith("factors/")))
+    required, evidence, versions = _freeze_factor_versions(
+        frozen_config, selection.descriptor)
+    ref["required_factors"] = list(required)
+    ref["evidence_factors"] = list(evidence)
+    ref["factor_versions"] = dict(versions)
+    return ref
 
 
 def _freeze_factor_versions(config: WorkspaceConfig, descriptor: StrategyDescriptor):
@@ -412,9 +454,10 @@ def _freeze_factor_versions(config: WorkspaceConfig, descriptor: StrategyDescrip
     用户因子清单/版本来自 AST 元数据 + 源码/helpers 哈希；内建因子版本来自注册表。
     这样 Web/CLI 父进程在冻结阶段也不会 import 用户因子模块。
     """
-    declared = list(descriptor.required_factors or ())
-    if not declared:
-        return [], {}
+    with_required = list(descriptor.required_factors or ())
+    with_evidence = list(descriptor.evidence_factors or ())
+    if not with_required and not with_evidence:
+        return [], [], {}
     from dragon_quant.infra.factor.registry import FACTOR_SPECS, compute_version
     from dragon_quant.workspace.factors import (
         metadata_only_specs, short_workspace_id,
@@ -424,20 +467,34 @@ def _freeze_factor_versions(config: WorkspaceConfig, descriptor: StrategyDescrip
     builtin = {spec.name: spec for spec in FACTOR_SPECS}
     short = short_workspace_id(config.workspace_id)
     required: list[str] = []
+    evidence: list[str] = []
+    seen_required: set[str] = set()
     versions: dict[str, str] = {}
-    for name in declared:
+
+    def _resolve(name: str, channel: str) -> tuple[str, str]:
         if name in metadata:
-            required.append(name)
-            versions[name] = metadata[name]["version"]
-        elif f"ws_{short}.{name}" in metadata:
+            return name, metadata[name]["version"]
+        if f"ws_{short}.{name}" in metadata:
             mapped = f"ws_{short}.{name}"
+            return mapped, metadata[mapped]["version"]
+        if name in builtin:
+            return name, compute_version(builtin[name])
+        raise WorkspaceError(
+            f"策略 {descriptor.id} 声明的因子 {name!r} 未注册"
+            f"（用户因子需以字面量 SPECS 声明；已尝试 ws_{short}.{name}）")
+
+    for name in with_required:
+        mapped, version = _resolve(name, "required")
+        if mapped not in seen_required:
+            seen_required.add(mapped)
             required.append(mapped)
-            versions[mapped] = metadata[mapped]["version"]
-        elif name in builtin:
-            required.append(name)
-            versions[name] = compute_version(builtin[name])
-        else:
-            raise WorkspaceError(
-                f"策略 {descriptor.id} 声明的必要因子 {name!r} 未注册"
-                f"（用户因子需以字面量 SPECS 声明；已尝试 ws_{short}.{name}）")
-    return required, versions
+        versions[mapped] = version
+    for name in with_evidence:
+        mapped, version = _resolve(name, "evidence")
+        if mapped in seen_required or mapped in evidence:
+            # 重名去重且 required 优先；版本已记录。
+            versions.setdefault(mapped, version)
+            continue
+        evidence.append(mapped)
+        versions[mapped] = version
+    return required, evidence, versions

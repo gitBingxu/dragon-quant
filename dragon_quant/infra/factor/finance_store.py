@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 from typing import Iterable, Optional
 
@@ -32,6 +34,53 @@ FIN_TABLES = (
     "fin_field_calibrations",
     "fin_xdxr_records",
 )
+
+
+def _fin_locks(keys, db_path=None):
+    from dragon_quant.infra.storage.resource_locks import multiple_resource_locks
+
+    specs = [("factor", str(key), False)
+             for key in sorted(set(keys)) if key]
+    return multiple_resource_locks(
+        specs, root=assets_db._assets_resource_root(db_path))
+
+
+def _fin_write_guard(keys_fn):
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+                arguments = bound.arguments
+                db_path = arguments.get("db_path")
+            except (TypeError, ValueError):
+                arguments = kwargs
+                db_path = kwargs.get("db_path")
+            with _fin_locks(keys_fn(arguments), db_path):
+                return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def _observed_key(arguments):
+    value = arguments.get("trade_date")
+    return [f"fin:{value}"] if value else []
+
+
+def _report_period_key(arguments):
+    value = arguments.get("report_period")
+    return [f"fin:fin-{value}"] if value else []
+
+
+def _report_file_keys(arguments):
+    value = arguments.get("report_period")
+    if not value:
+        return []
+    return [f"fin:fin-{value}", f"fin:finraw-{value}"]
+
+
+def _static_fin_key(_arguments):
+    return ["fin:static-fin"]
 
 
 def _loads(text, default):
@@ -60,6 +109,7 @@ def _placeholders(count: int) -> str:
 # ─── 日度观测 ──────────────────────────────────────────────────────────────
 
 
+@_fin_write_guard(_observed_key)
 def upsert_observed_snapshots(trade_date: str, rows: Iterable[dict], *, db_path=None) -> int:
     """按 ``(trade_date, code)`` UPSERT 观测快照，返回处理行数。
 
@@ -261,6 +311,7 @@ def list_observed_for_code(code: str, *, db_path=None) -> list[dict]:
 # ─── 期文件元数据 ──────────────────────────────────────────────────────────
 
 
+@_fin_write_guard(_report_file_keys)
 def upsert_report_file(report_period: str, *, filename: str, md5: str,
                        filesize: Optional[int], first_seen_at: str, status: str,
                        records_count: int = 0, raw_blob: Optional[bytes] = None,
@@ -374,6 +425,7 @@ def latest_vintage_values(report_period: str, *, db_path=None) -> dict[str, dict
     return result
 
 
+@_fin_write_guard(_report_period_key)
 def insert_report_vintage(report_period: str, records: Iterable[dict], *,
                           file_md5: str, layout_key: str,
                           present_codes: Optional[Iterable[str]] = None,
@@ -600,6 +652,7 @@ def list_records_for_code(code: str, *, db_path=None) -> list[dict]:
 # ─── 字段校准 / 除权除息 ────────────────────────────────────────────────────
 
 
+@_fin_write_guard(_static_fin_key)
 def upsert_field_calibration(layout_key: str, payload: dict, *, db_path=None) -> None:
     with assets_db._lock:
         conn = _open_write(db_path)
@@ -675,28 +728,31 @@ def insert_xdxr_records(rows: Iterable[dict], *, db_path=None) -> int:
     if not payload:
         return 0
     written = 0
-    with assets_db._lock:
-        conn = _open_write(db_path)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            for row in payload:
-                cur = conn.execute(
-                    "INSERT INTO fin_xdxr_records(code, ex_date, category, payload_json) "
-                    "VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(code, ex_date, category) DO UPDATE SET "
-                    "payload_json=excluded.payload_json",
-                    (str(row["code"]), row["ex_date"], int(row["category"]),
-                     assets_db._dumps(row.get("payload") or {})),
-                )
-                if cur.rowcount > 0:
-                    written += 1
-            conn.commit()
-            return written
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    keys = sorted({f"fin:{row['ex_date']}" for row in payload
+                   if isinstance(row, dict) and row.get("ex_date")})
+    with _fin_locks(keys, db_path):
+        with assets_db._lock:
+            conn = _open_write(db_path)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for row in payload:
+                    cur = conn.execute(
+                        "INSERT INTO fin_xdxr_records(code, ex_date, category, payload_json) "
+                        "VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(code, ex_date, category) DO UPDATE SET "
+                        "payload_json=excluded.payload_json",
+                        (str(row["code"]), row["ex_date"], int(row["category"]),
+                         assets_db._dumps(row.get("payload") or {})),
+                    )
+                    if cur.rowcount > 0:
+                        written += 1
+                conn.commit()
+                return written
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
 
 # ─── 状态 ──────────────────────────────────────────────────────────────────

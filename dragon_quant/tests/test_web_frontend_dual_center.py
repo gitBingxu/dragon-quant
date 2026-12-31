@@ -107,7 +107,8 @@ def test_selection_center_diagnostics_and_strict_final_list():
         "fetchScanQuality",
         "qualityError",
         "onHorizonChange",
-        "computeSelectionTrend",
+        "resp.analysis?.trends",
+        "setTrends(",
         "filterByTrendPeriod",
         "查看同期回测",
         "overlappingRuns",
@@ -160,6 +161,9 @@ def test_selection_center_diagnostics_and_strict_final_list():
         assert token in caliber, f"caliber.ts 缺少 {token!r}"
     api = _read(SRC / "api" / "research.ts")
     assert "by_horizon" in api and "read_errors" in api
+    assert "horizon_views" in api
+    assert "computeHorizonView" not in panel
+    assert "computeSelectionTrend" not in page
 
 
 def test_account_center_four_views_deep_links_and_drilldown():
@@ -185,9 +189,18 @@ def test_account_center_four_views_deep_links_and_drilldown():
         "最大回撤",
         "年化夏普",
         "相对上证收益差",
-        "computeBenchmarkComparison",
-        "computeDrawdownEpisode",
-        "computeMonthlyReturns",
+        "fetchAccountAnalysis",
+        "sameStartDisplay",
+        "analysis?.monthlyReturns",
+        "analysis?.drawdownEpisode",
+        "activeBenchmark?.comparison",
+        "analysis?.contribution?.highlights",
+        "groupDrilldowns",
+        "benchmarkSource",
+        "parseBenchmarkSource",
+        "tdxBenchmark",
+        "data_version",
+        "analysisUnavailable",
         "筛选来源",
         "返回表现概览图表",
         "查看同期扫描表现",
@@ -221,15 +234,21 @@ def test_account_center_four_views_deep_links_and_drilldown():
         "条件未确认或不同，仅并列展示",
         "参数差异键",
         "历史对比不能证明参数变化造成收益变化",
-        "Promise.allSettled",
-        "fetchAccountSummary",
-        "fetchAccountSnapshots",
+        "fetchAccountAnalysis",
+        "compareRunId",
+        "includeRaw: false",
+        "comparison.current",
+        "comparison.other",
     ):
         assert token in compare, f"RunComparePanel 缺少 {token!r}"
+    assert "compareAccountRuns" not in compare
+    assert "computeSelectionTrend" not in page
+    assert "buildSameStartBenchmark" not in equity
+    assert "buildPositionGroups" not in diagnosis
     for token in (
         "同起点基准",
         "仅账户权益",
-        "基准缺日可能沿用前一有效收盘",
+        "指数缺日不向前填充",
         "点击锁定",
         "Escape",
         "当日交易",
@@ -377,6 +396,10 @@ def test_dual_center_fixture_uses_real_backend_contract():
     for key in ('"snapshot_id"', '"params_hash"', '"toolkit_version"'):
         assert key in text
     assert '"strategy_version":' not in text
+    # Web 基准来源默认 TDX / 显式 local 深链、慢基准与版本校验回归。
+    for token in ("benchmark_source=local", "mismatch_data_version_once",
+                  "tdx_history_calls", "include_raw"):
+        assert token in text, f"UI 脚本缺少 {token!r}"
     # 缺否决样本与 3 日整体不足但 1 日有效分场景覆盖。
     assert "sparse_quality" in text
     assert "no_rejected_quality" in text

@@ -142,6 +142,14 @@ def get_day_values(trade_date: str, *, names: Optional[Iterable[str]] = None,
     }
 
 
+def get_day_rows(trade_date: str, *, names: Optional[Iterable[str]] = None,
+                 versions: Optional[dict] = None, codes: Optional[Iterable[str]] = None,
+                 db_path=None) -> list[dict]:
+    """按冻结版本读取某日因子行（含 source_meta_json）。"""
+    return _sql.get_day_rows(
+        trade_date, names=names, versions=versions, codes=codes, db_path=db_path)
+
+
 def get_series(name: str, codes: Optional[Iterable[str]], date_from: str, date_to: str, *,
                version: Optional[str] = None, db_path=None) -> dict:
     """单因子区间时序；返回结构与 ``get_day_values`` 同族（带 resolved_versions）。

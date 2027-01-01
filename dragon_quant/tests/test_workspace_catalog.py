@@ -89,6 +89,119 @@ def test_workspace_id_mismatch_rejected(tmp_path):
         config.load_workspace(root)
 
 
+def _set_account_defaults(root, raw, *, include=True):
+    descriptor = root / "strategies" / "example_momentum" / "strategy.json"
+    data = json.loads(descriptor.read_text(encoding="utf-8"))
+    if include:
+        data["account_defaults"] = raw
+    else:
+        data.pop("account_defaults", None)
+    descriptor.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def test_account_defaults_valid_empty_and_serialization_shape(tmp_path):
+    root = _init(tmp_path)
+    descriptor_rel = "strategies/example_momentum/strategy.json"
+    desc = catalog.load_user_descriptor(root, descriptor_rel)
+    assert desc.valid is True
+    assert desc.account_defaults == {}
+    assert "account_defaults" not in desc.to_dict()
+    for item in main.list_strategies(str(root))["strategies"]:
+        assert "account_defaults" not in item
+
+    # 新增字段位于 dataclass 尾端：旧 12 字段位置构造仍兼容。
+    legacy = catalog.StrategyDescriptor(
+        "user:legacy", "legacy", "user", 1, "", "create_strategy",
+        {}, [], [], [], None, [])
+    assert legacy.account_defaults == {}
+
+    _set_account_defaults(root, {})
+    empty = catalog.load_user_descriptor(root, descriptor_rel)
+    assert empty.valid is True and empty.account_defaults == {}
+    assert "account_defaults" not in empty.to_dict()
+
+    _set_account_defaults(root, {"max_daily_buys": 2})
+    opt_in = catalog.load_user_descriptor(root, descriptor_rel)
+    assert opt_in.valid is True
+    assert opt_in.account_defaults == {"max_daily_buys": 2}
+    assert opt_in.to_dict()["account_defaults"] == {"max_daily_buys": 2}
+    listed = next(item for item in main.list_strategies(str(root))["strategies"]
+                  if item["id"] == "user:example_momentum")
+    assert listed["account_defaults"] == {"max_daily_buys": 2}
+    builtin = catalog.builtin_descriptor()
+    assert builtin.account_defaults == {}
+    assert "account_defaults" not in builtin.to_dict()
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, "account_defaults 必须是对象"),
+    ([], "account_defaults 必须是对象"),
+    ("2", "account_defaults 必须是对象"),
+    (2, "account_defaults 必须是对象"),
+    (True, "account_defaults 必须是对象"),
+    ({"max_daily_buys": True}, "account_defaults.max_daily_buys 必须是正整数"),
+    ({"max_daily_buys": False}, "account_defaults.max_daily_buys 必须是正整数"),
+    ({"max_daily_buys": None}, "account_defaults.max_daily_buys 必须是正整数"),
+    ({"max_daily_buys": 2.0}, "account_defaults.max_daily_buys 必须是正整数"),
+    ({"max_daily_buys": "2"}, "account_defaults.max_daily_buys 必须是正整数"),
+    ({"max_daily_buys": 0}, "account_defaults.max_daily_buys 必须是正整数"),
+    ({"max_daily_buys": -1}, "account_defaults.max_daily_buys 必须是正整数"),
+])
+def test_account_defaults_invalid_values_fail_catalog_entries(tmp_path, raw, expected):
+    root = _init(tmp_path)
+    (root / "strategies" / "example_momentum" / "strategy.py").write_text(
+        "raise RuntimeError('must not import')\n", encoding="utf-8")
+    _set_account_defaults(root, raw)
+
+    descriptor = catalog.load_user_descriptor(
+        root, "strategies/example_momentum/strategy.json")
+    assert descriptor.valid is False
+    assert any(expected in err for err in descriptor.errors)
+    item = next(x for x in main.list_strategies(str(root))["strategies"]
+                if x["id"] == "user:example_momentum")
+    assert item["valid"] is False
+    assert any(expected in err for err in item["errors"])
+    checked = main.check_workspace(str(root))
+    assert checked["ok"] is False
+    assert any(expected in err for err in checked["errors"])
+    with pytest.raises(config.WorkspaceError) as exc:
+        main.resolve_selection(str(root), "user:example_momentum")
+    assert expected in str(exc.value)
+
+
+def test_account_defaults_unknown_keys_are_rejected_with_supported_key(tmp_path):
+    root = _init(tmp_path)
+    _set_account_defaults(root, {"max_buys": 2, "extra": 3})
+    descriptor = catalog.load_user_descriptor(
+        root, "strategies/example_momentum/strategy.json")
+    text = "\n".join(descriptor.errors)
+    assert "未知键" in text
+    assert "extra" in text and "max_buys" in text
+    assert "max_daily_buys" in text
+    with pytest.raises(config.WorkspaceError):
+        main.resolve_selection(str(root), "user:example_momentum")
+
+
+def test_account_defaults_import_creates_no_storage(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["DQ_DATA_DIR"] = str(tmp_path / "dq-data")
+    env["DQ_WORKSPACE"] = str(tmp_path / "ws")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-B", "-c",
+         "import dragon_quant.workspace.account_defaults; "
+         "import dragon_quant.workspace.catalog"],
+        cwd=str(repo), env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "dq-data").exists()
+
+
 def _add_descriptor(root, slug, parameters):
     strategy_dir = root / "strategies" / slug
     strategy_dir.mkdir()

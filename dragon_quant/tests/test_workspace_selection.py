@@ -60,6 +60,35 @@ def test_uninitialized_explicit_workspace_errors(tmp_path):
         main.resolve_selection(str(tmp_path / "missing"), None)
 
 
+def test_account_defaults_separate_from_selection_parameters_and_serialized_when_present(tmp_path):
+    import json
+
+    root = _init(tmp_path)
+    plain = main.resolve_selection(str(root), "user:example_momentum")
+    plain_payload = plain.to_dict()
+    assert set(plain_payload) == {
+        "strategy_id", "source", "label", "workspace", "workspace_id",
+        "parameters"}
+    descriptor_path = (root / "strategies" / "example_momentum"
+                       / "strategy.json")
+    data = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    data["parameters"]["max_daily_buys"] = {
+        "type": "int", "default": 1, "label": "同名普通参数"}
+    data["account_defaults"] = {"max_daily_buys": 2}
+    descriptor_path.write_text(json.dumps(data, ensure_ascii=False),
+                               encoding="utf-8")
+
+    selection = main.resolve_selection(
+        str(root), "user:example_momentum",
+        explicit_parameters={"max_daily_buys": 1})
+    payload = selection.to_dict()
+    assert selection.parameters["max_daily_buys"] == 1
+    assert payload["parameters"]["max_daily_buys"] == 1
+    assert payload["account_defaults"] == {"max_daily_buys": 2}
+    builtin = main.resolve_selection(str(root), config.BUILTIN_STRATEGY_ID)
+    assert "account_defaults" not in builtin.to_dict()
+
+
 def test_builtin_selection_without_workspace(monkeypatch):
     # 该用例显式隔离本机登记，避免同 session 其他 init 的影响。
     monkeypatch.setattr(config, "read_active_workspace", lambda: None)

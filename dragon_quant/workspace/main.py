@@ -10,11 +10,13 @@ from pathlib import Path
 from typing import Optional
 
 from dragon_quant.workspace import snapshots
+from dragon_quant.workspace.account_defaults import account_defaults_of
 from dragon_quant.workspace.catalog import (
     StrategyDescriptor,
     builtin_descriptors,
     find_descriptor,
     list_descriptors,
+    load_user_descriptor,
 )
 from dragon_quant.workspace.config import (
     BUILTIN_STRATEGY_ID,
@@ -90,7 +92,7 @@ class StrategySelection:
         return self.workspace.root if self.workspace else None
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "strategy_id": self.strategy_id,
             "source": self.source,
             "label": self.descriptor.label,
@@ -98,6 +100,10 @@ class StrategySelection:
             "workspace_id": self.workspace.workspace_id if self.workspace else None,
             "parameters": dict(self.parameters),
         }
+        account_defaults = account_defaults_of(self)
+        if account_defaults:
+            payload["account_defaults"] = account_defaults
+        return payload
 
 
 def _copy_resource(name: str, dest: Path) -> None:
@@ -373,6 +379,29 @@ def current_selection(path: Optional[str] = None) -> dict:
     }
 
 
+def _verify_frozen_account_defaults(snapshot_root: Path, ref: dict,
+                                    selection: StrategySelection) -> None:
+    """核对本次选择与冻结快照 descriptor 的 ``account_defaults`` 一致。
+
+    避免读取同一 ``strategy.json`` 两次（选择时 / 冻结复制时）之间被修改，
+    导致实际账户日上限与冻结描述符不一致。
+    """
+    files = ref.get("files") or {}
+    descriptor_rel = next(
+        (rel for rel in files
+         if rel == "strategy.json" or rel.endswith("/strategy.json")), None)
+    if descriptor_rel is None:
+        raise WorkspaceError("冻结快照缺少 strategy.json")
+    frozen_descriptor = load_user_descriptor(snapshot_root, descriptor_rel)
+    if not frozen_descriptor.valid:
+        raise WorkspaceError(
+            "冻结快照 descriptor 非法：" + "；".join(frozen_descriptor.errors))
+    if frozen_descriptor.account_defaults != account_defaults_of(selection):
+        raise WorkspaceError(
+            "策略 account_defaults 与冻结快照 descriptor 不一致"
+            "（策略文件在冻结期间发生变化），拒绝执行")
+
+
 def freeze_strategy(selection: StrategySelection) -> dict:
     """冻结策略身份为 ``strategy_ref``（用户策略发布快照；内建用工具指纹）。
 
@@ -397,6 +426,7 @@ def freeze_strategy(selection: StrategySelection) -> dict:
                               or rel.endswith("/strategy.json")),
             factors=sorted(rel for rel in frozen_files
                            if rel.startswith("factors/")))
+        _verify_frozen_account_defaults(frozen_config.root, ref, selection)
         required, evidence, versions = _freeze_factor_versions(
             frozen_config, selection.descriptor)
         ref["required_factors"] = list(required)
@@ -440,6 +470,7 @@ def existing_frozen_ref(selection: StrategySelection) -> dict:
                           if rel == "strategy.json"
                           or rel.endswith("/strategy.json")),
         factors=sorted(rel for rel in frozen_files if rel.startswith("factors/")))
+    _verify_frozen_account_defaults(frozen_config.root, ref, selection)
     required, evidence, versions = _freeze_factor_versions(
         frozen_config, selection.descriptor)
     ref["required_factors"] = list(required)

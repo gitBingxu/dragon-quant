@@ -7,16 +7,14 @@ from dragon_quant.review_account.data import MarketData
 from dragon_quant.review_account.models import StrategyConfig
 from dragon_quant.review_account.strategy.priority import RANKING_MODE_LABELS
 from dragon_quant.review_account.strategy.main import BUY_CHECK_STATUS_LABELS
+from dragon_quant.workspace.account_defaults import resolve_account_params
 
 
 def _make_config(source: str, strategy_params: Optional[dict],
                  selection=None) -> StrategyConfig:
-    if selection is not None and selection.descriptor.source == "builtin":
-        strategy_params = {**selection.parameters, **(strategy_params or {})}
+    resolved = resolve_account_params(strategy_params, selection)
     cfg = StrategyConfig(source=source)
-    if strategy_params is not None:
-        cfg = StrategyConfig.from_dict({**cfg.to_json_dict(), **strategy_params, "source": source})
-    return cfg
+    return StrategyConfig.from_dict({**cfg.to_json_dict(), **resolved, "source": source})
 
 
 def _strategy_runtime(selection, cfg, *, read_only=False):

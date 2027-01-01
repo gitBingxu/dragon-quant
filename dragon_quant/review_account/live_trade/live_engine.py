@@ -36,6 +36,7 @@ from dragon_quant.review_account.strategy.runtime import (
     EvidenceFactorError, StrategyRuntimeError, build_legacy_builtin_runtime,
     ref_identity,
 )
+from dragon_quant.workspace.account_defaults import resolve_account_params
 from dragon_quant.workspace.factors import _parse_available_at
 
 #: 兼容导出名：live 不再强制打开任何排序增强（与回测默认逐位一致）。
@@ -93,14 +94,11 @@ def build_live_config(source: str, strategy_params: Optional[dict],
                       selection=None) -> StrategyConfig:
     """live 配置与回测共享同一 StrategyConfig 默认值（不再强制开启排序增强）。
 
-    优先级：显式 strategy_params > builtin 选择参数 > StrategyConfig 默认。
-    显式 ``auction_ranking_enabled``/``factor_ranking_enabled`` 仍照常生效。
+    优先级：显式 strategy_params > user account_defaults / builtin 选择参数 >
+    StrategyConfig 默认。显式 ``auction_ranking_enabled``/``factor_ranking_enabled``
+    仍照常生效。
     """
-    merged = {}
-    if selection is not None and selection.descriptor.source == "builtin":
-        merged = {**selection.parameters, **(strategy_params or {})}
-    elif strategy_params:
-        merged = {**strategy_params}
+    merged = resolve_account_params(strategy_params, selection)
     cfg = StrategyConfig(source=source)
     merged = {**cfg.to_json_dict(), **merged, "source": source}
     return StrategyConfig.from_dict(merged)

@@ -31,6 +31,7 @@ my-workspace/
 | `sdk_version` | 是 | 固定 `1` |
 | `entrypoint` | 否 | 工厂符号，默认 `create_strategy` |
 | `parameters` | 否 | 参数 schema：`{name: {type, default, min, max, ...}}` |
+| `account_defaults` | 否 | 账户引擎新任务的默认层；首期仅允许对象 `{"max_daily_buys": 正整数}`（拒绝 bool/float/字符串/null/0/负数与未知键），缺失或 `{}` 兼容默认 `1`；显式 `--config`/API `strategy_params` 优先，普通 `parameters` 不映射；不传入 `create_strategy(params)`，不保证成交或收益 |
 | `required_factors` | 否 | 必要因子名列表；缺失时该候选默认不产生新开仓 |
 | `data_requirements` | 否 | 数据级别声明字符串列表（如 `1d` / `5m`）；显式 `auction_optional` 表示策略需要当日竞价证据但不作为全局排序/否决：sim-trade 会按需后台采集/核验，缺失/失败时策略跳过依赖证据的可选仓位上限，不阻断新买 |
 

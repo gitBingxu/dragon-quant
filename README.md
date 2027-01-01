@@ -97,7 +97,7 @@ npx dragon-quant-skills doctor      # 可选：检查安装状态
 
 ### 4.5 自定义策略与 Workspace
 
-用户可以用 Python 编写自己的策略与因子，在同一框架内完成回测与自动模拟交易，并保留策略版本以便复现。完整流程与最小示例见 [Workspace 指南](skills/dragon-quant/references/workspace.md)，SDK 契约见 [Strategy SDK 指南](dragon_quant/strategy_sdk/resources/README.md)。
+用户可以用 Python 编写自己的策略与因子，在同一框架内完成回测与自动模拟交易，并保留策略版本以便复现。策略可在 `strategy.json` 声明可选 `account_defaults`（首期仅 `max_daily_buys` 正整数，显式配置优先且仅影响新任务），契约见 [workspace 模块文档](docs/agent/workspace.md) 与 [Strategy SDK 指南](dragon_quant/strategy_sdk/resources/README.md)。完整流程与最小示例见 [Workspace 指南](skills/dragon-quant/references/workspace.md)。
 
 ### 4.6 龙头与账户回测（review / review-account）
 

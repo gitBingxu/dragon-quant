@@ -28,6 +28,25 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 - 内建默认：`StrategyConfig` 默认为 `strategy_name=builtin:bs_optimized`、`require_rising_ma5=True`（单一真值）；`resolve_selection` 只合并 workspace 保存覆盖项 < 本次显式参数（不再维护第二份 profile 默认）。生效 `cfg` 与冻结引用始终一致（内建冻结本次生效 cfg 的 `params`/`params_hash`）。重建旧配置/退役策略名且缺 `require_rising_ma5` 时保留旧默认 `False`。
 - 每次任务启动时解析并冻结一次；运行中切换不影响本次任务。
 
+## 账户默认参数（account_defaults）
+
+- `strategy.json` 顶层可选对象，用于为新启动的账户引擎任务提供默认账户配置；方案见 [2027-01-01-strategy-account-defaults](../solutions/2027-01-01-strategy-account-defaults.md)。
+- 首期 schema 严格：仅允许 `max_daily_buys`，值必须为严格正整数（拒绝 `true`/`false`、`null`、数字字符串、浮点如 `2.0`、`0`、负数与未知键）；`account_defaults` 缺失或 `{}` 合法且等价于未声明（沿用 `StrategyConfig.max_daily_buys` 默认 `1`）。校验在 `load_user_descriptor` 只读 JSON 完成，不导入用户 Python；错误进入 descriptor `errors`，`workspace check` / `strategy list` / `resolve_selection` 显式失败。
+- 最小示例：
+
+```json
+{
+  "id": "user:my_strategy",
+  "label": "My Strategy",
+  "sdk_version": 1,
+  "account_defaults": {"max_daily_buys": 2}
+}
+```
+
+- 它只作为账户引擎默认层，不是策略实例参数：不进入 `selection.parameters`、`strategy_ref.params` / `params_hash` / `manifest.params`，也不传给 `create_strategy(params)`。普通 `parameters` schema 默认、workspace `selected_parameters` 与 Web `strategy_parameters` 仍只作策略参数，**不映射**为账户配置；不按策略 ID 硬编码默认。
+- 优先级（`workspace/account_defaults.py::resolve_account_params` 唯一真值）：内建保持既有 `selection.parameters < 显式 strategy_params` 分支且忽略 `account_defaults`；用户策略为 `descriptor.account_defaults < 显式 strategy_params`（CLI `--config`、API `strategy_params`），显式非法值仍由 `StrategyConfig.from_dict` 报错，不被默认层掩盖；显式 `max_daily_buys: 1` 可覆盖策略默认 `2`。CLI/Web 新任务与 `review-account`、`buy` / `sell` 共享配置、`sim-trade` 新实例共用该解析。
+- `StrategyDescriptor.account_defaults` 缺省 `{}`；仅非空时在 descriptor / `StrategySelection.to_dict()` 输出，旧策略与旧冻结记录形状不变。`freeze_strategy` 冻结整个 `strategy.json`，因此新增/修改该字段会改变文件哈希并产生新 `snapshot_id`；旧快照缺字段按 `{}` 兼容，旧 `strategy_ref` 与增量续算仍按基准 run 的 `strategy_params_json` 及冻结引用执行，不读取当前 `account_defaults`。只影响新任务，运行中会话不热切换（sim-trade 修改后须停止旧实例并重新 start/run）。
+
 ## 执行接入（统一运行时）
 
 - `TradingEngine` / `SignalEngine` 通过 `review_account/strategy/runtime.py` 拿决策：

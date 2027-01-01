@@ -22,6 +22,7 @@ from dragon_quant.review_account.strategy.priority import RANKING_MODE_LABELS
 from dragon_quant.review_account.data import MarketData
 from dragon_quant.review_account.market import SHANGHAI, calendar_start
 from dragon_quant.review_account.simulator import AccountSimulator, annotate_post_exit
+from dragon_quant.workspace.account_defaults import resolve_account_params
 
 # 恢复基准持仓时的字段白名单（= Position 的全部字段）。
 _POSITION_FIELDS = frozenset(f.name for f in fields(Position))
@@ -231,10 +232,8 @@ def run_review_account(date_from: str,
         raise ValueError(retired)
     if selection is not None:
         strategy_name = selection.strategy_id
-        if selection.descriptor.source != "user":
-            # 内建（唯一）：筛选覆盖项叠加到 StrategyConfig 默认；身份同步落入列。
-            strategy_params = {**selection.parameters, **(strategy_params or {})}
-    cfg = StrategyConfig.from_dict({**(strategy_params or {}), "source": source,
+    resolved_params = resolve_account_params(strategy_params, selection)
+    cfg = StrategyConfig.from_dict({**resolved_params, "source": source,
                                     "strategy_name": strategy_name, "initial_cash": initial_cash})
     runtime, resolver, strategy_ref = _build_strategy_runtime(
         selection, cfg, use_worker=use_worker)

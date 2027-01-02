@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from dragon_quant.strategy_sdk import SDK_VERSION
+from dragon_quant.workspace.account_defaults import parse_account_defaults
 from dragon_quant.workspace.config import (
     BUILTIN_STRATEGY_ID,
     BUILTIN_STRATEGY_IDS,
@@ -44,13 +45,14 @@ class StrategyDescriptor:
     data_requirements: list[str] = field(default_factory=list)
     path: Optional[Path] = None      # 用户策略的 strategy.json 路径
     errors: list[str] = field(default_factory=list)
+    account_defaults: dict = field(default_factory=dict)
 
     @property
     def valid(self) -> bool:
         return not self.errors
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "id": self.id,
             "label": self.label,
             "source": self.source,
@@ -65,6 +67,9 @@ class StrategyDescriptor:
             "valid": self.valid,
             "errors": list(self.errors),
         }
+        if self.account_defaults:
+            payload["account_defaults"] = dict(self.account_defaults)
+        return payload
 
 
 def _builtin_payload() -> dict:
@@ -227,6 +232,8 @@ def load_user_descriptor(root: Path, descriptor_rel: str) -> StrategyDescriptor:
     errors.extend(_validate_str_list(data.get("required_factors"), "required_factors"))
     errors.extend(_validate_str_list(data.get("evidence_factors"), "evidence_factors"))
     errors.extend(_validate_str_list(data.get("data_requirements"), "data_requirements"))
+    account_defaults, account_errors = parse_account_defaults(data)
+    errors.extend(account_errors)
 
     return StrategyDescriptor(
         id=strategy_id if isinstance(strategy_id, str) else "",
@@ -241,6 +248,7 @@ def load_user_descriptor(root: Path, descriptor_rel: str) -> StrategyDescriptor:
         data_requirements=list(data.get("data_requirements") or []),
         path=descriptor_path,
         errors=errors,
+        account_defaults=account_defaults,
     )
 
 

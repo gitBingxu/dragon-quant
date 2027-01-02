@@ -93,6 +93,12 @@ dragon_quant/
 │   │   └── builtin/             # five_dim / vpa / financial / prep / auction / prep_review
 │   │       ├── __init__.py / five_dim.py / vpa.py / financial.py
 │   │       └── prep.py / auction.py / prep_review.py
+│   ├── native/                  # 原生加速能力聚合（叶子；包根零 eager import）
+│   │   ├── __init__.py          # 仅包说明，不 eager import 子能力
+│   │   ├── _build.py            # build-only NativeBuildExt（pyproject cmdclass；无运行时依赖）
+│   │   └── replay/              # review-account 历史回放原生加速能力
+│   │       ├── __init__.py      # replay public facade（C / Python fallback 同契约）
+│   │       └── _accel.c         # 私有 C 实现（编译为 replay._accel）
 │   └── assets/                  # assets.db 独立库 + 云端同步
 │       ├── __init__.py / main.py / db.py / schema.py / dragons_mirror.py
 │       ├── ASSETS_ARCHITECTURE.md
@@ -133,10 +139,21 @@ web_ui/                          # 可视化面板：backend/（FastAPI app/serv
 > `bs_eval.main.run_bs_eval`（BS 假想回放，写 `bs_*` 两表）；
 > `infra.factor.main` 13 个批准出口（`build/list_factors/query/status/export_matrix/evaluate_factor/
 > fin_sync/fin_calibrate/fin_status/parse_only/FactorModel/annotate_pool/CleanConfig`）；
+> `infra.native.replay`（可选原生回放加速公共门面：`available/strict_mode/module_path/load_error/
+> require_available/enrich_daily_klines/copy_rows/rows_equal/copy_rows_flat/rows_equal_flat/
+> bar_snapshots/bar_prefix_match/try_freeze_plain/freeze_plain_or/stats/NativeExtensionError`；
+> 业务层仅 `from dragon_quant.infra.native import replay`，不得直接 import 私有 `replay._accel`）。
 > `infra.assets.main.run`（同步/doctor/backfill-dragons/purge-derived）与 `infra.assets.main.backfill_stock_daily`（本地日 K 回填）；`infra.factor.maintenance.plan_purge/apply_purge`（`assets purge-derived`，命令层取锁）；`vpa.main`（`analyze` + `render` / `upsert_vpa`）；
 > `infra.storage.main`（`init_db`/`DataCache`/`StorageManager`）与 `scan.storage.main`
 > （扫描/龙头/日志/黑名单持久化）为文档化公共契约，`infra/storage`、`scan/storage` 的
 > `__init__.py` 不做急切重导出；`web_ui.start_dashboard`（新入口）/ `web_ui.start_server`（deprecated 薄壳）。
+
+## 原生能力布局
+
+- **运行时导航链**：`cli/commands` → `review_account` / `workspace.worker` → `infra.native.replay` 公共门面（`infra/native/replay/__init__.py`）→ 私有 C 实现 `replay._accel`（PEP 660/发行构建产物）。业务层只经 `from dragon_quant.infra.native import replay` 调用，不感知 C / Python fallback 后端。
+- **构建导航链**：`pyproject.toml` `[[tool.setuptools.ext-modules]]`（name `dragon_quant.infra.native.replay._accel`，sources `dragon_quant/infra/native/replay/_accel.c`，optional） + `[tool.setuptools.cmdclass] build_ext = "dragon_quant.infra.native._build.NativeBuildExt"` → build-only `infra/native/_build.py` 编译旗标配置 → C 扩展二进制。根目录不再有额外构建脚本，发行后端仍为 `setuptools.build_meta`。
+- **依赖方向与访问边界**：`infra/native` 是叶子层，不反向 import 业务层（`review_account` / `workspace` / `sim_trade` 等）；C 扩展仅依赖 `infra.models.KBar`（exact 类型 gate）；`infra/native/replay` 公共门面只处理原生/fallback 分派和兼容契约。业务层只允许 import `infra.native.replay` 公共门面，无权直接 import `infra/native/_build.py` 或私有 `replay._accel`（仅内部专项测试可 import `replay._accel`）；`infra/native/_build.py` 是 build-only，只给 setuptools 使用，运行时/app/feature 不得 import。
+- **未来 C/Rust 规则**：其他原生能力放入 `infra/native/<capability>/`，每个能力自己提供 public facade 并隔离语言/runtime backend；只有出现真实 Rust 需求时才在对应能力目录新增 crate/构建配置，按真实工具消费者选择打包集成；不预建空 Rust/C 目录、通用 utils、抽象层或第二 backend。
 
 ## 刻意保留的兼容例外
 

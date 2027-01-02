@@ -97,12 +97,14 @@ npx dragon-quant-skills doctor      # 可选：检查安装状态
 
 ### 4.5 自定义策略与 Workspace
 
-用户可以用 Python 编写自己的策略与因子，在同一框架内完成回测与自动模拟交易，并保留策略版本以便复现。完整流程与最小示例见 [Workspace 指南](skills/dragon-quant/references/workspace.md)，SDK 契约见 [Strategy SDK 指南](dragon_quant/strategy_sdk/resources/README.md)。
+用户可以用 Python 编写自己的策略与因子，在同一框架内完成回测与自动模拟交易，并保留策略版本以便复现。策略可在 `strategy.json` 声明可选 `account_defaults`（首期仅 `max_daily_buys` 正整数，显式配置优先且仅影响新任务），契约见 [workspace 模块文档](docs/agent/workspace.md) 与 [Strategy SDK 指南](dragon_quant/strategy_sdk/resources/README.md)。完整流程与最小示例见 [Workspace 指南](skills/dragon-quant/references/workspace.md)。
 
 ### 4.6 龙头与账户回测（review / review-account）
 
 - **`review`：龙头选股回测。** 比较历史真龙入榜后的后续表现：宽松口径按入榜后首个非一字日的最低价，严格口径按次日开盘价，便于对照理想买点与固定入场基准。规则与指标见 [review 模块文档](docs/agent/review.md)。
 - **`review-account`：账户级回测。** 把历史候选股按策略放入模拟账户，考察资金曲线、回撤、胜率与逐笔交易。账户与费用口径见 [trading 模块文档 · 账户级模拟交易](docs/agent/trading.md#账户级模拟交易)。
+
+  **可选原生加速（默认自动启用，缺失自动 fallback）**：从源码安装时 `pyproject.toml` 声明可选的 `dragon_quant.infra.native.replay._accel` C 扩展（源码 `dragon_quant/infra/native/replay/_accel.c`，编译旗标由 build-only 的 `infra/native/_build.NativeBuildExt` 提供；仅标准 CPython C API，Python ≥3.10，无新增运行时依赖）。无编译器或构建失败时安装仍成功并自动使用纯 Python 实现；`DQ_DISABLE_NATIVE=1` 强制纯 Python，`DQ_NATIVE_REQUIRED=1` 要求原生不可用或输入被原生拒绝时显式失败。原生可用时 `review-account` 全量/增量回测自动启用加速（历史回放目标：半年完整缓存回测 <60 秒）；其他实时/连续路径保持既有 v1 worker 语义。平台说明：构建脚本已配置 macOS/Linux 与 Windows 编译旗标，但当前仅在本机 macOS arm64 / CPython 3.14 实测过原生构建，不宣称其他平台已验证；含原生扩展的 wheel 带平台/ABI 标签。发布流水线会对 staging 的 native artifact 做门禁：平台/ABI tagged wheel 须含当前主机真实编译扩展与 facade，sdist 须含 C 源/构建钩子/pyproject，并在隔离解压 wheel 中严格导入验证；缺失或不匹配会阻止发布（普通源码安装仍保留 optional fallback；历史无 native staging 保持兼容；本机 wheel 仅适用当前平台/ABI）。
 
 ### 4.7 数据与存储
 
@@ -126,7 +128,7 @@ dragon_quant/
 ├── review_account/  # 盘后复盘、集合竞价、模拟账户与交易策略
 ├── bs_eval/         # BS 策略假想回放（bs-eval / bs_* 表 / /api/bs）
 ├── vpa/             # 量价分析
-├── infra/           # 行情数据源、SQLite、缓存、因子与资产同步
+├── infra/           # 行情数据源、SQLite、缓存、因子、资产同步与原生能力（native/<capability>/）
 └── tests/           # 单元、集成与离线 E2E 测试
 web_ui/              # 可视化面板（FastAPI + React，dist 入库）
 assets/              # 图标与 README 截图 / GIF

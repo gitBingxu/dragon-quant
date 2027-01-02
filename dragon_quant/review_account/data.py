@@ -8,6 +8,8 @@ from dragon_quant.infra import clock
 from dragon_quant.review_account.market import (
     SHANGHAI, DataCoverageError, at, build_daily_row, build_row, daily_bar, event_date,
     is_tradable_daily_bar, last_close, validate_bars,
+    prepare_history, prepare_daily_row, _build_row_prepared,
+    _build_daily_row_prepared, _validate_opening,
 )
 from dragon_quant.review_account.models import (
     MarketEvent, UNAVAILABLE_DAILY_MISSING, UNAVAILABLE_SUSPENDED,
@@ -248,12 +250,18 @@ def _intraday_events(day, candidates, codes, histories, intraday, unavailable,
     times = sorted({b.timestamp for b in intraday[codes[0]]}) if codes else []
     marked = dict(unavailable)
     valuations = dict(last_closes or {})
+    # 每个 code 的当日实际冻结历史视图只准备一次预热指标与 ATR。
+    prepared = {}
+    for code in codes:
+        _validate_opening(day, intraday[code][0].open)
+        prepared[code] = prepare_history(histories[code], day)
 
     def make(ts, phase, prices=None):
         rows = {}
         for code in codes:
-            row = build_row(histories[code], day, intraday[code][0].open, intraday[code], ts,
-                            execution_price=(prices or {}).get(code))
+            row = _build_row_prepared(
+                prepared[code], day, intraday[code][0].open, intraday[code], ts,
+                execution_price=(prices or {}).get(code))
             row["phase"] = phase
             rows[code] = row
         return MarketEvent(ts, phase, rows, candidates,
@@ -269,9 +277,11 @@ def _intraday_events(day, candidates, codes, histories, intraday, unavailable,
 def _daily_events(day, candidates, codes, histories, unavailable, last_closes=None):
     marked = dict(unavailable)
     valuations = dict(last_closes or {})
+    prepared = {code: prepare_daily_row(histories[code], day) for code in codes}
 
     def row(code, phase, ts, price=None):
-        return build_daily_row(histories[code], day, phase, ts, execution_price=price)
+        return _build_daily_row_prepared(prepared[code], day, phase, ts,
+                                         execution_price=price)
 
     def event(ts, phase, rows):
         return MarketEvent(ts, phase, rows, candidates,

@@ -8,8 +8,10 @@
 做编排与状态恢复。
 """
 
+import contextvars
 import copy
 import json
+from contextlib import contextmanager
 from dataclasses import fields
 from typing import Optional
 
@@ -22,6 +24,7 @@ from dragon_quant.review_account.strategy.priority import RANKING_MODE_LABELS
 from dragon_quant.review_account.data import MarketData
 from dragon_quant.review_account.market import SHANGHAI, calendar_start
 from dragon_quant.review_account.simulator import AccountSimulator, annotate_post_exit
+from dragon_quant.workspace.account_defaults import resolve_account_params
 
 # 恢复基准持仓时的字段白名单（= Position 的全部字段）。
 _POSITION_FIELDS = frozenset(f.name for f in fields(Position))
@@ -41,6 +44,20 @@ _ERR_LEGACY_INCREMENTAL = ("旧版增量记录不支持继续增量，"
 _ERR_SNAPSHOT_END = "增量日历与行情快照不一致（终点 {expected}，最后快照 {actual}），请重试"
 _ERR_RESULT_END = "回测快照终点（{actual}）晚于请求结束日（{expected}），拒绝落库"
 _ERR_PERSIST_SNAPSHOT_END = "回测快照终点（{actual}）与结束日期（{expected}）不一致，拒绝落库"
+
+# 仅历史回放（全量/增量 review-account）在调用期间显式开启 worker v2 流协议；
+# live/continuous/research 等其他装配路径默认保持 v1。
+_HISTORY_REPLAY_STREAMING = contextvars.ContextVar(
+    "dq_history_replay_streaming", default=False)
+
+
+@contextmanager
+def _history_replay_streaming():
+    token = _HISTORY_REPLAY_STREAMING.set(True)
+    try:
+        yield
+    finally:
+        _HISTORY_REPLAY_STREAMING.reset(token)
 
 
 def _kline_provider_from_services(services):
@@ -113,11 +130,13 @@ def _prepare_history_evidence(selection, strategy_ref, date_from, date_to):
         strategy_ref, date_from, date_to)
 
 
-def _build_strategy_runtime(selection, cfg, *, use_worker=None, read_only=False):
+def _build_strategy_runtime(selection, cfg, *, use_worker=None, read_only=False,
+                            stream_protocol=False):
     """按选择冻结并构造运行时；无选择也冻结内建身份与有效参数（M5/M6）。
 
     首次运行同样从已发布快照执行（用户策略），消除「冻结后又读当前源码」竞态。
     ``use_worker=True`` 时用户策略在独立本地子进程执行（Web 必须如此）。
+    ``stream_protocol=True`` 仅由历史回放（全量/增量）显式开启 worker v2 流协议。
     """
     from dragon_quant.review_account.strategy.runtime import make_provider, make_worker_factory
     from dragon_quant.workspace import snapshots
@@ -138,7 +157,9 @@ def _build_strategy_runtime(selection, cfg, *, use_worker=None, read_only=False)
     if use_worker is None:
         use_worker = (selection is not None
                       and selection.descriptor.source == "user")
-    worker_factory = make_worker_factory() if use_worker else None
+    streaming = bool(stream_protocol or _HISTORY_REPLAY_STREAMING.get())
+    worker_factory = (make_worker_factory(stream_protocol=streaming)
+                      if use_worker else None)
     provider = make_provider(cfg, factor_reader_factory=_factor_reader_factory,
                              worker_factory=worker_factory)
     try:
@@ -153,7 +174,8 @@ def _build_strategy_runtime(selection, cfg, *, use_worker=None, read_only=False)
     return runtime, resolver, ref
 
 
-def _runtime_from_frozen_ref(base_run: dict, cfg, *, use_worker=None):
+def _runtime_from_frozen_ref(base_run: dict, cfg, *, use_worker=None,
+                             stream_protocol=False):
     """增量续算：严格按基准 run 的冻结身份重建；版本证据不足明确拒绝。"""
     from dragon_quant.review_account.strategy.runtime import make_provider, make_worker_factory
 
@@ -165,7 +187,9 @@ def _runtime_from_frozen_ref(base_run: dict, cfg, *, use_worker=None):
             "请新建回测，或用匹配版本环境重跑")
     if use_worker is None:
         use_worker = str(ref.get("strategy_id", "")).startswith("user:")
-    worker_factory = make_worker_factory() if use_worker else None
+    streaming = bool(stream_protocol or _HISTORY_REPLAY_STREAMING.get())
+    worker_factory = (make_worker_factory(stream_protocol=streaming)
+                      if use_worker else None)
     provider = make_provider(cfg, factor_reader_factory=_factor_reader_factory,
                              worker_factory=worker_factory)
     try:
@@ -231,13 +255,12 @@ def run_review_account(date_from: str,
         raise ValueError(retired)
     if selection is not None:
         strategy_name = selection.strategy_id
-        if selection.descriptor.source != "user":
-            # 内建（唯一）：筛选覆盖项叠加到 StrategyConfig 默认；身份同步落入列。
-            strategy_params = {**selection.parameters, **(strategy_params or {})}
-    cfg = StrategyConfig.from_dict({**(strategy_params or {}), "source": source,
+    resolved_params = resolve_account_params(strategy_params, selection)
+    cfg = StrategyConfig.from_dict({**resolved_params, "source": source,
                                     "strategy_name": strategy_name, "initial_cash": initial_cash})
-    runtime, resolver, strategy_ref = _build_strategy_runtime(
-        selection, cfg, use_worker=use_worker)
+    with _history_replay_streaming():
+        runtime, resolver, strategy_ref = _build_strategy_runtime(
+            selection, cfg, use_worker=use_worker)
     evidence_prepare = _prepare_history_evidence(
         selection, strategy_ref, date_from, date_to)
     if evidence_prepare is not None:
@@ -409,7 +432,9 @@ def _run_incremental_review_account_body(base_run_id: int, *,
 
     data = MarketData(provider=_kline_provider_from_services(services))
     date_from, date_to = resolve_incremental_window(data, cfg, base["date_to"])
-    runtime, resolver, strategy_ref = _runtime_from_frozen_ref(base, cfg, use_worker=use_worker)
+    with _history_replay_streaming():
+        runtime, resolver, strategy_ref = _runtime_from_frozen_ref(
+            base, cfg, use_worker=use_worker)
     evidence_prepare = _prepare_history_evidence(
         None, strategy_ref, date_from, date_to)
     if evidence_prepare is not None and not evidence_prepare.get("ok"):

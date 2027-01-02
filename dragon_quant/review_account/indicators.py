@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from typing import Optional
 
 from dragon_quant.infra.models import KBar
+from dragon_quant.infra.native import replay
 
 
 def is_tradable_daily_bar(bar: Optional[KBar]) -> bool:
@@ -18,7 +19,9 @@ def is_tradable_daily_bar(bar: Optional[KBar]) -> bool:
 
 
 def kbar_date(k: KBar) -> str:
-    return datetime.fromtimestamp(k.timestamp / 1000, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    # Same Asia/Shanghai calendar date as strftime("%Y-%m-%d"), without the
+    # expensive strftime round-trip on every bar.
+    return datetime.fromtimestamp(k.timestamp / 1000, ZoneInfo("Asia/Shanghai")).date().isoformat()
 
 
 def kbar_to_row(k: KBar) -> dict:
@@ -36,7 +39,16 @@ def kbar_to_row(k: KBar) -> dict:
 
 
 def enrich_daily_klines(klines: list[KBar]) -> list[dict]:
-    """将日 K 转为带常用指标的 dict 列表。输入按时间升序或乱序均可。"""
+    """将日 K 转为带常用指标的 dict 列表。输入按时间升序或乱序均可。
+
+    Uses the optional native C fast path for exact-float KBar inputs; other
+    value domains fall back to the historical Python implementation unchanged.
+    """
+    return replay.enrich_daily_klines(klines, _enrich_daily_klines_python)
+
+
+def _enrich_daily_klines_python(klines: list[KBar]) -> list[dict]:
+    """Reference Python implementation (kept verbatim as compatibility oracle)."""
     rows = sorted([kbar_to_row(k) for k in klines], key=lambda r: r["date"])
     closes: list[float] = []
     volumes: list[float] = []

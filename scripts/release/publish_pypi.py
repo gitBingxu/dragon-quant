@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import sysconfig
 import tarfile
 import tempfile
 import urllib.error
@@ -34,6 +35,19 @@ from release.common import (
 NAME = "pypi"
 PACKAGE_NAME = "dragon-quant"
 RELEASE_FILES = ("pyproject.toml", "dragon_quant/_version.py")
+# Current optional native capability (one capability per native subpackage).
+# The release gate activates only when this staging source declares it or ships
+# the capability source/build hook, so historical no-native stages stay valid.
+NATIVE_REPLAY_MODULE = "dragon_quant.infra.native.replay._accel"
+NATIVE_REPLAY_SOURCE = "dragon_quant/infra/native/replay/_accel.c"
+NATIVE_REPLAY_FACADE = "dragon_quant/infra/native/replay/__init__.py"
+NATIVE_BUILD_HOOK = "dragon_quant/infra/native/_build.py"
+NATIVE_BUILD_HOOK_MODULE = "dragon_quant.infra.native._build"
+NATIVE_BUILD_HOOK_CLASS = f"{NATIVE_BUILD_HOOK_MODULE}.NativeBuildExt"
+NATIVE_PACKAGE_FILES = (
+    "dragon_quant/infra/native/__init__.py",
+    NATIVE_REPLAY_FACADE,
+)
 # Version-level endpoint: ``urls`` is exactly this version's files, so a fresh
 # upload is not hidden behind the project-level document's 900 s cache.
 DEFAULT_PYPI_VERSION_JSON = f"https://pypi.org/pypi/{PACKAGE_NAME}/{{version}}/json"
@@ -140,7 +154,294 @@ def _forbidden_member(name: str) -> bool:
     )
 
 
-def verify_package_boundary(artifacts: list[Path]) -> None:
+def _staging_pyproject_text(staging: Path) -> str:
+    try:
+        return (Path(staging) / "pyproject.toml").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _replay_native_release_required(staging: Path, pyproject_text: str) -> bool:
+    """True only when staging ships the replay C capability.
+
+    Historical no-native stages/fixtures keep the old Python-only pipeline.
+    The trigger is replay-specific (module declaration or replay capability
+    files), never a generic ``infra/native`` hook belonging to another future
+    capability.
+    """
+    staging = Path(staging)
+    return (
+        NATIVE_REPLAY_MODULE in pyproject_text
+        or (staging / NATIVE_REPLAY_SOURCE).is_file()
+        or (staging / NATIVE_REPLAY_FACADE).is_file()
+    )
+
+
+def _load_toml_parser():
+    """Lazy TOML parser: stdlib on 3.11+, build-extra tomli on 3.10."""
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib
+        except ImportError as exc:
+            raise ReleaseError(
+                "verify",
+                "解析 native 构建配置需要 TOML 解析器：Python 3.10 请使用含构建依赖 "
+                "tomli（tomli >= 1.1.0; python_version < \"3.11\"）的发布解释器；"
+                "脚本不会自动安装依赖，请在发布 .venv 中安装 tomli 后重试") from exc
+    return tomllib
+
+
+def _validate_replay_build_config(pyproject_text: str, label: str) -> None:
+    """Parse TOML and validate the replay ext-module and build hook entry."""
+    toml = _load_toml_parser()
+    try:
+        document = toml.loads(pyproject_text)
+    except ValueError as exc:
+        raise ReleaseError(
+            "verify", f"{label} 不是合法 TOML：{exc}；拒绝发布") from exc
+    tool = document.get("tool") if isinstance(document, dict) else None
+    setuptools_cfg = tool.get("setuptools") if isinstance(tool, dict) else None
+    if not isinstance(setuptools_cfg, dict):
+        raise ReleaseError(
+            "verify", f"{label} 缺少 [tool.setuptools] 配置；拒绝发布")
+    modules = setuptools_cfg.get("ext-modules")
+    if not isinstance(modules, list):
+        raise ReleaseError(
+            "verify",
+            f"{label} 缺少 [tool.setuptools] ext-modules 声明；拒绝发布")
+    replay = next((
+        entry for entry in modules
+        if isinstance(entry, dict) and entry.get("name") == NATIVE_REPLAY_MODULE
+    ), None)
+    if replay is None:
+        raise ReleaseError(
+            "verify",
+            f'{label} 缺少 replay ext-module 声明 name = "{NATIVE_REPLAY_MODULE}"；拒绝发布')
+    sources = replay.get("sources")
+    if not isinstance(sources, list) or NATIVE_REPLAY_SOURCE not in sources:
+        raise ReleaseError(
+            "verify",
+            f'{label} 的 replay ext-module sources 未包含 "{NATIVE_REPLAY_SOURCE}"'
+            f"（实际 {sources!r}）；拒绝发布")
+    if replay.get("optional") is not True:
+        raise ReleaseError(
+            "verify",
+            f"{label} 的 replay ext-module optional 必须为 true"
+            f"（实际 {replay.get('optional')!r}）；拒绝发布")
+    cmdclass = setuptools_cfg.get("cmdclass")
+    build_ext = cmdclass.get("build_ext") if isinstance(cmdclass, dict) else None
+    if build_ext != NATIVE_BUILD_HOOK_CLASS:
+        raise ReleaseError(
+            "verify",
+            f"{label} 的 cmdclass.build_ext 必须指向 {NATIVE_BUILD_HOOK_CLASS}"
+            f"（实际 {build_ext!r}）；拒绝发布")
+
+
+def _host_extension_suffix() -> str:
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    if isinstance(suffix, str) and suffix:
+        return suffix
+    return ".pyd" if os.name == "nt" else ".so"
+
+
+def _validate_wheel_host_tags(artifact: Path) -> None:
+    """Require wheel tags compatible with this release interpreter's host."""
+    try:
+        from packaging.tags import sys_tags
+        from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+    except ImportError as exc:  # pragma: no cover - build/twine always ships it
+        raise ReleaseError(
+            "verify",
+            f"发布解释器缺少 packaging（build/twine 依赖）：{exc}") from exc
+    try:
+        _name, _version, _build, tags = parse_wheel_filename(artifact.name)
+    except InvalidWheelFilename as exc:
+        raise ReleaseError(
+            "verify", f"{artifact.name} 不是合法 wheel 文件名：{exc}") from exc
+    supported = {
+        tag for tag in sys_tags() if tag.abi not in ("none", "abi3")
+    }
+    incompatible = sorted(str(tag) for tag in tags if tag not in supported)
+    if not tags or incompatible:
+        raise ReleaseError(
+            "verify",
+            f"{artifact.name} wheel 标签不兼容当前发布解释器 host ABI/platform"
+            f"（禁止纯 wheel/abi3/错误 OS/ABI 误标）：{incompatible or sorted(str(tag) for tag in tags)}；"
+            "请检查发布解释器 .venv 的 setuptools/编译器（脚本不会自动安装依赖）")
+
+
+def _sdist_relative(name: str) -> str:
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if len(parts) >= 2 and parts[0].startswith("dragon_quant-"):
+        return "/".join(parts[1:])
+    return "/".join(parts)
+
+
+def _verify_native_artifacts(staging: Path,
+                             artifacts: list[Path]) -> list[Path]:
+    """Gate native replay release artifacts; returns host wheels needing smoke."""
+    staging = Path(staging)
+    pyproject_text = _staging_pyproject_text(staging)
+    if not _replay_native_release_required(staging, pyproject_text):
+        return []
+    required_files = (
+        "pyproject.toml",
+        NATIVE_REPLAY_SOURCE,
+        NATIVE_BUILD_HOOK,
+        *NATIVE_PACKAGE_FILES,
+    )
+    missing_staging = [relative for relative in required_files
+                       if not (staging / relative).is_file()]
+    if missing_staging:
+        raise ReleaseError(
+            "verify",
+            f"暂存源码声明/包含 native replay 能力但缺少必需文件：{missing_staging}；拒绝发布")
+    _validate_replay_build_config(pyproject_text, "暂存 pyproject.toml")
+    suffix = _host_extension_suffix()
+
+    wheels = [path for path in artifacts if path.suffix == ".whl"]
+    sdists = [path for path in artifacts if path.name.endswith(".tar.gz")]
+    if not wheels or not sdists:
+        raise ReleaseError(
+            "verify", "native 发布需要完整的平台 wheel 与 sdist 工件；构建产物不完整")
+
+    host_wheels: list[Path] = []
+    for artifact in wheels:
+        _validate_wheel_host_tags(artifact)
+        with zipfile.ZipFile(artifact) as archive:
+            infos = {
+                info.filename: info for info in archive.infolist()
+                if not info.is_dir()
+            }
+        member = NATIVE_REPLAY_MODULE.replace(".", "/") + suffix
+        info = infos.get(member)
+        if info is None:
+            raise ReleaseError(
+                "verify",
+                f"{artifact.name} 缺少当前平台编译的 native 扩展 {member}；"
+                "可能编译器缺失或扩展构建失败，拒绝发布未加速的 fallback wheel；"
+                "请检查发布解释器 .venv 的 setuptools/编译器（脚本不会自动安装依赖）")
+        if info.file_size <= 0:
+            raise ReleaseError(
+                "verify", f"{artifact.name} 的 native 扩展 {member} 为空文件；拒绝发布")
+        for relative in NATIVE_PACKAGE_FILES:
+            if relative not in infos:
+                raise ReleaseError(
+                    "verify", f"{artifact.name} 缺少 native 必要 Python facade：{relative}")
+        host_wheels.append(artifact)
+
+    for artifact in sdists:
+        with tarfile.open(artifact, "r:gz") as archive:
+            files = {
+                _sdist_relative(member.name): member
+                for member in archive.getmembers() if member.isfile()
+            }
+            missing = [relative for relative in required_files
+                       if relative not in files]
+            if missing:
+                raise ReleaseError(
+                    "verify",
+                    f"{artifact.name} sdist 缺少 native 构建所需文件：{missing}；"
+                    "sdist 必须可在其他平台从 C 源码编译")
+            for relative in required_files:
+                extracted = archive.extractfile(files[relative])
+                data = extracted.read() if extracted else b""
+                if data != (staging / relative).read_bytes():
+                    raise ReleaseError(
+                        "verify",
+                        f"{artifact.name} 的 {relative} 与当次 staging 不一致；"
+                        "sdist 必须与冻结源码一致")
+    return host_wheels
+
+
+_NATIVE_SMOKE_CODE = r"""
+import json, os, sys
+root = os.path.realpath(sys.argv[1])
+sys.path.insert(0, root)
+import dragon_quant
+from dragon_quant.infra.native import replay
+module_path = replay.module_path() or ""
+def _under(path):
+    return bool(path) and os.path.realpath(path).startswith(root + os.sep)
+ok = (
+    replay.available() is True
+    and replay.strict_mode() is True
+    and _under(getattr(dragon_quant, "__file__", ""))
+    and _under(getattr(replay, "__file__", ""))
+    and _under(module_path)
+    and os.path.isfile(module_path)
+)
+print(json.dumps({
+    "ok": bool(ok),
+    "available": bool(replay.available()),
+    "strict": bool(replay.strict_mode()),
+    "module_path": module_path,
+}))
+if not ok:
+    raise SystemExit(1)
+"""
+
+
+def _smoke_native_wheel(wheel: Path, python: str, runner: Runner) -> None:
+    suffix = _host_extension_suffix()
+    with tempfile.TemporaryDirectory(prefix="dq-native-smoke-") as raw:
+        root = Path(raw)
+        unpacked = root / "unpacked"
+        unpacked.mkdir()
+        resolved_root = unpacked.resolve()
+        with zipfile.ZipFile(wheel) as archive:
+            for info in archive.infolist():
+                target = (unpacked / info.filename).resolve()
+                if target != resolved_root and resolved_root not in target.parents:
+                    raise ReleaseError(
+                        "verify", f"{wheel.name} 归档路径越界：{info.filename}")
+                archive.extract(info, unpacked)
+        home = root / "home"
+        home.mkdir()
+        result = runner.run(
+            [python, "-I", "-c", _NATIVE_SMOKE_CODE, str(unpacked)],
+            cwd=root, stage="verify", scrub=True,
+            env={
+                "DQ_NATIVE_REQUIRED": "1",
+                "DQ_DISABLE_NATIVE": "",
+                "DQ_DATA_DIR": str(root / "data"),
+                "HOME": str(home),
+                "TMPDIR": str(root),
+                "TMP": str(root),
+                "PYTHONNOUSERSITE": "1",
+            },
+            progress_label="校验 native wheel 严格导入", timeout=BUILD_TIMEOUT,
+        )
+        stdout = (result.stdout or "").strip()
+        payload = None
+        if stdout:
+            try:
+                payload = json.loads(stdout.splitlines()[-1])
+            except ValueError:
+                payload = None
+        expected = (unpacked / (
+            NATIVE_REPLAY_MODULE.replace(".", "/") + suffix)).resolve()
+        module_path = payload.get("module_path") if isinstance(payload, dict) else None
+        valid = (
+            isinstance(payload, dict)
+            and payload.get("ok") is True
+            and payload.get("available") is True
+            and payload.get("strict") is True
+            and isinstance(module_path, str)
+            and Path(module_path).resolve() == expected
+        )
+        if not valid:
+            raise ReleaseError(
+                "verify",
+                f"{wheel.name} native 严格导入 smoke 失败：{payload or stdout[:200]!r}；"
+                "需确认导入来自解压 wheel 且 DQ_NATIVE_REQUIRED=1")
+
+
+def verify_package_boundary(staging: Path, artifacts: list[Path], *,
+                            python: str | None = None,
+                            runner: Runner | None = None) -> None:
     for artifact in artifacts:
         if artifact.suffix == ".whl":
             with zipfile.ZipFile(artifact) as archive:
@@ -156,6 +457,13 @@ def verify_package_boundary(artifacts: list[Path]) -> None:
                 raise ReleaseError("verify", f"{artifact.name} 缺少 dragon_quant 包")
             if not any(name.startswith("web_ui/dist/") for name in names):
                 raise ReleaseError("verify", f"{artifact.name} 缺少 web_ui/dist 构建产物")
+    native_wheels = _verify_native_artifacts(Path(staging), artifacts)
+    if native_wheels:
+        if python is None or runner is None:
+            raise ReleaseError(
+                "verify", "native 发布门禁需要发布解释器与 Runner 执行严格导入 smoke")
+        for wheel in native_wheels:
+            _smoke_native_wheel(wheel, python, runner)
 
 
 def prepare(repo: Path, staging: Path, version: str, python: str,
@@ -164,7 +472,7 @@ def prepare(repo: Path, staging: Path, version: str, python: str,
     run_release_tests(staging, python, runner)
     build_frontend(staging, runner)
     artifacts = build_artifacts(staging, python, runner)
-    verify_package_boundary(artifacts)
+    verify_package_boundary(staging, artifacts, python=python, runner=runner)
     return artifacts
 
 

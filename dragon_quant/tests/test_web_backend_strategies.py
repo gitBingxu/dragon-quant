@@ -259,7 +259,7 @@ def create_strategy(params):
 '''
 
 
-def _account_fixture(tmp_path, monkeypatch):
+def _account_fixture(tmp_path, monkeypatch, *, account_defaults=None):
     """真实 HTTP 账户路径的离线数据层：合成日K + 候选池 + 因子值（不 mock 撮合/运行时）。"""
     from datetime import date, timedelta
 
@@ -280,6 +280,8 @@ def _account_fixture(tmp_path, monkeypatch):
     meta["parameters"]["min_open_gap_pct"] = {
         "type": "number", "default": 1.0, "min": 0.0, "max": 100.0}
     meta["required_factors"] = ["x"]
+    if account_defaults is not None:
+        meta["account_defaults"] = account_defaults
     descriptor.write_text(json.dumps(meta), encoding="utf-8")
     (root / "factors" / "custom.py").write_text(
         "import os\nfrom pathlib import Path\n"
@@ -395,6 +397,39 @@ def test_http_account_run_executes_user_strategy_and_factor_off_parent(tmp_path,
     assert strategy_process != os.getpid()
     # 因子模块的顶层代码从未执行（父进程与 worker 都不 import 用户因子）。
     assert not factor_pid.exists()
+
+
+def test_http_account_run_uses_account_defaults_and_explicit_override(
+        tmp_path, monkeypatch):
+    """真实隔离 Web 创建：普通表单仅给策略生效 2；显式 strategy_params=1 覆盖。"""
+    root, window, strategy_pid, _factor_pid = _account_fixture(
+        tmp_path, monkeypatch, account_defaults={"max_daily_buys": 2})
+    client = TestClient(create_app(DashboardSettings(
+        workspace_path=str(root), workspace_writes_enabled=True)),
+        base_url="http://localhost")
+    ordinary = {
+        "strategy_id": "user:example_momentum",
+        "date_from": window[0],
+        "date_to": window[-1],
+    }
+    assert "strategy_params" not in ordinary
+
+    response = client.post("/api/account/runs", json=ordinary)
+    assert response.status_code == 201, response.text
+    run_default = response.json()["data"]
+    assert run_default["strategy_params"]["max_daily_buys"] == 2
+    assert strategy_pid.exists()
+
+    explicit = {**ordinary, "strategy_params": {"max_daily_buys": 1}}
+    response = client.post("/api/account/runs", json=explicit)
+    assert response.status_code == 201, response.text
+    run_explicit = response.json()["data"]
+    assert run_explicit["strategy_params"]["max_daily_buys"] == 1
+
+    invalid = {**ordinary, "strategy_params": {"max_daily_buys": 0}}
+    response = client.post("/api/account/runs", json=invalid)
+    assert response.status_code == 400, response.text
+    assert "max_daily_buys" in response.json()["error"]
 
 
 class _IncrementalAccount:

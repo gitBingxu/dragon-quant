@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from dragon_quant.workspace.account_defaults import account_defaults_of
+
 
 BUILTIN_DEFAULT_ID = "builtin:bs_optimized"
 
@@ -206,15 +208,16 @@ def strategy_identity(selection: Any = None,
         from dragon_quant.review_account.live_trade.live_engine import (
             build_live_config,
         )
-        builtin_selection = (
-            SimpleNamespace(
-                descriptor=SimpleNamespace(source="builtin"),
-                parameters=dict(selection_params)
-                if isinstance(selection_params, dict) else {},
-            )
-            if source == "builtin" else None)
+        normalized_selection = SimpleNamespace(
+            descriptor=SimpleNamespace(
+                source=source,
+                account_defaults=account_defaults_of(selection),
+            ),
+            parameters=(dict(selection_params)
+                        if isinstance(selection_params, dict) else {}),
+        )
         cfg = build_live_config("v2", cleaned_strategy_params or {},
-                                builtin_selection)
+                                normalized_selection)
         payload = cfg.to_json_dict()
         if not local_id:
             local_id = str(payload.get("strategy_name") or BUILTIN_DEFAULT_ID)

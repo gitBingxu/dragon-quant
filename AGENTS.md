@@ -112,6 +112,7 @@ npm test
 ```
 - **E2E 安全边界**：永不打开真实 `dragon.db` / `assets.db` / `prep.db`，每命令在独立临时根下运行并隔离网络 / Cookie / 云端；真实目录元数据变化即失败，不得重跑淡化。
 - **覆盖映射与 golden**：`coverage-map.json` 固定 91 个 parser 节点 / 22 个顶层命令，新增命令必须同步；golden 只在批准的行为变更时更新，结构重构不得改 golden。
+- **review_account 内存泄漏门禁**：每次改动 `review_account` 代码或其直接依赖的原生 C 加速 / 桥接 / worker 路径后，必须在隔离数据环境（沿用 E2E 安全边界，不触及正式 DB / 账户 / 网络）对受影响场景做内存泄漏检查，覆盖重复调用及正常、错误清理路径；须用适用的泄漏工具（如 ASan / LSan、macOS `leaks`、Valgrind 等）或带量化基线的重复压力检查验证，原生 C 路径需能检测原生分配与 Python 引用释放（仅 `tracemalloc` 不够），并留存实际命令与结果；发现泄漏必须修复并复测，工具不支持或无法覆盖时须明确记录验证缺口，不得宣称检查通过。
 - 细则（哨兵比对、fake provider 注入、打包边界）见 [development](docs/agent/development.md)。
 
 ### Git 规范

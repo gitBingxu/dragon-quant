@@ -9,11 +9,17 @@ state tamper rejection.
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
+import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -61,12 +67,68 @@ if args[:2] == ["-m", "build"] and os.environ.get("FAKE_PY_SLEEP_BUILD"):
     import time
     time.sleep(float(os.environ["FAKE_PY_SLEEP_BUILD"]))
 
+if args[:1] == ["-I"] and os.environ.get("FAKE_PY_NATIVE") == "1":
+    suffix = os.environ.get("FAKE_PY_NATIVE_SUFFIX", ".so")
+    unpacked = Path(args[-1])
+    module_path = (unpacked / "dragon_quant" / "infra" / "native" /
+                   "replay" / f"_accel{suffix}")
+    ok = module_path.is_file()
+    print(json.dumps({"ok": ok, "available": ok, "strict": True,
+                      "module_path": str(module_path) if ok else ""}))
+    raise SystemExit(0 if ok else 1)
+
 if args[:2] == ["-m", "build"]:
     version = "0.0.0"
     for line in Path("pyproject.toml").read_text(encoding="utf-8").splitlines():
         if line.startswith("version = "):
             version = line.split('"')[1]
     dist = Path("dist"); dist.mkdir(exist_ok=True)
+    if os.environ.get("FAKE_PY_NATIVE") == "1":
+        tag = os.environ["FAKE_PY_NATIVE_TAG"]
+        suffix = os.environ.get("FAKE_PY_NATIVE_SUFFIX", ".so")
+        broken = os.environ.get("FAKE_PY_NATIVE_BROKEN", "")
+        if broken == "pure":
+            wheel = dist / f"dragon_quant-{version}-py3-none-any.whl"
+            include_ext = False
+        else:
+            wheel = dist / f"dragon_quant-{version}-{tag}.whl"
+            include_ext = broken != "missing_ext"
+        with zipfile.ZipFile(wheel, "w") as zf:
+            zf.writestr("dragon_quant/__init__.py", "")
+            zf.writestr("web_ui/dist/index.html", '<!doctype html>')
+            if broken != "no_facade":
+                zf.writestr("dragon_quant/infra/native/__init__.py", "")
+                zf.writestr(
+                    "dragon_quant/infra/native/replay/__init__.py", "")
+            if include_ext:
+                zf.writestr(
+                    f"dragon_quant/infra/native/replay/_accel{suffix}", b"native")
+        sdist = dist / f"dragon_quant-{version}.tar.gz"
+        with tarfile.open(sdist, "w:gz") as tf:
+            def add(name, data):
+                info = tarfile.TarInfo(f"dragon_quant-0/{name}")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            add("PKG-INFO", b"x")
+            if broken != "sdist_pyproject":
+                add("pyproject.toml",
+                    Path("pyproject.toml").read_bytes())
+            sdist_files = (
+                ("dragon_quant/infra/native/replay/_accel.c",
+                 broken != "sdist_source"),
+                ("dragon_quant/infra/native/_build.py",
+                 broken != "sdist_hook"),
+                ("dragon_quant/infra/native/__init__.py",
+                 broken != "sdist_facade"),
+                ("dragon_quant/infra/native/replay/__init__.py",
+                 broken != "sdist_facade"),
+            )
+            for relative, include in sdist_files:
+                if include:
+                    source = Path(relative)
+                    add(relative,
+                        source.read_bytes() if source.is_file() else b"")
+        raise SystemExit(0)
     wheel = dist / f"dragon_quant-{version}-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as zf:
         zf.writestr("dragon_quant/__init__.py", "")
@@ -655,6 +717,512 @@ def test_release_tests_failure_blocks_before_any_git_mutation(tmp_path):
     assert fixture.git("rev-parse", "HEAD").stdout.strip() == before_head
     assert fixture.git("tag", "--list").stdout.strip() == ""
     assert any(call["argv"][:2] == ["-m", "pytest"] for call in fixture.py_calls())
+
+
+# ─── native optional extension release gate ───────────────────────────────
+
+NATIVE_PYPROJECT_SECTIONS = '''
+[[tool.setuptools.ext-modules]]
+name = "dragon_quant.infra.native.replay._accel"
+sources = ["dragon_quant/infra/native/replay/_accel.c"]
+optional = true
+
+[tool.setuptools.cmdclass]
+build_ext = "dragon_quant.infra.native._build.NativeBuildExt"
+'''
+NATIVE_SOURCE_FILES = {
+    "dragon_quant/infra/native/__init__.py": "",
+    "dragon_quant/infra/native/_build.py": "# build hook\n",
+    "dragon_quant/infra/native/replay/__init__.py": "",
+    "dragon_quant/infra/native/replay/_accel.c": "/* c */\n",
+}
+
+
+def _release_modules():
+    scripts = str(REPO / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from release import publish_pypi
+    from release.common import ReleaseError, Runner
+    return publish_pypi, ReleaseError, Runner
+
+
+def _write_native_staging(root: Path, *,
+                          pyproject_text: str | None = None) -> Path:
+    staging = root / "staging"
+    staging.mkdir(parents=True)
+    text = pyproject_text
+    if text is None:
+        text = ('[project]\nname = "dragon-quant"\nversion = "1.2.3"\n'
+                + NATIVE_PYPROJECT_SECTIONS)
+    (staging / "pyproject.toml").write_text(text, encoding="utf-8")
+    for relative, content in NATIVE_SOURCE_FILES.items():
+        path = staging / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    return staging
+
+
+def _host_tag() -> str:
+    from packaging.tags import sys_tags
+    for tag in sys_tags():
+        if tag.abi not in ("none", "abi3"):
+            return str(tag)
+    pytest.skip("no host-compatible native wheel tag available")
+
+
+def _write_native_wheel(dest: Path, suffix: str, *, tag: str | None = None,
+                        include_ext: bool = True,
+                        ext_member: str | None = None,
+                        size: int | None = None,
+                        facade: bool = True) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    path = dest / f"dragon_quant-1.2.3-{tag or _host_tag()}.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("dragon_quant/__init__.py", "")
+        archive.writestr("web_ui/dist/index.html", "<!doctype html>")
+        if facade:
+            archive.writestr("dragon_quant/infra/native/__init__.py", "")
+            archive.writestr("dragon_quant/infra/native/replay/__init__.py", "")
+        if include_ext:
+            member = ext_member or f"dragon_quant/infra/native/replay/_accel{suffix}"
+            archive.writestr(member, b"" if size == 0 else b"native")
+    return path
+
+
+def _write_native_sdist(dest: Path, *, drop: tuple[str, ...] = (),
+                        pyproject_text: str | None = None,
+                        overrides: dict[str, bytes] | None = None) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    path = dest / "dragon_quant-1.2.3.tar.gz"
+    text = pyproject_text
+    if text is None:
+        text = ('[project]\nname = "dragon-quant"\nversion = "1.2.3"\n'
+                + NATIVE_PYPROJECT_SECTIONS)
+    entries = {
+        "PKG-INFO": b"x",
+        "pyproject.toml": text.encode("utf-8"),
+        "dragon_quant/infra/native/__init__.py": b"",
+        "dragon_quant/infra/native/_build.py": b"# build hook\n",
+        "dragon_quant/infra/native/replay/__init__.py": b"",
+        "dragon_quant/infra/native/replay/_accel.c": b"/* c */\n",
+    }
+    if overrides:
+        entries.update(overrides)
+    with tarfile.open(path, "w:gz") as archive:
+        for relative, data in entries.items():
+            if relative in drop:
+                continue
+            info = tarfile.TarInfo(f"dragon_quant-1.2.3/{relative}")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return path
+
+
+class _SmokeRunner:
+    def __init__(self, suffix: str):
+        self.suffix = suffix
+        self.calls: list[tuple[list[str], dict]] = []
+
+    def run(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        unpacked = Path(argv[-1])
+        module_path = unpacked / (
+            "dragon_quant/infra/native/replay/_accel" + self.suffix)
+        assert module_path.is_file()
+        payload = {"ok": True, "available": True, "strict": True,
+                   "module_path": str(module_path)}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload) + "\n", "")
+
+
+def test_native_release_gate_accepts_platform_wheel_and_full_sdist(tmp_path):
+    publish_pypi, _, _ = _release_modules()
+    staging = _write_native_staging(tmp_path)
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    wheel = _write_native_wheel(tmp_path / "dist", suffix)
+    sdist = _write_native_sdist(tmp_path / "dist")
+    runner = _SmokeRunner(suffix)
+    publish_pypi.verify_package_boundary(
+        staging, [wheel, sdist], python="fake-python", runner=runner)
+    assert len(runner.calls) == 1
+    argv, kwargs = runner.calls[0]
+    assert argv[:2] == ["fake-python", "-I"]
+    assert kwargs["env"]["DQ_NATIVE_REQUIRED"] == "1"
+    assert kwargs["env"]["DQ_DISABLE_NATIVE"] == ""
+
+
+def test_native_release_gate_rejects_missing_fake_or_misplaced_extension(tmp_path):
+    publish_pypi, ReleaseError, _ = _release_modules()
+    staging = _write_native_staging(tmp_path)
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    sdist = _write_native_sdist(tmp_path / "dist1")
+    cases = [
+        ("missing", _write_native_wheel(tmp_path / "dist2", suffix,
+                                        include_ext=False),
+         "缺少当前平台编译的 native 扩展"),
+        ("empty", _write_native_wheel(tmp_path / "dist3", suffix, size=0),
+         "为空文件"),
+        ("wrong-path", _write_native_wheel(
+            tmp_path / "dist4", suffix,
+            ext_member=f"dragon_quant/_accel{suffix}"),
+         "缺少当前平台编译的 native 扩展"),
+        ("wrong-suffix", _write_native_wheel(
+            tmp_path / "dist5", suffix,
+            ext_member="dragon_quant/infra/native/replay/_accel.wrong.so"),
+         "缺少当前平台编译的 native 扩展"),
+    ]
+    for label, wheel, needle in cases:
+        with pytest.raises(ReleaseError, match=needle):
+            publish_pypi.verify_package_boundary(staging, [wheel, sdist])
+
+
+def test_native_release_gate_rejects_pure_wheel_tag_and_missing_facade(tmp_path):
+    publish_pypi, ReleaseError, _ = _release_modules()
+    staging = _write_native_staging(tmp_path)
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    sdist = _write_native_sdist(tmp_path / "dist1")
+    pure = _write_native_wheel(tmp_path / "dist2", suffix, tag="py3-none-any")
+    with pytest.raises(ReleaseError, match="不兼容当前发布解释器"):
+        publish_pypi.verify_package_boundary(staging, [pure, sdist])
+    no_facade = _write_native_wheel(tmp_path / "dist3", suffix, facade=False)
+    with pytest.raises(ReleaseError, match="缺少 native 必要 Python facade"):
+        publish_pypi.verify_package_boundary(staging, [no_facade, sdist])
+
+
+def test_native_release_gate_rejects_wrong_os_or_abi_wheel_tags(tmp_path):
+    publish_pypi, ReleaseError, _ = _release_modules()
+    staging = _write_native_staging(tmp_path)
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    sdist = _write_native_sdist(tmp_path / "dist1")
+    interp, abi, platform_tag = _host_tag().split("-", 2)
+    wrong_os = "win_amd64" if not platform_tag.startswith("win") else "linux_x86_64"
+    for index, tag in enumerate((
+            f"{interp}-{abi}-{wrong_os}",
+            f"cp999-cp999-{platform_tag}",
+            f"{interp}-abi3-{platform_tag}")):
+        wheel = _write_native_wheel(tmp_path / f"bad{index}", suffix, tag=tag)
+        with zipfile.ZipFile(wheel) as archive:
+            assert ("dragon_quant/infra/native/replay/_accel" + suffix
+                    in archive.namelist())
+        with pytest.raises(ReleaseError, match="不兼容当前发布解释器"):
+            publish_pypi.verify_package_boundary(staging, [wheel, sdist])
+
+
+@pytest.mark.parametrize("missing", [
+    "pyproject.toml",
+    "dragon_quant/infra/native/_build.py",
+    "dragon_quant/infra/native/replay/_accel.c",
+    "dragon_quant/infra/native/replay/__init__.py",
+    "dragon_quant/infra/native/__init__.py",
+])
+def test_native_release_gate_requires_staging_capability_files(tmp_path, missing):
+    publish_pypi, ReleaseError, _ = _release_modules()
+    staging = _write_native_staging(tmp_path)
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    wheel = _write_native_wheel(tmp_path / "dist1", suffix)
+    sdist = _write_native_sdist(tmp_path / "dist2")
+    (staging / missing).unlink()
+    with pytest.raises(
+            ReleaseError, match="暂存源码声明/包含 native replay 能力但缺少必需文件"):
+        publish_pypi.verify_package_boundary(staging, [wheel, sdist])
+
+
+def test_native_release_gate_requires_replay_build_config(tmp_path):
+    publish_pypi, ReleaseError, _ = _release_modules()
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    base = '[project]\nname = "dragon-quant"\nversion = "1.2.3"\n' + NATIVE_PYPROJECT_SECTIONS
+    cases = (
+        ('name = "dragon_quant.infra.native.replay._accel"',
+         'name = "dragon_quant.infra.native.other._accel"',
+         "缺少 replay ext-module 声明"),
+        ('sources = ["dragon_quant/infra/native/replay/_accel.c"]',
+         'sources = ["dragon_quant/infra/native/replay/other.c"]',
+         "replay ext-module sources 未包含"),
+        ('optional = true', 'optional = false',
+         "optional 必须为 true"),
+        ('build_ext = "dragon_quant.infra.native._build.NativeBuildExt"',
+         'build_ext = "other.build_ext"',
+         "cmdclass.build_ext 必须指向"),
+        ('[[tool.setuptools.ext-modules]]', '[tool.other]',
+         "ext-modules 声明"),
+    )
+    for index, (old, new, needle) in enumerate(cases):
+        case = tmp_path / f"case{index}"
+        staging = _write_native_staging(
+            case, pyproject_text=base.replace(old, new))
+        wheel = _write_native_wheel(case / "dist1", suffix)
+        sdist = _write_native_sdist(case / "dist2")
+        with pytest.raises(ReleaseError) as caught:
+            publish_pypi.verify_package_boundary(staging, [wheel, sdist])
+        assert needle in str(caught.value)
+
+
+def test_native_release_gate_parses_replay_entry_after_other_ext_module(tmp_path):
+    publish_pypi, _, _ = _release_modules()
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    pyproject = (
+        '[project]\nname = "dragon-quant"\nversion = "1.2.3"\n'
+        '[[tool.setuptools.ext-modules]]\n'
+        'name = "dragon_quant.infra.native.other._accel"\n'
+        'sources = ["dragon_quant/infra/native/other/_accel.c"]\n'
+        'optional = true\n\n'
+        + NATIVE_PYPROJECT_SECTIONS)
+    staging = _write_native_staging(tmp_path, pyproject_text=pyproject)
+    wheel = _write_native_wheel(tmp_path / "dist", suffix)
+    sdist = _write_native_sdist(tmp_path / "dist", pyproject_text=pyproject)
+    runner = _SmokeRunner(suffix)
+    publish_pypi.verify_package_boundary(
+        staging, [wheel, sdist], python="fake-python", runner=runner)
+    assert len(runner.calls) == 1
+
+
+def test_native_release_gate_rejects_replay_wrong_sources_despite_other_module(
+        tmp_path):
+    publish_pypi, ReleaseError, _ = _release_modules()
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    pyproject = (
+        '[project]\nname = "dragon-quant"\nversion = "1.2.3"\n'
+        '[[tool.setuptools.ext-modules]]\n'
+        'name = "dragon_quant.infra.native.other._accel"\n'
+        'sources = ["dragon_quant/infra/native/replay/_accel.c"]\n'
+        'optional = true\n\n'
+        '[[tool.setuptools.ext-modules]]\n'
+        'name = "dragon_quant.infra.native.replay._accel"\n'
+        'sources = ["dragon_quant/infra/native/replay/wrong.c"]\n'
+        'optional = true\n\n'
+        '[tool.setuptools.cmdclass]\n'
+        'build_ext = "dragon_quant.infra.native._build.NativeBuildExt"\n')
+    staging = _write_native_staging(tmp_path, pyproject_text=pyproject)
+    wheel = _write_native_wheel(tmp_path / "dist", suffix)
+    sdist = _write_native_sdist(tmp_path / "dist", pyproject_text=pyproject)
+    with pytest.raises(ReleaseError, match="replay ext-module sources 未包含"):
+        publish_pypi.verify_package_boundary(staging, [wheel, sdist])
+
+
+@pytest.mark.parametrize("missing", [
+    "pyproject.toml",
+    "dragon_quant/infra/native/_build.py",
+    "dragon_quant/infra/native/replay/_accel.c",
+    "dragon_quant/infra/native/replay/__init__.py",
+])
+def test_native_release_gate_rejects_sdist_missing_build_inputs(tmp_path, missing):
+    publish_pypi, ReleaseError, _ = _release_modules()
+    staging = _write_native_staging(tmp_path)
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    wheel = _write_native_wheel(tmp_path / "dist1", suffix)
+    sdist = _write_native_sdist(tmp_path / "dist2", drop=(missing,))
+    with pytest.raises(ReleaseError, match="sdist 缺少 native 构建所需文件"):
+        publish_pypi.verify_package_boundary(staging, [wheel, sdist])
+
+
+def test_native_release_gate_rejects_sdist_content_mismatch(tmp_path):
+    publish_pypi, ReleaseError, _ = _release_modules()
+    staging = _write_native_staging(tmp_path)
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    wheel = _write_native_wheel(tmp_path / "dist1", suffix)
+    plain = '[project]\nname = "dragon-quant"\nversion = "1.2.3"\n'
+    sdist = _write_native_sdist(tmp_path / "dist2", pyproject_text=plain)
+    with pytest.raises(ReleaseError, match="与当次 staging 不一致"):
+        publish_pypi.verify_package_boundary(staging, [wheel, sdist])
+    changed_source = _write_native_sdist(
+        tmp_path / "dist3",
+        overrides={"dragon_quant/infra/native/replay/_accel.c":
+                   b"/* modified */\n"})
+    with pytest.raises(ReleaseError, match="与当次 staging 不一致"):
+        publish_pypi.verify_package_boundary(staging, [wheel, changed_source])
+
+
+def test_legacy_no_native_staging_remains_publishable(tmp_path):
+    publish_pypi, _, _ = _release_modules()
+    staging = tmp_path / "legacy"
+    staging.mkdir()
+    (staging / "pyproject.toml").write_text(
+        '[project]\nname = "dragon-quant"\nversion = "1.2.3"\n',
+        encoding="utf-8")
+    for relative, content in (
+            ("dragon_quant/infra/native/__init__.py", ""),
+            ("dragon_quant/infra/native/_build.py", "# generic helper\n")):
+        path = staging / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    wheel = _write_native_wheel(
+        tmp_path / "dist1", ".so", tag="py3-none-any",
+        include_ext=False, facade=False)
+    sdist = tmp_path / "dist1" / "dragon_quant-1.2.3.tar.gz"
+    with tarfile.open(sdist, "w:gz") as archive:
+        data = b"x"
+        info = tarfile.TarInfo("dragon_quant-1.2.3/PKG-INFO")
+        info.size = len(data)
+        archive.addfile(info, io.BytesIO(data))
+    pyproject_text = (staging / "pyproject.toml").read_text(encoding="utf-8")
+    assert not publish_pypi._replay_native_release_required(staging, pyproject_text)
+    publish_pypi.verify_package_boundary(staging, [wheel, sdist])
+
+
+def _compile_minimal_accel(dest: Path, suffix: str) -> Path:
+    if os.name == "nt":
+        pytest.skip("minimal C smoke helper is POSIX-only")
+    cc_parts = shlex.split(sysconfig.get_config_var("CC") or "")
+    ld_parts = shlex.split(sysconfig.get_config_var("LDSHARED") or "")
+    if not cc_parts or not ld_parts or shutil.which(cc_parts[0]) is None:
+        pytest.skip("C compiler unavailable for native strict-import smoke test")
+    dest.mkdir(parents=True, exist_ok=True)
+    source = dest / "_accel.c"
+    obj = dest / "_accel.o"
+    out = dest / ("_accel" + suffix)
+    source.write_text(
+        "#include <Python.h>\n"
+        "static struct PyModuleDef dq_accel = {\n"
+        "    PyModuleDef_HEAD_INIT, \"_accel\", NULL, -1, NULL\n"
+        "};\n"
+        "PyMODINIT_FUNC PyInit__accel(void) {\n"
+        "    return PyModule_Create(&dq_accel);\n"
+        "}\n", encoding="utf-8")
+    include = sysconfig.get_paths()["include"]
+    subprocess.run([*cc_parts, f"-I{include}", "-fPIC", "-c", str(source),
+                    "-o", str(obj)], check=True, capture_output=True, text=True)
+    subprocess.run([*ld_parts, str(obj), "-o", str(out)], check=True,
+                   capture_output=True, text=True)
+    return out
+
+
+def _write_runtime_native_wheel(dest: Path, accel: Path | None,
+                                suffix: str, *, fake_bytes: bool = False) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    path = dest / f"dragon_quant-1.2.3-{_host_tag()}.whl"
+    runtime_files = (
+        "dragon_quant/__init__.py",
+        "dragon_quant/_version.py",
+        "dragon_quant/infra/__init__.py",
+        "dragon_quant/infra/models.py",
+        "dragon_quant/infra/native/__init__.py",
+        "dragon_quant/infra/native/replay/__init__.py",
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("web_ui/dist/index.html", "<!doctype html>")
+        for relative in runtime_files:
+            source = REPO / relative
+            if source.is_file():
+                archive.write(source, relative)
+            else:
+                archive.writestr(relative, "")
+        member = f"dragon_quant/infra/native/replay/_accel{suffix}"
+        if fake_bytes:
+            archive.writestr(member, b"not a native extension")
+        elif accel is not None:
+            archive.write(accel, member)
+    return path
+
+
+def test_native_strict_import_smoke_runs_from_unpacked_wheel(tmp_path):
+    publish_pypi, _, Runner = _release_modules()
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    accel = _compile_minimal_accel(tmp_path / "build", suffix)
+    staging = _write_native_staging(tmp_path / "fixture")
+    wheel = _write_runtime_native_wheel(
+        tmp_path / "dist", accel, suffix)
+    sdist = _write_native_sdist(tmp_path / "dist")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    publish_pypi.verify_package_boundary(
+        staging, [wheel, sdist], python=sys.executable,
+        runner=Runner(cwd=run_dir))
+
+
+def test_native_smoke_rejects_non_loadable_extension(tmp_path):
+    publish_pypi, ReleaseError, Runner = _release_modules()
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    staging = _write_native_staging(tmp_path / "fixture")
+    wheel = _write_runtime_native_wheel(
+        tmp_path / "dist", None, suffix, fake_bytes=True)
+    sdist = _write_native_sdist(tmp_path / "dist")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    with pytest.raises(ReleaseError) as caught:
+        publish_pypi.verify_package_boundary(
+            staging, [wheel, sdist], python=sys.executable,
+            runner=Runner(cwd=run_dir))
+    assert caught.value.stage == "verify"
+
+
+def _enable_native_fixture(fixture: ReleaseFixture) -> None:
+    pyproject = fixture.repo / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").rstrip() + "\n"
+        + NATIVE_PYPROJECT_SECTIONS, encoding="utf-8")
+    for relative, content in NATIVE_SOURCE_FILES.items():
+        path = fixture.repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    fixture.git("add", "-A")
+    fixture.git("commit", "-q", "-m", "native layout")
+
+
+def _native_release_env(fixture: ReleaseFixture, *, broken: str = "") -> dict:
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    extra = {
+        "TWINE_PASSWORD": "x",
+        "FAKE_PY_NATIVE": "1",
+        "FAKE_PY_NATIVE_SUFFIX": suffix,
+        "FAKE_PY_NATIVE_TAG": _host_tag(),
+    }
+    if broken:
+        extra["FAKE_PY_NATIVE_BROKEN"] = broken
+    return fixture.env(extra=extra)
+
+
+def test_native_staging_release_publishes_platform_wheel(tmp_path):
+    fixture = ReleaseFixture(tmp_path)
+    _enable_native_fixture(fixture)
+    result = fixture.run(*_pypi_args(), "--yes",
+                         env=_native_release_env(fixture))
+    assert result.returncode == 0, result.stderr
+    uploads = _upload_calls(fixture)
+    assert len(uploads) == 1
+    names = {Path(arg).name for arg in uploads[0]["argv"][3:]}
+    assert f"dragon_quant-1.2.3-{_host_tag()}.whl" in names
+    assert "dragon_quant-1.2.3.tar.gz" in names
+    smoke = [call for call in fixture.py_calls()
+             if call["argv"][:1] == ["-I"]]
+    assert len(smoke) == 2, "prepare 与 verify 阶段都必须执行 native 门禁"
+    assert fixture.git("tag", "--list").stdout.strip() == "v1.2.3"
+
+
+def test_native_resume_rechecks_gate_during_verify(tmp_path):
+    fixture = ReleaseFixture(tmp_path)
+    _enable_native_fixture(fixture)
+    first_env = _native_release_env(fixture)
+    first_env["FAKE_PY_FAIL_TWINE"] = "1"
+    first = fixture.run(*_pypi_args(), "--yes", env=first_env)
+    assert first.returncode == 1
+    assert fixture.state()["steps"]["verify"]["done"] is True
+    assert len([call for call in fixture.py_calls()
+                if call["argv"][:1] == ["-I"]]) == 2
+
+    second = fixture.run(*_pypi_args(), "--resume", "--yes",
+                         env=_native_release_env(fixture))
+    assert second.returncode == 0, second.stderr
+    assert len([call for call in fixture.py_calls()
+                if call["argv"][:1] == ["-I"]]) == 3
+
+
+@pytest.mark.parametrize("broken,needle", [
+    ("missing_ext", "缺少当前平台编译的 native 扩展"),
+    ("pure", "不兼容当前发布解释器"),
+    ("sdist_hook", "sdist 缺少 native 构建所需文件"),
+    ("sdist_source", "sdist 缺少 native 构建所需文件"),
+])
+def test_native_broken_build_blocks_before_upload_or_tags(tmp_path, broken, needle):
+    fixture = ReleaseFixture(tmp_path)
+    _enable_native_fixture(fixture)
+    before_head = fixture.git("rev-parse", "HEAD").stdout.strip()
+    result = fixture.run(*_pypi_args(), "--yes",
+                         env=_native_release_env(fixture, broken=broken))
+    assert result.returncode == 1
+    assert needle in result.stderr
+    assert _upload_calls(fixture) == []
+    assert fixture.git("tag", "--list").stdout.strip() == ""
+    assert fixture.git("rev-parse", "HEAD").stdout.strip() == before_head
 
 
 def test_non_resume_refuses_unfinished_batch(tmp_path):

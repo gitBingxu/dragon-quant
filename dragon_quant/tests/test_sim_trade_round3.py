@@ -368,7 +368,7 @@ def _write_active_user_record(account: str, selection, source_identity: dict,
         "stop_requested": False, "stopped_at": None,
         "trade_date": DAY, "log_path": "", "error": "",
         "stage": "running", "cycles": 1,
-        "local_strategy_id": "user:example_momentum",
+        "local_strategy_id": str(getattr(selection, "strategy_id", "user:example_momentum")),
         "strategy_params_hash": strategy_identity(selection)["strategy_params_hash"],
         "source_identity": source_identity,
         "runtime_strategy_ref": runtime_ref,
@@ -505,6 +505,70 @@ def test_f3_user_source_change_not_misreported_and_no_snapshot_for_status_check(
             selection=selection.to_dict())
         assert checked["ok"] is True, checked
         assert checked["local_strategy_id"] == "user:example_momentum"
+    finally:
+        lease.release()
+        runtime_clock.set_clock(prev)
+
+
+def test_account_defaults_change_rejects_duplicate_start_without_replacing(
+        tmp_path):
+    from dragon_quant.workspace import main as ws_main, snapshots
+    from dragon_quant.infra.storage.lock import process_lock
+
+    root = tmp_path / "ws-defaults-dup"
+    ws_main.init_workspace(str(root), register=False)
+    descriptor = root / "strategies" / "example_momentum" / "strategy.json"
+    data = json.loads(descriptor.read_text(encoding="utf-8"))
+    data["account_defaults"] = {"max_daily_buys": 2}
+    descriptor.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    selection = ws_main.resolve_selection(str(root), "user:example_momentum")
+    ref = snapshots.publish_snapshot(
+        selection.workspace, selection.descriptor, selection.parameters)
+    source_id = strategy_source_identity(selection)
+    account = "acct-f3-defaults"
+    prev = _freeze(f"{DAY}T09:31:00+08:00")
+    cfg = SimAccountConfig(account_id=account, token="tok-f3-defaults",
+                           strategy_id="strat-1",
+                           endpoint="127.0.0.1:7001", sidecar_cmd="")
+    _write_active_user_record(account, selection, source_id, ref)
+    lease = lifecycle.RunLease(account, "run-f3")
+    lease.acquire()
+    try:
+        with process_lock(lifecycle.run_lock_path(account),
+                          busy_error=RuntimeError):
+            calls = []
+
+            def launcher(**kwargs):
+                calls.append(1)
+                raise AssertionError("must not spawn")
+
+            same = lifecycle.start_run(
+                cfg, selection=selection.to_dict(),
+                launcher=launcher, startup_timeout=0.1)
+            assert same["ok"] is True
+            assert same["already_running"] is True
+            assert calls == []
+
+            data["account_defaults"] = {"max_daily_buys": 3}
+            descriptor.write_text(json.dumps(data, ensure_ascii=False),
+                                  encoding="utf-8")
+            changed_selection = ws_main.resolve_selection(
+                str(root), "user:example_momentum")
+            changed = lifecycle.start_run(
+                cfg, selection=changed_selection.to_dict(),
+                launcher=launcher, startup_timeout=0.1)
+            assert changed["ok"] is False
+            assert changed["strategy_mismatch"] is True
+            assert changed["run_id"] == "run-f3"
+            assert changed["existing_params_hash"] == \
+                strategy_identity(selection)["strategy_params_hash"]
+            assert changed["requested_params_hash"] == \
+                strategy_identity(changed_selection)["strategy_params_hash"]
+            assert changed["requested_params_hash"] != \
+                changed["existing_params_hash"]
+            assert calls == []
+            record, _ = lifecycle._read_json(lifecycle.record_path(account))
+            assert record["run_id"] == "run-f3"
     finally:
         lease.release()
         runtime_clock.set_clock(prev)

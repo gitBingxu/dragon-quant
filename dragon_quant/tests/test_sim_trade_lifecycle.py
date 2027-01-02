@@ -468,12 +468,13 @@ def test_hidden_worker_env_missing_or_bad_nonce_and_launch_env_no_token(tmp_path
 # ── worker 校验/失败/脱敏（受管执行主流程）──────────────────────────────
 
 def _write_managed_record(account: str, *, config=None, selection=None,
+                          workspace=None, strategy=None,
                           trade_date="2026-09-07", poll_seconds=60):
     run_id = "run-" + account
     nonce = "nonce-" + account
     frozen = {
         "poll_seconds": poll_seconds,
-        "workspace": None, "strategy": None,
+        "workspace": workspace, "strategy": strategy,
         "strategy_params": None, "selection": selection,
         "config": config or {
             "account_id": account, "strategy_id": "strat-1",
@@ -1770,6 +1771,60 @@ def _path_eq_bytes(path: Path, expected: bytes) -> bool:
         return path.read_bytes() == expected
     except OSError:
         return False
+
+
+def test_worker_rejects_account_defaults_selection_changed(tmp_path):
+    from dragon_quant.sim_trade import worker
+    from dragon_quant.workspace import main as ws_main
+
+    prev = _freeze("2026-09-07T09:30:00+08:00")
+    try:
+        root = tmp_path / "ws-defaults-worker"
+        ws_main.init_workspace(str(root), register=False)
+        descriptor = (root / "strategies" / "example_momentum"
+                      / "strategy.json")
+        data = json.loads(descriptor.read_text(encoding="utf-8"))
+        data["account_defaults"] = {"max_daily_buys": 2}
+        descriptor.write_text(json.dumps(data, ensure_ascii=False),
+                              encoding="utf-8")
+        selection = ws_main.resolve_selection(
+            str(root), "user:example_momentum")
+        account = "acct-lc-defaults-worker"
+        run_id, nonce = _write_managed_record(
+            account, selection=selection.to_dict(), workspace=str(root),
+            strategy="user:example_momentum")
+
+        data["account_defaults"] = {"max_daily_buys": 3}
+        descriptor.write_text(json.dumps(data, ensure_ascii=False),
+                              encoding="utf-8")
+        lines: list[str] = []
+        broker_called: list[int] = []
+
+        def broker_factory():
+            broker_called.append(1)
+            raise AssertionError("selection_changed 后不得构造 broker")
+
+        env = {
+            "DQ_SIM_TRADE_ACCOUNT_ID": account,
+            "DQ_SIM_TRADE_RUN_ID": run_id,
+            "DQ_SIM_TRADE_NONCE": nonce,
+            "DQ_JIMENG_ACCOUNT_ID": account,
+            "DQ_JIMENG_TOKEN": TOKEN,
+            "DQ_JIMENG_STRATEGY_ID": "strat-1",
+            "DQ_JIMENG_ENDPOINT": "127.0.0.1:7001",
+            "DQ_JIMENG_SIDECAR_CMD": "",
+        }
+        code = worker.execute(env=env, out=lines.append,
+                              broker_factory=broker_factory)
+        assert code == 1
+        blob = "\n".join(lines)
+        assert "策略选择在启动过程中已变化" in blob
+        assert broker_called == []
+        assert TOKEN not in blob
+        record, _ = lifecycle._read_json(lifecycle.record_path(account))
+        assert record["state"] == "failed"
+    finally:
+        _unfreeze(prev)
 
 
 def test_f3_worker_rechecks_current_record_before_dispatch_and_preserves_new_record(

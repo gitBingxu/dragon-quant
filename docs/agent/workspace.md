@@ -28,6 +28,25 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 - 内建默认：`StrategyConfig` 默认为 `strategy_name=builtin:bs_optimized`、`require_rising_ma5=True`（单一真值）；`resolve_selection` 只合并 workspace 保存覆盖项 < 本次显式参数（不再维护第二份 profile 默认）。生效 `cfg` 与冻结引用始终一致（内建冻结本次生效 cfg 的 `params`/`params_hash`）。重建旧配置/退役策略名且缺 `require_rising_ma5` 时保留旧默认 `False`。
 - 每次任务启动时解析并冻结一次；运行中切换不影响本次任务。
 
+## 账户默认参数（account_defaults）
+
+- `strategy.json` 顶层可选对象，用于为新启动的账户引擎任务提供默认账户配置；方案见 [2027-01-01-strategy-account-defaults](../solutions/2027-01-01-strategy-account-defaults.md)。
+- 首期 schema 严格：仅允许 `max_daily_buys`，值必须为严格正整数（拒绝 `true`/`false`、`null`、数字字符串、浮点如 `2.0`、`0`、负数与未知键）；`account_defaults` 缺失或 `{}` 合法且等价于未声明（沿用 `StrategyConfig.max_daily_buys` 默认 `1`）。校验在 `load_user_descriptor` 只读 JSON 完成，不导入用户 Python；错误进入 descriptor `errors`，`workspace check` / `strategy list` / `resolve_selection` 显式失败。
+- 最小示例：
+
+```json
+{
+  "id": "user:my_strategy",
+  "label": "My Strategy",
+  "sdk_version": 1,
+  "account_defaults": {"max_daily_buys": 2}
+}
+```
+
+- 它只作为账户引擎默认层，不是策略实例参数：不进入 `selection.parameters`、`strategy_ref.params` / `params_hash` / `manifest.params`，也不传给 `create_strategy(params)`。普通 `parameters` schema 默认、workspace `selected_parameters` 与 Web `strategy_parameters` 仍只作策略参数，**不映射**为账户配置；不按策略 ID 硬编码默认。
+- 优先级（`workspace/account_defaults.py::resolve_account_params` 唯一真值）：内建保持既有 `selection.parameters < 显式 strategy_params` 分支且忽略 `account_defaults`；用户策略为 `descriptor.account_defaults < 显式 strategy_params`（CLI `--config`、API `strategy_params`），显式非法值仍由 `StrategyConfig.from_dict` 报错，不被默认层掩盖；显式 `max_daily_buys: 1` 可覆盖策略默认 `2`。CLI/Web 新任务与 `review-account`、`buy` / `sell` 共享配置、`sim-trade` 新实例共用该解析。
+- `StrategyDescriptor.account_defaults` 缺省 `{}`；仅非空时在 descriptor / `StrategySelection.to_dict()` 输出，旧策略与旧冻结记录形状不变。`freeze_strategy` 冻结整个 `strategy.json`，因此新增/修改该字段会改变文件哈希并产生新 `snapshot_id`；旧快照缺字段按 `{}` 兼容，旧 `strategy_ref` 与增量续算仍按基准 run 的 `strategy_params_json` 及冻结引用执行，不读取当前 `account_defaults`。只影响新任务，运行中会话不热切换（sim-trade 修改后须停止旧实例并重新 start/run）。
+
 ## 执行接入（统一运行时）
 
 - `TradingEngine` / `SignalEngine` 通过 `review_account/strategy/runtime.py` 拿决策：
@@ -91,3 +110,11 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 
 - `UserStrategyRuntime` 证据通道区分合法单票/单日缺失与基础设施故障：读取异常、`factor_reader=None`、证据冻结版本缺失/与注册表不一致、非法/错误因子状态（`version_not_frozen`/`factor_read_error`/`available_at 无法解析` 等）→ 抛 `EvidenceFactorError`（`StrategyRuntimeError` 子类，显式失败，不降级 MISSING）；仅正常缺失（无行/不可用）交策略按旧预算跳过双证据上限。`evaluate_exit` 仍不读取证据通道，卖出独立。
 - 证据 prep 读取日期必须等于“引擎权威交易日历”中严格早于决策日 T 的最近交易日，并与候选 `entry_priority.prep.source_date` 精确匹配；运行时通过 `set_trading_calendar`/构造参数接收权威日历（`AccountSimulator`、`LiveTrader`、`live_buy_intents`、影子账户帧注入）。日历缺失、首日无前交易日或 source_date 陈旧（T-2/T-N）时不读库（`prep_strict_prev_unavailable`/`prep_source_date_not_strict_prev`），不按自然日/最近快照替代。
+
+## 2027-01-02 worker 流协议与原生 acceleration 集成（workspace）
+
+- **SDK 公共 API 不变**：`strategy_sdk` 版本仍为 `SDK_VERSION=1`、冻结/校验/Intent 语义不变；仅内部标量快速路径与 worker Context 传输优化。用户策略仍在独立 `workspace/worker.py` 子进程执行，父进程（含 Web）不执行用户代码。
+- **协议范围与兼容**：worker 同时接受 `protocol=1` 与 `protocol=2`；父端默认保持 v1 握手/完整 Context。v2 流式仅在历史回放路径显式开启（`review_account` 全量 `run_review_account` 与增量 `run_incremental_review_account`），`live_trade`、continuous (`build_runtime_from_frozen_ref`)、`research experiments` 等默认 v1；`make_worker_factory(..., stream_protocol=True)` 为内部装配开关，`DQ_WORKER_PROTOCOL=1` 强制 v1 回退、`=2` 仅在原生可用时强制 v2（内部/测试）。旧 v1 worker 拒绝 v2 init 时父端自动回退 v1 握手；新 worker 也接受旧父端 v1 请求。
+- **Context 一致性与快照**：冻结身份、PIT 裁剪、`hist_rows`/`intraday_bars` 时点切片、键序与冻结只读结构语义不变。v2 history 块/分时前缀仅对可验证的平坦标量行或 exact `KBar` 字段快照复用 token；逐事件严格比较类型/符号/键序/内容（含 `1` vs `1.0`、`bool` vs `int`、`0.0` vs `-0.0`），原地修改同一 KBar 或截断/变化内容会刷新；嵌套/自定义/mapping/非有限值在非 strict 下安全退回 v1 完整 Context（strict 下按原生拒绝输入显式失败）。
+- **协议错误与重同步**：worker 仅在 Context 重建阶段发 `error_code` 的协议错误（`unknown_history`/`unknown_intraday`/非法 count 或载荷）；父端仅对 `unknown_*` 最多一次清空流缓存重同步。策略求值自身异常不带 `error_code`，即使消息含同名子串也不重试；未知 intraday token 携带 delta 不予接受为完整流，count 严格校验且无部分 append 污染。worker `_freeze_value` 在 strict 原生模式下不吞 `NativeExtensionError`（缺失扩展或拒绝输入明确失败）。
+- **可选原生构建与 fallback**：`pyproject.toml` 的 `[tool.setuptools.ext-modules]` 声明可选 `dragon_quant.infra.native.replay._accel` 扩展（源码 `dragon_quant/infra/native/replay/_accel.c`，编译旗标由 build-only `dragon_quant.infra.native._build.NativeBuildExt` 提供；无编译器时 source 安装仍成功，运行纯 Python fallback）。业务层只经公共门面 `from dragon_quant.infra.native import replay` 调用，不直接 import 私有 `_accel`。生成 `.so/.pyd` 位于 `dragon_quant/infra/native/**/` 并被 `.gitignore` 精确忽略。`DQ_DISABLE_NATIVE=1` 强制 fallback，`DQ_NATIVE_REQUIRED=1` 明确失败；非 strict 的 C 拒绝输入走真实 Python 实现。当前仅本机 macOS arm64 / CPython 3.14.8 实测，未声明 Linux/Windows 已编译验证。

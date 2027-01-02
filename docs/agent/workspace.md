@@ -110,3 +110,11 @@ snapshots/                # 运行时冻结快照（<sha256>/manifest.json + 源
 
 - `UserStrategyRuntime` 证据通道区分合法单票/单日缺失与基础设施故障：读取异常、`factor_reader=None`、证据冻结版本缺失/与注册表不一致、非法/错误因子状态（`version_not_frozen`/`factor_read_error`/`available_at 无法解析` 等）→ 抛 `EvidenceFactorError`（`StrategyRuntimeError` 子类，显式失败，不降级 MISSING）；仅正常缺失（无行/不可用）交策略按旧预算跳过双证据上限。`evaluate_exit` 仍不读取证据通道，卖出独立。
 - 证据 prep 读取日期必须等于“引擎权威交易日历”中严格早于决策日 T 的最近交易日，并与候选 `entry_priority.prep.source_date` 精确匹配；运行时通过 `set_trading_calendar`/构造参数接收权威日历（`AccountSimulator`、`LiveTrader`、`live_buy_intents`、影子账户帧注入）。日历缺失、首日无前交易日或 source_date 陈旧（T-2/T-N）时不读库（`prep_strict_prev_unavailable`/`prep_source_date_not_strict_prev`），不按自然日/最近快照替代。
+
+## 2027-01-02 worker 流协议与原生 acceleration 集成（workspace）
+
+- **SDK 公共 API 不变**：`strategy_sdk` 版本仍为 `SDK_VERSION=1`、冻结/校验/Intent 语义不变；仅内部标量快速路径与 worker Context 传输优化。用户策略仍在独立 `workspace/worker.py` 子进程执行，父进程（含 Web）不执行用户代码。
+- **协议范围与兼容**：worker 同时接受 `protocol=1` 与 `protocol=2`；父端默认保持 v1 握手/完整 Context。v2 流式仅在历史回放路径显式开启（`review_account` 全量 `run_review_account` 与增量 `run_incremental_review_account`），`live_trade`、continuous (`build_runtime_from_frozen_ref`)、`research experiments` 等默认 v1；`make_worker_factory(..., stream_protocol=True)` 为内部装配开关，`DQ_WORKER_PROTOCOL=1` 强制 v1 回退、`=2` 仅在原生可用时强制 v2（内部/测试）。旧 v1 worker 拒绝 v2 init 时父端自动回退 v1 握手；新 worker 也接受旧父端 v1 请求。
+- **Context 一致性与快照**：冻结身份、PIT 裁剪、`hist_rows`/`intraday_bars` 时点切片、键序与冻结只读结构语义不变。v2 history 块/分时前缀仅对可验证的平坦标量行或 exact `KBar` 字段快照复用 token；逐事件严格比较类型/符号/键序/内容（含 `1` vs `1.0`、`bool` vs `int`、`0.0` vs `-0.0`），原地修改同一 KBar 或截断/变化内容会刷新；嵌套/自定义/mapping/非有限值在非 strict 下安全退回 v1 完整 Context（strict 下按原生拒绝输入显式失败）。
+- **协议错误与重同步**：worker 仅在 Context 重建阶段发 `error_code` 的协议错误（`unknown_history`/`unknown_intraday`/非法 count 或载荷）；父端仅对 `unknown_*` 最多一次清空流缓存重同步。策略求值自身异常不带 `error_code`，即使消息含同名子串也不重试；未知 intraday token 携带 delta 不予接受为完整流，count 严格校验且无部分 append 污染。worker `_freeze_value` 在 strict 原生模式下不吞 `NativeExtensionError`（缺失扩展或拒绝输入明确失败）。
+- **可选原生构建与 fallback**：`setup.py` 的 C 扩展为可选（无编译器时 source 安装仍成功，运行纯 Python fallback）；生成 `.so/.pyd` 被 `.gitignore` 精确忽略。`DQ_DISABLE_NATIVE=1` 强制 fallback，`DQ_NATIVE_REQUIRED=1` 明确失败；非 strict 的 C 拒绝输入走真实 Python 实现。当前仅本机 macOS arm64 / CPython 3.14.8 实测，未声明 Linux/Windows 已编译验证。

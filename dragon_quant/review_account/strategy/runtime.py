@@ -12,10 +12,14 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import date
 from typing import Optional
+
+from dragon_quant import native_bridge
 
 from dragon_quant.review_account.models import Position, StrategyConfig
 from dragon_quant.review_account.strategy.main import evaluate_buy, evaluate_sell
@@ -23,8 +27,10 @@ from dragon_quant.strategy_sdk import (
     FACTOR_STATUS_MISSING,
     StrategyContext,
     StrategyIntent,
+    context_to_payload,
     validate_intent,
 )
+from dragon_quant.strategy_sdk import types as sdk_types
 from dragon_quant.workspace.config import (
     BUILTIN_STRATEGY_ID,
     LEGACY_BUILTIN_STRATEGY_ID,
@@ -57,6 +63,18 @@ class StrategyRuntimeError(ValueError, RuntimeError):
     def __init__(self, strategy_id: str, message: str):
         self.strategy_id = strategy_id
         super().__init__(f"策略 {strategy_id} 执行失败：{message}")
+
+
+class WorkerProtocolError(StrategyRuntimeError):
+    """worker 在 Context 重建阶段返回的显式协议错误（带 error_code）。
+
+    只有这类显式协议错误允许触发一次流状态重同步；策略自身求值异常即使文案
+    含同名子串也走普通 ``StrategyRuntimeError``，绝不重试。
+    """
+
+    def __init__(self, strategy_id: str, code: str, message: str):
+        self.code = code
+        super().__init__(strategy_id, message or code)
 
 
 class EvidenceFactorError(StrategyRuntimeError):
@@ -567,17 +585,82 @@ class UserStrategyRuntime:
 # ─── 独立进程 worker 运行时（Web 执行用户代码的唯一入口） ────────────────
 
 
+class _LegacyProtocolFallback(Exception):
+    """v2 内容快照不支持该输入时，本事件安全退回旧 v1 完整 Context 协议。"""
+
+
+class _WorkerContext:
+    """Raw per-event context handed to the worker serializer (no parent freeze)."""
+
+    __slots__ = ("timestamp", "trade_date", "phase", "candidate", "row",
+                 "position", "account", "parameters", "factors",
+                 "raw_intraday_bars", "raw_row")
+
+    def __init__(self, *, timestamp, trade_date, phase, candidate, row,
+                 position, account, parameters, factors, raw_intraday_bars,
+                 raw_row):
+        self.timestamp = timestamp
+        self.trade_date = trade_date
+        self.phase = phase
+        self.candidate = candidate
+        self.row = row
+        self.position = position
+        self.account = account
+        self.parameters = parameters
+        self.factors = factors
+        self.raw_intraday_bars = raw_intraday_bars
+        self.raw_row = raw_row
+
+
+def _raw_intraday_prefix(bars, timestamp: int) -> list:
+    """Same timestamp cutoff as _safe_intraday_bars, keeping raw bar objects."""
+    result = []
+    for bar in bars or []:
+        bar_timestamp = getattr(bar, "timestamp", None)
+        if isinstance(bar, dict):
+            bar_timestamp = bar.get("timestamp", bar_timestamp)
+        if bar_timestamp is not None and int(bar_timestamp) > int(timestamp):
+            continue
+        result.append(bar)
+    return result
+
+
+def _worker_sanitize_row(row: Optional[dict], *, phase: str,
+                         timestamp: int) -> tuple[Optional[dict], list]:
+    """sanitize_row_for_context without eagerly converting intraday bars."""
+    if row is None:
+        return None, []
+    if row.get("data_quality") == "daily_fallback" and phase == "open":
+        sanitized = {key: row[key] for key in _DAILY_FALLBACK_OPEN_FIELDS if key in row}
+    else:
+        sanitized = dict(row)
+    raw_bars = _raw_intraday_prefix(row.get("intraday_bars"), timestamp)
+    # Placeholder: protocol v2 streams/freezes the intraday prefix separately
+    # while preserving key presence and insertion order.
+    sanitized["intraday_bars"] = None
+    return sanitized, raw_bars
+
+
 class WorkerUserStrategyRuntime(UserStrategyRuntime):
     """在独立子进程中执行用户策略；父进程只收发版本化 JSON。
 
     因子读取仍在本进程（只读存储，不执行用户代码）；用户代码异常/超时/坏输出
     显式失败并清理子进程。worker 不是安全沙箱。
+
+    协议：优先协商 v2（能力 history_ref_v1/intraday_stream_v1：完整历史块每个
+    实际历史视图只发送/冻结一次，分时按前缀增量发送）；旧 worker 拒绝 v2 时
+    回退 v1 逐事件完整 Context（保持旧协议兼容）。
     """
+
+    _HISTORY_CACHE_LIMIT = 64
+    _INTRADAY_CACHE_LIMIT = 64
+    _RESYNC_CODES = frozenset({"unknown_history", "unknown_intraday"})
 
     def __init__(self, *, selection, controls: StrategyConfig, init_payload: dict,
                  factor_reader=None, strategy_ref=None, required_factors=None,
                  factor_versions=None, evidence_factors=None,
-                 trading_calendar=None, timeout: float = 20.0):
+                 trading_calendar=None, timeout: float = 20.0,
+                 stream_protocol: bool = False):
         super().__init__(selection=selection, instance=None, controls=controls,
                          factor_reader=factor_reader, strategy_ref=strategy_ref,
                          required_factors=required_factors,
@@ -590,6 +673,16 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
         import threading
 
         self.timeout = timeout
+        self._stream_protocol = bool(stream_protocol)
+        self._init_payload = dict(init_payload)
+        self._protocol = 1
+        self._capabilities: frozenset = frozenset()
+        self._wire_bytes = 0
+        self._wire_messages = 0
+        self._wire_evals = 0
+        self._next_token = 0
+        self._history_cache: OrderedDict = OrderedDict()
+        self._intraday_cache: OrderedDict = OrderedDict()
         self._queue: "queue.Queue" = queue.Queue()
         self._proc = subprocess.Popen(
             [sys.executable, "-m", "dragon_quant.workspace.worker"],
@@ -598,11 +691,55 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
         try:
-            self._send({"op": "init", "protocol": 1, **init_payload})
-            self._recv()
+            self._init_worker(init_payload)
         except Exception:
             self.close()
             raise
+
+    def _reset_stream_state(self) -> None:
+        """Bounded per-worker protocol caches; cleared on init/resync."""
+        self._history_cache = OrderedDict()
+        self._intraday_cache = OrderedDict()
+
+    def _init_worker(self, init_payload: dict) -> None:
+        self._reset_stream_state()
+        forced = os.environ.get("DQ_WORKER_PROTOCOL", "").strip()
+        requested = bool(getattr(self, "_stream_protocol", False))
+        want_v2 = requested or forced == "2"
+        if forced == "1" or (want_v2 and not native_bridge.available()):
+            want_v2 = False
+        if not want_v2:
+            # Legacy v1 handshake is the default for non-replay paths and the
+            # compatibility/fault fallback for every deployment.
+            self._send({"op": "init", "protocol": 1, **init_payload})
+            reply = self._recv()
+            self._protocol = int(reply.get("protocol") or 1)
+            self._capabilities = frozenset(reply.get("capabilities") or ())
+            return
+        self._send({"op": "init", "protocol": 2,
+                    "capabilities": ["history_ref_v1", "intraday_stream_v1"],
+                    **init_payload})
+        try:
+            reply = self._recv()
+        except StrategyRuntimeError as exc:
+            # Old worker (protocol 1) rejects protocol 2 without dying; retry
+            # the legacy handshake so mixed-version deployments keep working.
+            if "协议版本不兼容" not in str(exc) and "协议不兼容" not in str(exc):
+                raise
+            self._send({"op": "init", "protocol": 1, **init_payload})
+            reply = self._recv()
+            self._protocol = int(reply.get("protocol") or 1)
+            self._capabilities = frozenset(reply.get("capabilities") or ())
+            return
+        protocol = int(reply.get("protocol") or 1)
+        capabilities = frozenset(reply.get("capabilities") or ())
+        required = frozenset({"history_ref_v1", "intraday_stream_v1"})
+        if protocol == 2 and required <= capabilities:
+            self._protocol = 2
+            self._capabilities = capabilities
+        else:
+            self._protocol = 1
+            self._capabilities = capabilities
 
     def _read_loop(self) -> None:
         try:
@@ -616,7 +753,12 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
 
         try:
             assert self._proc.stdin is not None
-            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            text = json.dumps(payload, ensure_ascii=False) + "\n"
+            self._wire_bytes += len(text.encode("utf-8"))
+            self._wire_messages += 1
+            if payload.get("op") == "eval":
+                self._wire_evals += 1
+            self._proc.stdin.write(text)
             self._proc.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
             raise StrategyRuntimeError(self.strategy_id, f"worker 进程已退出：{exc}") from exc
@@ -639,15 +781,207 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
             self.close()
             raise StrategyRuntimeError(self.strategy_id, f"worker 返回坏 JSON：{exc}") from exc
         if not reply.get("ok"):
+            error_code = reply.get("error_code")
+            if error_code:
+                raise WorkerProtocolError(
+                    self.strategy_id, str(error_code),
+                    str(reply.get("error") or error_code))
             raise StrategyRuntimeError(self.strategy_id, str(reply.get("error")))
         return reply
 
-    def _call(self, method: str, ctx: StrategyContext):
-        from dragon_quant.strategy_sdk import context_to_payload
+    def _context(self, *, candidate, row, position, account, trade_date,
+                 timestamp, phase, factors):
+        if self._protocol == 2:
+            sanitized, raw_bars = _worker_sanitize_row(
+                row, phase=phase, timestamp=timestamp)
+        else:
+            sanitized = sanitize_row_for_context(row, phase=phase,
+                                                 timestamp=timestamp)
+            raw_bars = None
+        return _WorkerContext(
+            timestamp=int(timestamp),
+            trade_date=str(trade_date),
+            phase=str(phase),
+            candidate=candidate or {},
+            row=sanitized,
+            position=position,
+            account=account or {},
+            parameters=dict(self.parameters),
+            factors=factors,
+            raw_intraday_bars=raw_bars,
+            raw_row=row)
 
+    def _legacy_eval_payload(self, kind: str, ctx, *,
+                             resanitize: bool = False) -> dict:
+        if isinstance(ctx, StrategyContext):
+            context = ctx
+        else:
+            row = ctx.row
+            if resanitize:
+                row = sanitize_row_for_context(
+                    getattr(ctx, "raw_row", None),
+                    phase=ctx.phase, timestamp=ctx.timestamp)
+            context = StrategyContext.build(
+                timestamp=ctx.timestamp, trade_date=ctx.trade_date,
+                phase=ctx.phase, candidate=ctx.candidate, row=row,
+                position=ctx.position, account=ctx.account,
+                parameters=ctx.parameters, factors=ctx.factors)
+        return {"op": "eval", "kind": kind,
+                "context": context_to_payload(context)}
+
+    @staticmethod
+    def _context_code(ctx) -> str:
+        for source in (getattr(ctx, "candidate", None),
+                       getattr(ctx, "position", None)):
+            if isinstance(source, Mapping):
+                code = source.get("code")
+                if code:
+                    return str(code)
+        return ""
+
+    def _history_message(self, code: str, day, hist_rows: list) -> dict:
+        key = (code, day)
+        entry = self._history_cache.get(key)
+        if entry is not None:
+            equal = native_bridge.rows_equal_flat(entry["rows"], hist_rows)
+            if equal is None:
+                raise _LegacyProtocolFallback()
+            if equal:
+                self._history_cache.move_to_end(key)
+                return {"token": entry["token"]}
+        # Only verified flat-scalar dict rows are cached/snapshotted; nested or
+        # special values safely fall back to the legacy full-context protocol.
+        snapshot = native_bridge.copy_rows_flat(hist_rows)
+        if snapshot is None:
+            raise _LegacyProtocolFallback()
+        token = self._next_token
+        self._next_token += 1
+        self._history_cache[key] = {"token": token, "rows": snapshot}
+        self._history_cache.move_to_end(key)
+        while len(self._history_cache) > self._HISTORY_CACHE_LIMIT:
+            self._history_cache.popitem(last=False)
+        payload_rows = native_bridge.copy_rows(
+            snapshot, lambda value: [dict(row) for row in value])
+        return {"token": token, "rows": payload_rows}
+
+    def _intraday_message(self, code: str, day, raw_bars: list) -> Optional[dict]:
+        key = (code, day)
+        if not raw_bars:
+            self._intraday_cache.pop(key, None)
+            return None
+        entry = self._intraday_cache.get(key)
+        if entry is not None:
+            snapshots = entry["snapshots"]
+            if len(raw_bars) >= len(snapshots):
+                match = native_bridge.bar_prefix_match(raw_bars, snapshots)
+                if match is None:
+                    raise _LegacyProtocolFallback()
+                if match:
+                    new_bars = raw_bars[len(snapshots):]
+                    if new_bars:
+                        new_snapshots = native_bridge.bar_snapshots(new_bars)
+                        if new_snapshots is None:
+                            raise _LegacyProtocolFallback()
+                        message = {"token": entry["token"],
+                                   "count": len(raw_bars),
+                                   "bars": sdk_types._plain(
+                                       [_freeze_bar(bar) for bar in new_bars])}
+                        snapshots.extend(new_snapshots)
+                    else:
+                        message = {"token": entry["token"],
+                                   "count": len(raw_bars)}
+                    self._intraday_cache.move_to_end(key)
+                    return message
+        snapshots = native_bridge.bar_snapshots(raw_bars)
+        if snapshots is None:
+            raise _LegacyProtocolFallback()
+        bars_plain = sdk_types._plain([_freeze_bar(bar) for bar in raw_bars])
+        token = self._next_token
+        self._next_token += 1
+        self._intraday_cache[key] = {"token": token, "snapshots": snapshots}
+        self._intraday_cache.move_to_end(key)
+        while len(self._intraday_cache) > self._INTRADAY_CACHE_LIMIT:
+            self._intraday_cache.popitem(last=False)
+        return {"token": token, "bars": bars_plain, "count": len(raw_bars)}
+
+    @staticmethod
+    def _factors_payload(factors) -> dict:
+        return {
+            name: {
+                "name": value.name, "value": value.value,
+                "version": value.version, "available_at": value.available_at,
+                "status": value.status, "reason": value.reason,
+            }
+            for name, value in (factors or {}).items()
+        }
+
+    def _build_v2_eval_payload(self, kind: str, ctx: _WorkerContext) -> dict:
+        row_raw = ctx.row
+        row_plain = None
+        history_msg = None
+        intraday_msg = None
+        if row_raw is not None:
+            code = self._context_code(ctx)
+            day = row_raw.get("date") or ctx.trade_date
+            hist_rows = row_raw.get("hist_rows")
+            extract_history = isinstance(hist_rows, list)
+            row_fields = {}
+            for key, value in row_raw.items():
+                if key == "hist_rows" and extract_history:
+                    row_fields[key] = None
+                else:
+                    row_fields[key] = value
+            if extract_history:
+                history_msg = self._history_message(code, day, hist_rows)
+            intraday_msg = self._intraday_message(
+                code, day, getattr(ctx, "raw_intraday_bars", None) or [])
+            row_plain = sdk_types._plain(row_fields)
+        return {
+            "op": "eval", "kind": kind,
+            "context": {
+                "format": 2,
+                "timestamp": ctx.timestamp,
+                "trade_date": ctx.trade_date,
+                "phase": ctx.phase,
+                "candidate": sdk_types._plain(ctx.candidate or {}),
+                "row": row_plain,
+                "position": (sdk_types._plain(ctx.position)
+                             if ctx.position is not None else None),
+                "account": sdk_types._plain(ctx.account or {}),
+                "parameters": sdk_types._plain(ctx.parameters or {}),
+                "factors": self._factors_payload(ctx.factors),
+                "history": history_msg,
+                "intraday": intraday_msg,
+            },
+        }
+
+    def _call(self, method: str, ctx: StrategyContext):
         kind = "entry" if method == "evaluate_entry" else "exit"
-        self._send({"op": "eval", "kind": kind, "context": context_to_payload(ctx)})
-        reply = self._recv()
+        if self._protocol != 2 or isinstance(ctx, StrategyContext):
+            self._send(self._legacy_eval_payload(kind, ctx))
+            reply = self._recv()
+        else:
+            for attempt in (0, 1):
+                try:
+                    payload = self._build_v2_eval_payload(kind, ctx)
+                    self._send(payload)
+                except (TypeError, ValueError, _LegacyProtocolFallback):
+                    # Non-JSON/non-plain/unsupported-snapshot values: fall back
+                    # to the exact legacy Context freeze/plain path; retry
+                    # next events from a fresh stream state.
+                    self._reset_stream_state()
+                    self._send(self._legacy_eval_payload(
+                        kind, ctx, resanitize=True))
+                    reply = self._recv()
+                    break
+                try:
+                    reply = self._recv()
+                    break
+                except WorkerProtocolError as exc:
+                    if attempt == 0 and exc.code in self._RESYNC_CODES:
+                        self._reset_stream_state()
+                        continue
+                    raise
         intent = reply.get("intent")
         if intent is None:
             return None
@@ -954,8 +1288,12 @@ def make_frozen_runtime_factories(provider: "FrozenRuntimeProvider", ref: dict):
     return baseline_factory, variant_factory
 
 
-def make_worker_factory(timeout: float = 20.0):
-    """构造 worker 运行时工厂（Web 执行用户代码用）。"""
+def make_worker_factory(timeout: float = 20.0, *, stream_protocol: bool = False):
+    """构造 worker 运行时工厂（Web 执行用户代码用）。
+
+    ``stream_protocol=True`` 仅用于历史 replay（review-account 全量/增量）；
+    其他 live/continuous/影子路径默认保持既有 v1 协议语义。
+    """
 
     def factory(selection, controls, ref, required, versions, snapshot_root, reader):
         workspace = selection.workspace
@@ -973,7 +1311,7 @@ def make_worker_factory(timeout: float = 20.0):
             selection=selection, controls=controls, init_payload=init_payload,
             factor_reader=reader, strategy_ref=ref, required_factors=required,
             factor_versions=versions, evidence_factors=evidence,
-            timeout=timeout)
+            timeout=timeout, stream_protocol=stream_protocol)
 
     return factory
 

@@ -6,6 +6,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from dragon_quant.infra.models import KBar
+from dragon_quant import native_bridge
 from dragon_quant.review_account.indicators import (
     enrich_daily_klines,
     is_tradable_daily_bar as is_tradable_daily_bar,
@@ -124,7 +125,8 @@ def at(day: str, clock: str) -> int:
 
 
 def event_date(timestamp: int) -> str:
-    return datetime.fromtimestamp(timestamp / 1000, SHANGHAI).strftime("%Y-%m-%d")
+    # Identical Asia/Shanghai calendar date, avoiding per-call strftime cost.
+    return datetime.fromtimestamp(timestamp / 1000, SHANGHAI).date().isoformat()
 
 
 def daily_bar(history: list[KBar], day: str) -> Optional[KBar]:
@@ -674,13 +676,54 @@ def _warmup_rows(history: list[KBar], day: str) -> list[dict]:
     return rows
 
 
-def build_row(history: list[KBar], day: str, opening: float, bars: list[KBar],
-              timestamp: int, *, execution_price: float | None = None,
-              limit_up: float | None = None, limit_down: float | None = None) -> dict:
+class PreparedHistory:
+    """Per actual frozen history view/day warmup rows and ATR (no global cache)."""
+
+    __slots__ = ("day", "rows", "tail_bars", "atr")
+
+    def __init__(self, day: str, rows: list[dict], tail_bars: list[KBar]):
+        self.day = day
+        self.rows = rows
+        self.tail_bars = tail_bars
+        tr = [max(r["high"] - r["low"],
+                  abs(r["high"] - (r.get("prev_close") or r["close"])),
+                  abs(r["low"] - (r.get("prev_close") or r["close"])))
+              for r in rows[-14:]]
+        self.atr = sum(tr) / len(tr)
+
+
+def prepare_history(history: list[KBar], day: str) -> PreparedHistory:
+    """Compute warmup indicator rows + ATR once for this history/day view."""
+    prior = [b for b in history if event_date(b.timestamp) < day]
+    if any(not (all(math.isfinite(v) for v in (b.open, b.high, b.low, b.close, b.volume, b.amount))
+                    and 0 < b.low <= min(b.open, b.close) <= max(b.open, b.close) <= b.high
+                    and b.volume >= 0 and b.amount >= 0) for b in prior[-20:]):
+        raise DataCoverageError(f"{day} 预热日K包含无效OHLC或量额")
+    rows = enrich_daily_klines(prior)
+    if len(rows) < 20:
+        raise DataCoverageError(f"{day} 缺少20个交易日预热日K")
+    ordered_prior = sorted(prior, key=lambda b: event_date(b.timestamp))
+    # Tail is the last 20 warmup bars in the same stable date order used by
+    # enrich_daily_klines, so unsorted history inputs keep identical windows.
+    return PreparedHistory(day, rows, ordered_prior[-20:])
+
+
+def _copy_rows(rows: list[dict]) -> list[dict]:
+    return native_bridge.copy_rows(rows, lambda value: [dict(r) for r in value])
+
+
+def _validate_opening(day: str, opening: float) -> None:
     if not math.isfinite(opening) or opening <= 0:
         raise DataCoverageError(f"{day} 无有效开盘价")
-    prior = [b for b in history if event_date(b.timestamp) < day]
-    rows = _warmup_rows(history, day)
+
+
+def _build_row_prepared(prepared: PreparedHistory, day: str, opening: float,
+                        bars: list[KBar], timestamp: int, *,
+                        execution_price: float | None = None,
+                        limit_up: float | None = None,
+                        limit_down: float | None = None) -> dict:
+    _validate_opening(day, opening)
+    rows = _copy_rows(prepared.rows)
     prev = rows[-1]
     known = [b for b in bars if b.timestamp <= timestamp]
     current = known[-1] if known else None
@@ -689,7 +732,9 @@ def build_row(history: list[KBar], day: str, opening: float, bars: list[KBar],
                  max([opening] + [b.high for b in known]), min([opening] + [b.low for b in known]),
                  close, close - prev["close"], (close / prev["close"] - 1) * 100, 0,
                  sum(b.amount for b in known))
-    row = enrich_daily_klines(prior + [daily])[-1]
+    # Only the latest row is needed; the last 20 warmup rows cover every
+    # lookback (ma20/return_5d/5-day windows) with the historical algorithm.
+    row = enrich_daily_klines(prepared.tail_bars + [daily])[-1]
     row.update({
         "prev_row": prev, "hist_rows": rows, "intraday_bars": known,
         "limit_up": limit_up or round(prev["close"] * 1.1, 2),
@@ -700,14 +745,85 @@ def build_row(history: list[KBar], day: str, opening: float, bars: list[KBar],
         "bar_close": close, "bar_timestamp": current.timestamp if current else at(day, "09:30"),
         "previous_ma5": rows[-2].get("ma5"), "observed_at": timestamp,
     })
-    tr = [max(r["high"] - r["low"], abs(r["high"] - (r.get("prev_close") or r["close"])),
-              abs(r["low"] - (r.get("prev_close") or r["close"]))) for r in rows[-14:]]
-    row["atr"] = sum(tr) / len(tr)
+    row["atr"] = prepared.atr
     return row
+
+
+def build_row(history: list[KBar], day: str, opening: float, bars: list[KBar],
+              timestamp: int, *, execution_price: float | None = None,
+              limit_up: float | None = None, limit_down: float | None = None) -> dict:
+    _validate_opening(day, opening)
+    prepared = prepare_history(history, day)
+    return _build_row_prepared(prepared, day, opening, bars, timestamp,
+                               execution_price=execution_price,
+                               limit_up=limit_up, limit_down=limit_down)
 
 
 def calendar_start(day: str, lookback: int = 3) -> str:
     return (datetime.fromisoformat(day) - timedelta(days=max(40, lookback * 4))).strftime("%Y-%m-%d")
+
+
+def _validate_today_daily(history: list[KBar], day: str):
+    today = daily_bar(history, day)
+    if today is None:
+        raise DataCoverageError(f"{day} 缺少当日日K，无法兜底回测")
+    if not (all(math.isfinite(v) for v in (today.open, today.high, today.low, today.close,
+                                           today.volume, today.amount))
+            and 0 < today.low <= min(today.open, today.close)
+            and max(today.open, today.close) <= today.high):
+        raise DataCoverageError(f"{day} 当日日K包含无效OHLC")
+    return today
+
+
+class PreparedDaily:
+    __slots__ = ("prepared", "today", "base_row", "history")
+
+    def __init__(self, prepared, today, base_row, history):
+        self.prepared = prepared
+        self.today = today
+        self.base_row = base_row
+        self.history = history
+
+
+def prepare_daily_row(history: list[KBar], day: str) -> PreparedDaily:
+    today = _validate_today_daily(history, day)
+    prepared = prepare_history(history, day)
+    # Duplicate same-day bars are not produced by validated caches; keep the
+    # historical full-history path for that unusual input shape.
+    day_count = sum(1 for b in history if event_date(b.timestamp) == day)
+    if day_count == 1:
+        base_row = enrich_daily_klines(prepared.tail_bars + [today])[-1]
+    else:
+        base_row = None
+    return PreparedDaily(prepared, today, base_row, history)
+
+
+def _build_daily_row_prepared(prepared_daily: PreparedDaily, day: str, phase: str,
+                              timestamp: int, *,
+                              execution_price: float | None = None) -> dict:
+    prepared = prepared_daily.prepared
+    today = prepared_daily.today
+    rows = _copy_rows(prepared.rows)
+    prev = rows[-1]
+    if prepared_daily.base_row is not None:
+        row = dict(prepared_daily.base_row)
+    else:
+        row = enrich_daily_klines(
+            [b for b in prepared_daily.history
+             if event_date(b.timestamp) <= day])[-1]
+    only_open = phase == "open"
+    row.update({
+        "phase": phase, "prev_row": prev, "hist_rows": rows, "intraday_bars": [],
+        "limit_up": round(prev["close"] * 1.1, 2), "limit_down": round(prev["close"] * .9, 2),
+        "execution_price": execution_price, "execution_timestamp": timestamp,
+        "bar_high": today.open if only_open else today.high,
+        "bar_low": today.open if only_open else today.low,
+        "bar_close": today.open if only_open else today.close,
+        "bar_timestamp": timestamp, "previous_ma5": rows[-2].get("ma5"),
+        "observed_at": timestamp, "data_quality": "daily_fallback",
+    })
+    row["atr"] = prepared.atr
+    return row
 
 
 def build_daily_row(history: list[KBar], day: str, phase: str, timestamp: int,
@@ -720,29 +836,6 @@ def build_daily_row(history: list[KBar], day: str, phase: str, timestamp: int,
     依赖分时的规则（分歧买龙、高开未封板窗口、同根K保本排序）在 evaluate_* 内自然
     跳过；买卖决策仍复用同一 evaluate_buy/evaluate_sell。
     """
-    today = daily_bar(history, day)
-    if today is None:
-        raise DataCoverageError(f"{day} 缺少当日日K，无法兜底回测")
-    if not (all(math.isfinite(v) for v in (today.open, today.high, today.low, today.close,
-                                           today.volume, today.amount))
-            and 0 < today.low <= min(today.open, today.close)
-            and max(today.open, today.close) <= today.high):
-        raise DataCoverageError(f"{day} 当日日K包含无效OHLC")
-    rows = _warmup_rows(history, day)
-    prev = rows[-1]
-    row = enrich_daily_klines([b for b in history if event_date(b.timestamp) <= day])[-1]
-    only_open = phase == "open"
-    row.update({
-        "phase": phase, "prev_row": prev, "hist_rows": rows, "intraday_bars": [],
-        "limit_up": round(prev["close"] * 1.1, 2), "limit_down": round(prev["close"] * .9, 2),
-        "execution_price": execution_price, "execution_timestamp": timestamp,
-        "bar_high": today.open if only_open else today.high,
-        "bar_low": today.open if only_open else today.low,
-        "bar_close": today.open if only_open else today.close,
-        "bar_timestamp": timestamp, "previous_ma5": rows[-2].get("ma5"),
-        "observed_at": timestamp, "data_quality": "daily_fallback",
-    })
-    tr = [max(r["high"] - r["low"], abs(r["high"] - (r.get("prev_close") or r["close"])),
-              abs(r["low"] - (r.get("prev_close") or r["close"]))) for r in rows[-14:]]
-    row["atr"] = sum(tr) / len(tr)
-    return row
+    prepared_daily = prepare_daily_row(history, day)
+    return _build_daily_row_prepared(prepared_daily, day, phase, timestamp,
+                                     execution_price=execution_price)

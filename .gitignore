@@ -4,6 +4,9 @@ __pycache__/
 *.egg-info/
 /dist/
 /build/
+# Generated native extension binaries (built in-place; never committed)
+dragon_quant/_native_accel*.so
+dragon_quant/_native_accel*.pyd
 
 # 前端
 web_ui/frontend/node_modules/

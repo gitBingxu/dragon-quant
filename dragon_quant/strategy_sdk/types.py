@@ -32,6 +32,9 @@ class StrategyError(ValueError):
     """用户策略定义/返回值非法。运行期必须显式失败，绝不静默退内建策略。"""
 
 
+_SCALAR_TYPES = {str, int, float, bool, type(None)}
+
+
 def freeze(value: Any) -> Any:
     """深度只读：dict/list/dataclass → MappingProxyType/tuple/只读映射，标量原样返回。
 
@@ -40,6 +43,10 @@ def freeze(value: Any) -> Any:
     """
     from types import MappingProxyType
 
+    # Exact immutable scalar values need no wrapping (hot path; complex types
+    # still go through the full original semantics below).
+    if type(value) in _SCALAR_TYPES:
+        return value
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         params = getattr(value, "__dataclass_params__", None)
         if params is not None and getattr(params, "frozen", False):
@@ -205,6 +212,8 @@ def validate_intent(intent: Any, *, expected_action: str) -> StrategyIntent:
 
 def _plain(value: Any) -> Any:
     """只读结构 → JSON 可序列化纯数据（worker 协议用）。"""
+    if type(value) in _SCALAR_TYPES:
+        return value
     if isinstance(value, Mapping):
         return {str(k): _plain(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):

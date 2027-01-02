@@ -104,6 +104,8 @@ npx dragon-quant-skills doctor      # 可选：检查安装状态
 - **`review`：龙头选股回测。** 比较历史真龙入榜后的后续表现：宽松口径按入榜后首个非一字日的最低价，严格口径按次日开盘价，便于对照理想买点与固定入场基准。规则与指标见 [review 模块文档](docs/agent/review.md)。
 - **`review-account`：账户级回测。** 把历史候选股按策略放入模拟账户，考察资金曲线、回撤、胜率与逐笔交易。账户与费用口径见 [trading 模块文档 · 账户级模拟交易](docs/agent/trading.md#账户级模拟交易)。
 
+  **可选原生加速（默认自动启用，缺失自动 fallback）**：从源码安装时 `setup.py` 会尝试构建可选的 `dragon_quant._native_accel` C 扩展（仅标准 CPython C API，Python ≥3.10，无新增运行时依赖）。无编译器或构建失败时安装仍成功并自动使用纯 Python 实现；`DQ_DISABLE_NATIVE=1` 强制纯 Python，`DQ_NATIVE_REQUIRED=1` 要求原生不可用或输入被原生拒绝时显式失败。原生可用时 `review-account` 全量/增量回测自动启用加速（历史回放目标：半年完整缓存回测 <60 秒）；其他实时/连续路径保持既有 v1 worker 语义。平台说明：构建脚本已配置 macOS/Linux 与 Windows 编译旗标，但当前仅在本机 macOS arm64 / CPython 3.14 实测过原生构建，不宣称其他平台已验证；含原生扩展的 wheel 带平台/ABI 标签。
+
 ### 4.7 数据与存储
 
 行情来自免费公开源，无需 Cookie；数据默认以本地 SQLite 持久化，并支持云端双向同步与恢复。架构见 [architecture](docs/agent/architecture.md)，同步与运维见 [assets](docs/agent/assets.md)。

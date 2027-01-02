@@ -19,7 +19,7 @@ from dataclasses import asdict
 from datetime import date
 from typing import Optional
 
-from dragon_quant import native_bridge
+from dragon_quant.infra.native import replay
 
 from dragon_quant.review_account.models import Position, StrategyConfig
 from dragon_quant.review_account.strategy.main import evaluate_buy, evaluate_sell
@@ -706,7 +706,7 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
         forced = os.environ.get("DQ_WORKER_PROTOCOL", "").strip()
         requested = bool(getattr(self, "_stream_protocol", False))
         want_v2 = requested or forced == "2"
-        if forced == "1" or (want_v2 and not native_bridge.available()):
+        if forced == "1" or (want_v2 and not replay.available()):
             want_v2 = False
         if not want_v2:
             # Legacy v1 handshake is the default for non-replay paths and the
@@ -843,7 +843,7 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
         key = (code, day)
         entry = self._history_cache.get(key)
         if entry is not None:
-            equal = native_bridge.rows_equal_flat(entry["rows"], hist_rows)
+            equal = replay.rows_equal_flat(entry["rows"], hist_rows)
             if equal is None:
                 raise _LegacyProtocolFallback()
             if equal:
@@ -851,7 +851,7 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
                 return {"token": entry["token"]}
         # Only verified flat-scalar dict rows are cached/snapshotted; nested or
         # special values safely fall back to the legacy full-context protocol.
-        snapshot = native_bridge.copy_rows_flat(hist_rows)
+        snapshot = replay.copy_rows_flat(hist_rows)
         if snapshot is None:
             raise _LegacyProtocolFallback()
         token = self._next_token
@@ -860,7 +860,7 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
         self._history_cache.move_to_end(key)
         while len(self._history_cache) > self._HISTORY_CACHE_LIMIT:
             self._history_cache.popitem(last=False)
-        payload_rows = native_bridge.copy_rows(
+        payload_rows = replay.copy_rows(
             snapshot, lambda value: [dict(row) for row in value])
         return {"token": token, "rows": payload_rows}
 
@@ -873,13 +873,13 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
         if entry is not None:
             snapshots = entry["snapshots"]
             if len(raw_bars) >= len(snapshots):
-                match = native_bridge.bar_prefix_match(raw_bars, snapshots)
+                match = replay.bar_prefix_match(raw_bars, snapshots)
                 if match is None:
                     raise _LegacyProtocolFallback()
                 if match:
                     new_bars = raw_bars[len(snapshots):]
                     if new_bars:
-                        new_snapshots = native_bridge.bar_snapshots(new_bars)
+                        new_snapshots = replay.bar_snapshots(new_bars)
                         if new_snapshots is None:
                             raise _LegacyProtocolFallback()
                         message = {"token": entry["token"],
@@ -892,7 +892,7 @@ class WorkerUserStrategyRuntime(UserStrategyRuntime):
                                    "count": len(raw_bars)}
                     self._intraday_cache.move_to_end(key)
                     return message
-        snapshots = native_bridge.bar_snapshots(raw_bars)
+        snapshots = replay.bar_snapshots(raw_bars)
         if snapshots is None:
             raise _LegacyProtocolFallback()
         bars_plain = sdk_types._plain([_freeze_bar(bar) for bar in raw_bars])

@@ -1315,7 +1315,7 @@ native_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
     return dict;
 }
 
-/* ── module definition (top-level dragon_quant._native_accel) ─────────────────────────────────────────────────── */
+/* ── module definition (dragon_quant.infra.native.replay._accel) ─────────────────────────────────────────────── */
 static PyMethodDef native_methods[] = {
     {"enrich_daily_klines", native_enrich_klines, METH_O,
      "Enrich exact-float klines to indicator rows; None means Python fallback."},
@@ -1388,7 +1388,7 @@ native_module_free(void *module)
 
 static struct PyModuleDef native_module_def = {
     PyModuleDef_HEAD_INIT,
-    "_native_accel",
+    "_accel",
     "Native C fast paths for review-account replay.",
     -1,
     native_methods,
@@ -1490,7 +1490,7 @@ init_globals(void)
 }
 
 PyMODINIT_FUNC
-PyInit__native_accel(void)
+PyInit__accel(void)
 {
     if (init_globals() < 0) {
         native_module_free(NULL);

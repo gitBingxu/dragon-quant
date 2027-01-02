@@ -589,7 +589,9 @@ def _run(repo: Path, runner: Runner, state: ReleaseState, plan: dict,
             if "pypi" in packages:
                 names = state.data["artifacts"]["pypi"]
                 publish_pypi.verify_package_boundary(
-                    [Path(staging) / "dist" / name for name in names])
+                    Path(staging),
+                    [Path(staging) / "dist" / name for name in names],
+                    python=python, runner=runner)
             state.finish("verify", artifacts=state.data["artifacts"])
 
         # ── Release notes: generated and frozen before any external write ──

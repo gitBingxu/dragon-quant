@@ -16,15 +16,15 @@ import weakref
 
 import pytest
 
-from dragon_quant import native_bridge
+from dragon_quant.infra.native import replay
 from dragon_quant.infra.models import KBar
 from dragon_quant.review_account import indicators
 from dragon_quant.strategy_sdk import freeze
 
 try:
-    from dragon_quant import _native_accel
+    from dragon_quant.infra.native.replay import _accel
 except Exception:  # pragma: no cover - optional extension
-    _native_accel = None
+    _accel = None
 
 
 BASE_TS = 1765044000000
@@ -61,7 +61,7 @@ def _bar(ts, *, open_=10.0, high=11.0, low=9.0, close=10.0,
 
 
 def _assert_native_used(before, after, rows_expected=None):
-    assert native_bridge.available()
+    assert replay.available()
     assert after["enrich_calls"] > before["enrich_calls"]
     assert after["enrich_fallbacks"] == before["enrich_fallbacks"]
     if rows_expected is not None:
@@ -69,7 +69,7 @@ def _assert_native_used(before, after, rows_expected=None):
 
 
 def test_b1_mixed_int_float_rolling_sum_parity_and_native_path():
-    assert native_bridge.available()
+    assert replay.available()
     # Exact reviewer probe1 generator/seed: previously found 16 ULP diffs.
     rnd = random.Random(1234)
 
@@ -86,7 +86,7 @@ def test_b1_mixed_int_float_rolling_sum_parity_and_native_path():
             return rnd.choice([0.1, 0.2, 0.3, 1 / 3, 10.123456789])
         return rnd.uniform(-50.0, 50.0)
 
-    before = native_bridge.stats()
+    before = replay.stats()
     total_rows = 0
     for trial in range(300):
         count = rnd.choice([1, 2, 4, 5, 6, 10, 20, 21, 25])
@@ -102,12 +102,12 @@ def test_b1_mixed_int_float_rolling_sum_parity_and_native_path():
         oracle_rows = indicators._enrich_daily_klines_python(bars)
         _assert_rows_bitwise_equal(native_rows, oracle_rows, f"mixed trial {trial}")
         total_rows += count
-    after = native_bridge.stats()
+    after = replay.stats()
     _assert_native_used(before, after, total_rows)
 
 
 def test_b1_row5_extreme_mixed_window_and_visible_int_preservation():
-    before = native_bridge.stats()
+    before = replay.stats()
     bars = [_bar(BASE_TS + i * DAY_MS, close=10.0) for i in range(6)]
     for i, value in enumerate([1, 1e16, 1.0, 1.0, 0.3], start=1):
         bars[i].close = value
@@ -117,10 +117,10 @@ def test_b1_row5_extreme_mixed_window_and_visible_int_preservation():
     assert native_rows[5]["ma5"] == oracle_rows[5]["ma5"]
     assert type(native_rows[0]["close"]) is float
     assert type(native_rows[1]["close"]) is int
-    _assert_native_used(before, native_bridge.stats(), 6)
+    _assert_native_used(before, replay.stats(), 6)
 
     # Conventional daily build_row synthesis: turnover=0 is an exact int.
-    before = native_bridge.stats()
+    before = replay.stats()
     warmup = [
         _bar(BASE_TS + i * DAY_MS, close=10.0 + i * 0.1,
              turnover=1.5 + i * 0.01)
@@ -133,11 +133,11 @@ def test_b1_row5_extreme_mixed_window_and_visible_int_preservation():
     _assert_rows_bitwise_equal(native_rows, oracle_rows, "turnover=0 daily")
     assert type(native_rows[-1]["turnover"]) is int
     assert native_rows[-1]["turnover"] == 0
-    _assert_native_used(before, native_bridge.stats(), 21)
+    _assert_native_used(before, replay.stats(), 21)
 
 
 def test_b1_pure_float_and_stable_sort_parity():
-    before = native_bridge.stats()
+    before = replay.stats()
     rng = random.Random(999)
 
     def nf():
@@ -182,12 +182,12 @@ def test_b1_pure_float_and_stable_sort_parity():
     oracle_rows = indicators._enrich_daily_klines_python(shuffled)
     _assert_rows_bitwise_equal(native_rows, oracle_rows, "duplicate dates")
     total_rows += len(dupes)
-    _assert_native_used(before, native_bridge.stats(), total_rows)
+    _assert_native_used(before, replay.stats(), total_rows)
 
 
 def test_b1_all_int_paths_and_out_of_domain_fallback():
-    assert native_bridge.available()
-    before = native_bridge.stats()
+    assert replay.available()
+    before = replay.stats()
     all_int = _bar(BASE_TS, open_=10, high=11, low=9, close=10, pct=1,
                    volume=100, turnover=2, amount=1000)
     native_rows = indicators.enrich_daily_klines([all_int])
@@ -196,29 +196,29 @@ def test_b1_all_int_paths_and_out_of_domain_fallback():
     for key in ("open", "high", "low", "close", "pct", "volume",
                 "turnover", "amount"):
         assert type(native_rows[0][key]) is int
-    _assert_native_used(before, native_bridge.stats(), 1)
+    _assert_native_used(before, replay.stats(), 1)
 
     # Out-of-domain exact int (>1e9) falls back and keeps Python semantics.
-    before = native_bridge.stats()
+    before = replay.stats()
     big = _bar(BASE_TS, open_=10**10)
     native_rows = indicators.enrich_daily_klines([big])
     oracle_rows = indicators._enrich_daily_klines_python([big])
     _assert_rows_bitwise_equal(native_rows, oracle_rows, "big int fallback")
-    after = native_bridge.stats()
+    after = replay.stats()
     assert after["enrich_fallbacks"] > before["enrich_fallbacks"]
 
     # bool is not accepted as an exact numeric field -> Python fallback.
-    before = native_bridge.stats()
+    before = replay.stats()
     bool_bar = _bar(BASE_TS, turnover=True)
     native_rows = indicators.enrich_daily_klines([bool_bar])
     oracle_rows = indicators._enrich_daily_klines_python([bool_bar])
     _assert_rows_bitwise_equal(native_rows, oracle_rows, "bool fallback")
-    assert native_bridge.stats()["enrich_fallbacks"] > before["enrich_fallbacks"]
+    assert replay.stats()["enrich_fallbacks"] > before["enrich_fallbacks"]
 
 
 def test_b2_input_snapshot_and_exact_kbar_gate_no_uaf():
-    assert native_bridge.available()
-    assert _native_accel is not None
+    assert replay.available()
+    assert _accel is not None
     accessed = []
 
     class Evil:
@@ -243,7 +243,7 @@ def test_b2_input_snapshot_and_exact_kbar_gate_no_uaf():
     evil = Evil(owner)
     owner.append(evil)
     # Direct C API must decline before touching any attribute and must not crash.
-    assert _native_accel.enrich_daily_klines(owner) is None
+    assert _accel.enrich_daily_klines(owner) is None
     assert accessed == []
     assert len(owner) == 1
 
@@ -260,7 +260,7 @@ def test_b2_input_snapshot_and_exact_kbar_gate_no_uaf():
             return super().__iter__()
 
     sub = ListSub([_bar(BASE_TS)])
-    assert _native_accel.enrich_daily_klines(sub) is None
+    assert _accel.enrich_daily_klines(sub) is None
     assert ListSub.iterated is False
     assert len(indicators.enrich_daily_klines(sub)) == 1
 
@@ -275,7 +275,7 @@ def test_b2_input_snapshot_and_exact_kbar_gate_no_uaf():
     exact_sub = SubKBar(timestamp=BASE_TS, volume=100.0, open=10.0, high=11.0,
                         low=9.0, close=10.0, chg=0.0, pct=1.0, turnover=2.0,
                         amount=1000.0)
-    assert _native_accel.enrich_daily_klines([exact_sub]) is None
+    assert _accel.enrich_daily_klines([exact_sub]) is None
     assert sub_accessed == []
     classes = indicators.enrich_daily_klines([exact_sub])
     assert len(classes) == 1
@@ -283,11 +283,11 @@ def test_b2_input_snapshot_and_exact_kbar_gate_no_uaf():
 
 
 def test_b3_generator_not_consumed_before_fallback():
-    assert native_bridge.available()
-    assert _native_accel is not None
+    assert replay.available()
+    assert _accel is not None
     big_bar = _bar(BASE_TS, open_=10**10)
     gen = (item for item in [big_bar])
-    assert _native_accel.enrich_daily_klines(gen) is None
+    assert _accel.enrich_daily_klines(gen) is None
     # Direct C early exit did not consume the generator.
     assert next(gen) is big_bar
 
@@ -323,8 +323,8 @@ def _history_bars(count):
 
 
 def test_w1_freeze_plain_mutating_key_falls_back_without_callback():
-    assert native_bridge.available()
-    assert _native_accel is not None
+    assert replay.available()
+    assert _accel is not None
     str_calls = []
 
     class MutatingKey:
@@ -344,17 +344,17 @@ def test_w1_freeze_plain_mutating_key_falls_back_without_callback():
     data[key] = "v"
     data["keep"] = "v2"
 
-    assert _native_accel.freeze_plain(data) is _native_accel.FALLBACK
+    assert _accel.freeze_plain(data) is _accel.FALLBACK
     assert str_calls == []
     assert len(data) == 2 and "keep" in data
 
-    ok, frozen = native_bridge.try_freeze_plain(data)
+    ok, frozen = replay.try_freeze_plain(data)
     assert not ok and frozen is None
     assert str_calls == []
     assert len(data) == 2 and "keep" in data
 
     with pytest.raises(RuntimeError, match="changed size during iteration"):
-        native_bridge.freeze_plain_or(data, freeze)
+        replay.freeze_plain_or(data, freeze)
     assert str_calls
 
     # Callback-capable tuple elements must also decline before repr/str.
@@ -372,14 +372,14 @@ def test_w1_freeze_plain_mutating_key_falls_back_without_callback():
     tuple_data = {}
     tuple_data[(ReprKey(tuple_data), 1)] = "v"
     tuple_data["keep"] = "v2"
-    assert _native_accel.freeze_plain(tuple_data) is _native_accel.FALLBACK
+    assert _accel.freeze_plain(tuple_data) is _accel.FALLBACK
     assert repr_calls == []
     assert len(tuple_data) == 2
 
     # Callback-free non-str keys stay native and match SDK freeze order.
     keyed = {(3, 4): {"a": 5}, 1: [2.0], "z": None, True: "b",
              (1, (2.0, None, "x")): "nested"}
-    ok, native = native_bridge.try_freeze_plain(keyed)
+    ok, native = replay.try_freeze_plain(keyed)
     assert ok
     expected = freeze(keyed)
     assert native == expected
@@ -393,7 +393,7 @@ def test_w1_freeze_fallback_releases_references():
     payload = Payload()
     payload_ref = weakref.ref(payload)
     data = {"x": payload}
-    ok, _ = native_bridge.try_freeze_plain(data)
+    ok, _ = replay.try_freeze_plain(data)
     assert not ok
     del data, payload
     gc.collect()
@@ -405,7 +405,7 @@ def test_w1_freeze_fallback_releases_references():
     value = SafeValue()
     weak = weakref.ref(value)
     data2 = {"a": value, "b": [value], "c": {"d": value}}
-    ok, _ = native_bridge.try_freeze_plain(data2)
+    ok, _ = replay.try_freeze_plain(data2)
     assert not ok
     del data2, value
     gc.collect()

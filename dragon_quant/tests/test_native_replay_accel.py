@@ -27,7 +27,7 @@ from dragon_quant.review_account.strategy.runtime import (
 )
 from dragon_quant.strategy_sdk import FactorValue, StrategyContext, freeze
 from dragon_quant.workspace import main
-from dragon_quant import native_bridge
+from dragon_quant.infra.native import replay
 
 PROBE_STRATEGY = r'''
 import hashlib
@@ -180,8 +180,8 @@ def _make_runtimes(tmp_path, monkeypatch):
 
 
 def test_native_extension_loaded_and_strict_missing_fails(tmp_path):
-    assert native_bridge.available()
-    assert native_bridge.module_path().endswith((".so", ".pyd"))
+    assert replay.available()
+    assert replay.module_path().endswith((".so", ".pyd"))
     root = os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))))
     env = dict(os.environ, PYTHONPATH=root, DQ_NATIVE_REQUIRED="1",
@@ -189,14 +189,14 @@ def test_native_extension_loaded_and_strict_missing_fails(tmp_path):
     import subprocess
     import sys
     proc = subprocess.run(
-        [sys.executable, "-c", "import dragon_quant.native_bridge"],
+        [sys.executable, "-c", "import dragon_quant.infra.native.replay"],
         cwd=str(tmp_path), env=env, text=True, capture_output=True)
     assert proc.returncode != 0
     assert "DQ_NATIVE_REQUIRED=1" in proc.stderr
 
 
 def test_native_enrich_exact_and_fallback_domains():
-    before = native_bridge.stats()
+    before = replay.stats()
     source = _history(30)
     shuffled = list(source)
     random.Random(7).shuffle(shuffled)
@@ -214,7 +214,7 @@ def test_native_enrich_exact_and_fallback_domains():
     old_bar = KBar(1000, 1.0, 10.0, 11.0, 9.0, 10.0, 0.0, 1.0, 2.0, 10.0)
     assert indicators.enrich_daily_klines([old_bar]) == \
         indicators._enrich_daily_klines_python([old_bar])
-    after = native_bridge.stats()
+    after = replay.stats()
     assert after["enrich_calls"] > before["enrich_calls"]
     assert after["enrich_fallbacks"] >= 2
 
@@ -222,7 +222,7 @@ def test_native_enrich_exact_and_fallback_domains():
 def test_native_freeze_copy_rows_parity_and_fallback():
     from dragon_quant.review_account.strategy.runtime import _freeze_bar
     value = {"b": [1, 2.0, {"x": "y", "n": None, "t": True}], "a": ("k", [3])}
-    ok, native_frozen = native_bridge.try_freeze_plain(value)
+    ok, native_frozen = replay.try_freeze_plain(value)
     assert ok
     expected = freeze(value)
     assert isinstance(native_frozen, types.MappingProxyType)
@@ -233,7 +233,7 @@ def test_native_freeze_copy_rows_parity_and_fallback():
 
     # Non-string keys match str(k) normalization in SDK freeze.
     keyed = {1: [2.0], (3, 4): {"a": 5}}
-    ok, keyed_native = native_bridge.try_freeze_plain(keyed)
+    ok, keyed_native = replay.try_freeze_plain(keyed)
     assert ok and keyed_native == freeze(keyed)
 
     class Custom:
@@ -244,22 +244,22 @@ def test_native_freeze_copy_rows_parity_and_fallback():
                         {"x": FactorValue(name="f", value=None, status="missing")},
                         {"x": KBar(1796601600000, 1.0, 10.0, 11.0, 9.0,
                                     10.0, 0.0, 1.0, 2.0, 10.0)}):
-        ok, _ = native_bridge.try_freeze_plain(unsupported)
+        ok, _ = replay.try_freeze_plain(unsupported)
         assert not ok
-        assert native_bridge.freeze_plain_or(unsupported, freeze) == freeze(unsupported)
+        assert replay.freeze_plain_or(unsupported, freeze) == freeze(unsupported)
     cyclic = {}
     cyclic["self"] = cyclic
-    ok, _ = native_bridge.try_freeze_plain(cyclic)
+    ok, _ = replay.try_freeze_plain(cyclic)
     assert not ok
 
     rows = [{"a": 1.0, "b": None}, {"c": [1, 2]}]
-    copied = native_bridge.copy_rows(rows, lambda v: [dict(x) for x in v])
+    copied = replay.copy_rows(rows, lambda v: [dict(x) for x in v])
     assert copied == rows and copied is not rows
     assert copied[0] is not rows[0]
     copied[0]["a"] = 9.0
     assert rows[0]["a"] == 1.0
-    assert native_bridge.rows_equal(rows, copied) is False
-    assert native_bridge.rows_equal(rows, [dict(x) for x in rows]) is True
+    assert replay.rows_equal(rows, copied) is False
+    assert replay.rows_equal(rows, [dict(x) for x in rows]) is True
 
     bar = KBar(1796601600000, 100.0, 10.0, 11.0, 9.0, 10.0, 0.0, 1.0, 2.0, 10.0)
     assert _freeze_bar(bar)["close"] == 10.0

@@ -1,4 +1,8 @@
-"""Internal bridge to the optional native C acceleration module.
+"""Public facade for the optional native C replay acceleration capability.
+
+The private compiled module (``replay._accel``) is deliberately hidden behind
+this facade: callers pass their Python fallback and always get the same
+contract whether native is available or disabled.
 
 - ``DQ_DISABLE_NATIVE=1`` forces the compatible pure-Python implementation.
 - ``DQ_NATIVE_REQUIRED=1`` makes missing extension or an unexpected native
@@ -23,10 +27,10 @@ def _load():
     if os.environ.get("DQ_DISABLE_NATIVE") == "1":
         return None, "disabled by DQ_DISABLE_NATIVE=1"
     try:
-        from dragon_quant import _native_accel  # type: ignore[attr-defined]
+        from . import _accel
     except Exception as exc:  # noqa: BLE001 - report exact import failure
         return None, f"{type(exc).__name__}: {exc}"
-    return _native_accel, None
+    return _accel, None
 
 
 _NATIVE, _LOAD_ERROR = _load()

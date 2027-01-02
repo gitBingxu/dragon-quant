@@ -87,13 +87,13 @@ def _freeze_value(value):
     from dragon_quant.strategy_sdk.types import freeze
 
     try:
-        from dragon_quant import native_bridge
-    except ImportError:  # optional bridge missing only outside strict mode
-        native_bridge = None
+        from dragon_quant.infra.native import replay
+    except ImportError:  # optional native facade missing only outside strict mode
+        replay = None
     # NativeExtensionError (strict mode: missing extension or declined input)
     # must propagate explicitly; never swallow it into the Python fallback.
-    if native_bridge is not None:
-        ok, frozen = native_bridge.try_freeze_plain(value)
+    if replay is not None:
+        ok, frozen = replay.try_freeze_plain(value)
         if ok:
             return frozen
     return freeze(value)

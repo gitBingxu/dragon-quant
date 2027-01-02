@@ -5,8 +5,8 @@ __pycache__/
 /dist/
 /build/
 # Generated native extension binaries (built in-place; never committed)
-dragon_quant/_native_accel*.so
-dragon_quant/_native_accel*.pyd
+dragon_quant/infra/native/**/*.so
+dragon_quant/infra/native/**/*.pyd
 
 # 前端
 web_ui/frontend/node_modules/

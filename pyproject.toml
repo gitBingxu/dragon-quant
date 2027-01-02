@@ -1,10 +1,19 @@
 [build-system]
-requires = ["setuptools>=42"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["dragon_quant", "dragon_quant.*", "web_ui", "web_ui.*"]
 exclude = ["dragon_quant.tests", "dragon_quant.tests.*"]
+
+# Optional native acceleration extensions (one capability per subpackage).
+[[tool.setuptools.ext-modules]]
+name = "dragon_quant.infra.native.replay._accel"
+sources = ["dragon_quant/infra/native/replay/_accel.c"]
+optional = true
+
+[tool.setuptools.cmdclass]
+build_ext = "dragon_quant.infra.native._build.NativeBuildExt"
 
 [tool.setuptools.package-data]
 web_ui = ["dist/**/*"]

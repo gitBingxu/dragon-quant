@@ -6,7 +6,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from dragon_quant.infra.models import KBar
-from dragon_quant import native_bridge
+from dragon_quant.infra.native import replay
 from dragon_quant.review_account.indicators import (
     enrich_daily_klines,
     is_tradable_daily_bar as is_tradable_daily_bar,
@@ -709,7 +709,7 @@ def prepare_history(history: list[KBar], day: str) -> PreparedHistory:
 
 
 def _copy_rows(rows: list[dict]) -> list[dict]:
-    return native_bridge.copy_rows(rows, lambda value: [dict(r) for r in value])
+    return replay.copy_rows(rows, lambda value: [dict(r) for r in value])
 
 
 def _validate_opening(day: str, opening: float) -> None:

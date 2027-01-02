@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from typing import Optional
 
 from dragon_quant.infra.models import KBar
-from dragon_quant import native_bridge
+from dragon_quant.infra.native import replay
 
 
 def is_tradable_daily_bar(bar: Optional[KBar]) -> bool:
@@ -44,7 +44,7 @@ def enrich_daily_klines(klines: list[KBar]) -> list[dict]:
     Uses the optional native C fast path for exact-float KBar inputs; other
     value domains fall back to the historical Python implementation unchanged.
     """
-    return native_bridge.enrich_daily_klines(klines, _enrich_daily_klines_python)
+    return replay.enrich_daily_klines(klines, _enrich_daily_klines_python)
 
 
 def _enrich_daily_klines_python(klines: list[KBar]) -> list[dict]:
